@@ -134,12 +134,13 @@ function sendRuntimeMessage(listeners, message, sender = { tab: { id: 1 } }) {
   });
 }
 
-test('manifest.json is valid JSON with minimum_chrome_version 105 (P2-12)', () => {
+test('manifest.json is valid JSON with minimum_chrome_version 116 and DNR permission (P2-12)', () => {
   const manifestPath = path.join(__dirname, '..', 'manifest.json');
   const raw = fs.readFileSync(manifestPath, 'utf8');
   const parsed = JSON.parse(raw);
   assert.equal(parsed.manifest_version, 3);
-  assert.equal(parsed.minimum_chrome_version, '105');
+  assert.equal(parsed.minimum_chrome_version, '116');
+  assert.ok(parsed.permissions.includes('declarativeNetRequestWithHostAccess'));
 });
 
 test('shared/defaults.js removes unused MSG.SETTINGS_UPDATED and exposes SKIP_OPTION_SPECS (P3-1, P2-1)', () => {

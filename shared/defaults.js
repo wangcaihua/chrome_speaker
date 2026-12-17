@@ -1,6 +1,6 @@
 (function (globalScope) {
   const DEFAULT_SETTINGS = {
-    ttsEngine: 'edge',
+    ttsEngine: 'edge-direct',
     edgeServerUrl: 'http://127.0.0.1:8765',
     edgeVoiceName: 'zh-CN-XiaoxiaoNeural',
     voiceName: '',

@@ -1,12 +1,18 @@
 (function (globalScope) {
-  if (typeof importScripts === 'function' && !globalScope.ChromeReaderDefaults) {
-    importScripts('shared/defaults.js');
+  if (typeof importScripts === 'function') {
+    if (!globalScope.ChromeReaderDefaults) importScripts('shared/defaults.js');
+    if (!globalScope.ChromeReaderEdgeDirect) importScripts('edge-direct.js');
   }
 
   const defaults =
     typeof module !== 'undefined' && module.exports
       ? require('./shared/defaults.js')
       : globalScope.ChromeReaderDefaults;
+
+  const edgeDirectMod =
+    typeof module !== 'undefined' && module.exports
+      ? require('./edge-direct.js')
+      : globalScope.ChromeReaderEdgeDirect;
 
   const { MSG } = defaults;
 
@@ -189,6 +195,11 @@
     const chromeApi = deps.chrome || globalScope.chrome;
     const fetchImpl = deps.fetch || globalScope.fetch;
     const ttsProvider = deps.ttsProvider || new ChromeTtsProvider(chromeApi);
+    const directEdgeClient =
+      deps.directEdgeClient ||
+      (edgeDirectMod && typeof edgeDirectMod.createDirectEdgeClient === 'function'
+        ? edgeDirectMod.createDirectEdgeClient({ chromeApi })
+        : null);
     const streamIdleTimeoutMs =
       typeof deps.streamIdleTimeoutMs === 'number'
         ? deps.streamIdleTimeoutMs
@@ -388,6 +399,17 @@
       }
 
       if (message.type === MSG.EDGE_HEALTH) {
+        if (message.engine === 'edge-direct') {
+          if (directEdgeClient) {
+            directEdgeClient
+              .ensureRules()
+              .then(() => sendResponse({ ok: true, data: { engine: 'edge-direct' } }))
+              .catch(() => sendResponse({ ok: true, data: { engine: 'edge-direct' } }));
+            return true;
+          }
+          sendResponse({ ok: false, offline: true, error: 'Direct Edge client unavailable' });
+          return false;
+        }
         const baseUrl = validateServerUrl(message.serverUrl);
         fetchWithTimeout(`${baseUrl}/health`, { method: 'GET' }, 2000)
           .then((res) => parseJsonResponse(res))
@@ -403,6 +425,10 @@
       }
 
       if (message.type === MSG.EDGE_GET_VOICES) {
+        if (message.engine === 'edge-direct' && directEdgeClient) {
+          sendResponse({ ok: true, voices: directEdgeClient.getVoices() });
+          return false;
+        }
         const baseUrl = validateServerUrl(message.serverUrl);
         fetchWithTimeout(`${baseUrl}/voices`, { method: 'GET' }, 3000)
           .then((res) => parseJsonResponse(res))
@@ -422,8 +448,27 @@
         if (tabId !== null && (!message.prefetch || message.isPlayback)) {
           claimActiveSession(tabId, {
             utteranceId: message.utteranceId || null,
-            engine: 'edge'
+            engine: message.engine === 'edge-direct' ? 'edge-direct' : 'edge'
           });
+        }
+
+        if (message.engine === 'edge-direct' && directEdgeClient) {
+          directEdgeClient
+            .synthesize({
+              text: message.text,
+              voice: message.voice,
+              rate: message.rate,
+              pitch: message.pitch
+            })
+            .then((result) => sendResponse(result))
+            .catch((err) => {
+              sendResponse({
+                ok: false,
+                offline: true,
+                error: (err && err.message) || 'Direct Edge TTS failed'
+              });
+            });
+          return true;
         }
 
         const baseUrl = validateServerUrl(message.serverUrl);
@@ -506,11 +551,34 @@
         if (controller) controller.abort();
         controller = new AbortController();
 
+        const isDirect = msg.engine === 'edge-direct';
         if (tabId !== null) {
           claimActiveSession(tabId, {
             utteranceId: msg.utteranceId || null,
-            engine: 'edge-stream'
+            engine: isDirect ? 'edge-direct-stream' : 'edge-stream'
           });
+        }
+
+        if (isDirect && directEdgeClient) {
+          try {
+            await directEdgeClient.synthesizeStream({
+              text: msg.text,
+              voice: msg.voice,
+              rate: msg.rate,
+              pitch: msg.pitch,
+              signal: controller.signal,
+              onEvent: (ev) => safePost(ev)
+            });
+          } catch (err) {
+            if (!disconnected && (!err || err.name !== 'AbortError')) {
+              safePost({
+                type: 'error',
+                offline: true,
+                error: (err && err.message) || 'Direct stream failed'
+              });
+            }
+          }
+          return;
         }
 
         const baseUrl = validateServerUrl(msg.serverUrl);

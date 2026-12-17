@@ -103,7 +103,7 @@
     }
 
     _cacheKey(text, options) {
-      return `${options.serverUrl || ''}|${options.voice || ''}|${options.rate || 1}|${options.pitch || 1}|${text}`;
+      return `${options.engine || 'edge'}|${options.serverUrl || ''}|${options.voice || ''}|${options.rate || 1}|${options.pitch || 1}|${text}`;
     }
 
     _fetchSynthesis(text, options, extra = {}) {
@@ -117,6 +117,7 @@
           chrome.runtime.sendMessage(
             {
               type: MSG.EDGE_SYNTHESIZE,
+              engine: options.engine,
               serverUrl: options.serverUrl,
               text,
               voice: options.voice,
@@ -595,6 +596,7 @@
       });
 
       port.postMessage({
+        engine: options.engine,
         serverUrl: options.serverUrl,
         text,
         voice: options.voice,

@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "minimum_chrome_version": "105",
+  "minimum_chrome_version": "116",
   "name": "Chrome Reader - 智能网页朗读",
   "version": "1.0.0",
   "description": "选中网页文本智能朗读：支持切换声音、无侵入双层高亮、视口自动居中，以及智能跳过代码、公式和链接。",
@@ -8,11 +8,14 @@
     "tts",
     "storage",
     "contextMenus",
-    "clipboardRead"
+    "clipboardRead",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
-    "http://localhost/*"
+    "http://localhost/*",
+    "https://speech.platform.bing.com/*",
+    "wss://speech.platform.bing.com/*"
   ],
   "background": {
     "service_worker": "background.js"

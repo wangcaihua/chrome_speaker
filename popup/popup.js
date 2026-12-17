@@ -89,8 +89,12 @@
       }
     }
 
+    function isEdgeEngine(engine) {
+      return engine === 'edge' || engine === 'edge-direct';
+    }
+
     function renderVoiceOptions() {
-      const isEdge = currentSettings.ttsEngine === 'edge';
+      const isEdge = isEdgeEngine(currentSettings.ttsEngine);
       clearElement(els.voiceSelect);
 
       if (isEdge) {
@@ -120,6 +124,16 @@
     }
 
     function checkEdgeHealth() {
+      if (currentSettings.ttsEngine === 'edge-direct') {
+        els.edgeStatus.textContent = '● 插件内置直连就绪';
+        els.edgeStatus.className = 'status-badge online';
+        els.edgeHint.style.display = 'none';
+        chromeApi.runtime.sendMessage(
+          { type: MSG.EDGE_HEALTH, engine: 'edge-direct' },
+          () => {}
+        );
+        return;
+      }
       if (currentSettings.ttsEngine !== 'edge') {
         els.edgeStatus.textContent = '纯离线模式';
         els.edgeStatus.className = 'status-badge';
@@ -129,7 +143,7 @@
       els.edgeStatus.textContent = '检测中...';
       els.edgeStatus.className = 'status-badge';
       chromeApi.runtime.sendMessage(
-        { type: MSG.EDGE_HEALTH, serverUrl: currentSettings.edgeServerUrl },
+        { type: MSG.EDGE_HEALTH, engine: 'edge', serverUrl: currentSettings.edgeServerUrl },
         (resp) => {
           if (!chromeApi.runtime.lastError && resp && resp.ok) {
             els.edgeStatus.textContent = '● 本地服务已连接';
@@ -153,7 +167,7 @@
     }
 
     function syncUI(settings) {
-      els.engineSelect.value = settings.ttsEngine || 'edge';
+      els.engineSelect.value = settings.ttsEngine || 'edge-direct';
       els.rateRange.value = String(settings.rate);
       els.rateValue.textContent = formatRate(settings.rate);
       els.volumeRange.value = String(settings.volume);
@@ -177,7 +191,7 @@
     });
 
     els.voiceSelect.addEventListener('change', () => {
-      if (currentSettings.ttsEngine === 'edge') {
+      if (isEdgeEngine(currentSettings.ttsEngine)) {
         savePatch({ edgeVoiceName: els.voiceSelect.value });
       } else {
         savePatch({ voiceName: els.voiceSelect.value });
@@ -237,12 +251,16 @@
       chromeApi.runtime.sendMessage({ type: MSG.GET_VOICES }, (resp) => {
         if (!chromeApi.runtime.lastError && resp && resp.ok) {
           systemVoices = resp.voices || [];
-          if (currentSettings.ttsEngine !== 'edge') renderVoiceOptions();
+          if (!isEdgeEngine(currentSettings.ttsEngine)) renderVoiceOptions();
         }
       });
 
       chromeApi.runtime.sendMessage(
-        { type: MSG.EDGE_GET_VOICES, serverUrl: currentSettings.edgeServerUrl },
+        {
+          type: MSG.EDGE_GET_VOICES,
+          engine: currentSettings.ttsEngine,
+          serverUrl: currentSettings.edgeServerUrl
+        },
         (resp) => {
           if (
             !chromeApi.runtime.lastError &&
@@ -252,7 +270,7 @@
             resp.voices.length > 0
           ) {
             edgeVoices = resp.voices;
-            if (currentSettings.ttsEngine === 'edge') renderVoiceOptions();
+            if (isEdgeEngine(currentSettings.ttsEngine)) renderVoiceOptions();
           }
         }
       );

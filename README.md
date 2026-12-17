@@ -7,10 +7,11 @@
 ## 核心特性
 
 - **多种触发方式**：选中任意文本后按 **`Control + S`**（macOS / 通用）或点击浮出的「朗读」按钮，也支持右键菜单与工具栏弹窗启动。
-- **自然流畅的流式语音（Edge Neural TTS）**：
-  - 内置本地轻量代理服务，支持 **晓晓（温暖自然女声）**、**云希（阳光男声）**、**云健**、**晓伊**、台湾/粤语及多款英文 Neural 音色。
-  - **真流式边下边播（NDJSON + MSE）** + **提前 2 句预加载**，大幅降低长句首音等待时间，句间零停顿衔接。
-  - 若未启动本地服务，自动熔断并无缝降级为 Chrome 系统原生 `chrome.tts`，随时可用。
+- **零外部依赖 · 插件内置 Edge Neural 流式语音（默认推荐）**：
+  - 直接在 Chrome 扩展后台通过 `declarativeNetRequest` + Web Crypto（`Sec-MS-GEC v2`）+ 原生 `WebSocket` 直连微软 Edge Neural TTS，**无需安装 Python 或启动任何本地服务，装完插件即可开箱即用**！
+  - 内置 **晓晓（温暖自然女声）**、**云希（阳光男声）**、**云健**、**晓伊**、台湾/粤语及多款英文 Neural 音色。
+  - **真流式边下边播（MSE）** + **提前 2 句预加载**，大幅降低长句首音等待时间，句间零停顿衔接。
+  - 同时保留可选的本地 Python 代理模式（`tts_server/`）与纯离线系统语音（`chrome.tts`），网络异常时自动熔断并无缝回退系统语音。
 - **无侵入双层高亮**：基于 Chrome 原生 CSS Custom Highlight API（`::highlight`），**不修改原网页 DOM**，提供句子级底色 + 词级强调色双层同步高亮，并提供 4 套配色主题。
 - **视口自动居中**：朗读推进时平滑滚动网页或内部滚动容器，将当前朗读文字保持在浏览器显示区正中；检测到用户主动滚轮查看上下文时自动暂停居中 6 秒，绝不抢滚动条，点击「居中」可随时回到朗读处。
 - **智能跳过难读内容**：双层过滤（DOM 语义 + 文本正则），默认静默跳过并在控台统计：
@@ -40,29 +41,21 @@ cd chrome_speaker
 3. 点击 **加载已解压的扩展程序（Load unpacked）**，选择本项目根目录
 4. （可选）如需在本地 `file://` 页面试用，点击扩展「详细信息」开启 **允许访问文件网址**
 
-### 3. 启动微软 Edge Neural 本地语音服务（推荐）
+### 3. 开始使用（免 Python，开箱即用）
 
-需要安装 [uv](https://docs.astral.sh/uv/)（或 Python 3.10+ 配合 `pip install -r tts_server/requirements.txt`）。
-
-- **方式 A：临时前台启动**
-  ```bash
-  ./tts_server/start.sh
-  ```
-- **方式 B：macOS 一键设为开机自启（推荐）**
-  ```bash
-  ./tts_server/install-launchagent.sh
-  ```
-  该脚本会配置 `~/Library/LaunchAgents/com.chrome-reader.edge-tts.plist`，登录系统自动后台运行，异常退出自动拉起，并启用**按天滚动日志（最多保留 3 个文件）**。
-
-  > 卸载开机自启：`./tts_server/uninstall-launchagent.sh`
-
-### 4. 开始使用
-
-1. 点开工具栏 **Chrome Reader** 图标，确认语音引擎处显示 **`● 本地服务已连接`**（若未启动本地服务，也可切换为「系统内置语音」纯离线使用）。
+1. 点开工具栏 **Chrome Reader** 图标，默认已选中 **「微软 Edge Neural · 插件内置直连（免 Python · 推荐）」**，顶部显示 **`● 插件内置直连就绪`**。
 2. 在任意网页、飞书文档或内置演示页 `demo/test-page.html` 中选中一段文字：
    - 按 **`Control + S`** 或点击浮出的 **「朗读」** 按钮开始朗读；
    - 按 **`Alt + P`** 暂停/继续，按 **`Esc`** 停止并关闭控台；
    - 在底部悬浮控台可随时切换音色、调整语速、开启 **「连读」**、点击 **「居中」** 或调整 **「过滤」** 开关。
+
+### 4. （可选）使用本地 Python 代理服务作为备用引擎
+
+如果希望使用本地 Python 代理（可在 Popup 切换为「微软 Edge Neural · 本地代理服务」），需安装 [uv](https://docs.astral.sh/uv/)（或 Python 3.10+ 配合 `pip install -r tts_server/requirements.txt`）：
+
+- **临时前台启动**：`./tts_server/start.sh`
+- **macOS 一键开机自启（严格幂等 + 按天滚动最多 3 份日志）**：`./tts_server/install-launchagent.sh`
+- **卸载开机自启**：`./tts_server/uninstall-launchagent.sh`
 
 ---
 

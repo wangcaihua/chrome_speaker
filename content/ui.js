@@ -543,8 +543,8 @@
     }
 
     _applySettings(settings) {
-      const activeVoice =
-        settings.ttsEngine === 'edge' ? settings.edgeVoiceName || '' : settings.voiceName || '';
+      const isEdge = settings.ttsEngine === 'edge' || settings.ttsEngine === 'edge-direct';
+      const activeVoice = isEdge ? settings.edgeVoiceName || '' : settings.voiceName || '';
       if (
         this.els.voiceSelect.options.length > 0 &&
         [...this.els.voiceSelect.options].some((o) => o.value === activeVoice)

@@ -217,7 +217,7 @@
       onCenterNow: () => highlighter.resumeCenteringAndScrollNow(),
       onVoiceChange: (voiceValue) => {
         edgePlayer.unlock(settings.volume);
-        if (settings.ttsEngine === 'edge') {
+        if (settings.ttsEngine === 'edge' || settings.ttsEngine === 'edge-direct') {
           updateSettings({ edgeVoiceName: voiceValue });
         } else {
           updateSettings({ voiceName: voiceValue });
@@ -244,8 +244,12 @@
       ui.setUserScrollPaused(isUserPaused);
     });
 
+    function isEdgeEngine(engine) {
+      return engine === 'edge' || engine === 'edge-direct';
+    }
+
     function refreshUIVoices() {
-      if (settings.ttsEngine === 'edge') {
+      if (isEdgeEngine(settings.ttsEngine)) {
         ui.setVoices(edgeVoices, settings.edgeVoiceName, { includeDefaultOption: false });
       } else {
         ui.setVoices(systemVoices, settings.voiceName, { includeDefaultOption: true });
@@ -266,11 +270,15 @@
       chromeApi.runtime.sendMessage({ type: MSG.GET_VOICES }, (resp) => {
         if (!chromeApi.runtime.lastError && resp && resp.ok) {
           systemVoices = resp.voices || [];
-          if (settings.ttsEngine !== 'edge') refreshUIVoices();
+          if (!isEdgeEngine(settings.ttsEngine)) refreshUIVoices();
         }
       });
       chromeApi.runtime.sendMessage(
-        { type: MSG.EDGE_GET_VOICES, serverUrl: settings.edgeServerUrl },
+        {
+          type: MSG.EDGE_GET_VOICES,
+          engine: settings.ttsEngine,
+          serverUrl: settings.edgeServerUrl
+        },
         (resp) => {
           if (
             !chromeApi.runtime.lastError &&
@@ -280,7 +288,7 @@
             resp.voices.length > 0
           ) {
             edgeVoices = resp.voices;
-            if (settings.ttsEngine === 'edge') refreshUIVoices();
+            if (isEdgeEngine(settings.ttsEngine)) refreshUIVoices();
           }
         }
       );
@@ -626,11 +634,12 @@
         skippedStats: state.skippedStats
       });
 
-      if (settings.ttsEngine === 'edge' && now() >= edgeOfflineUntil) {
+      if (isEdgeEngine(settings.ttsEngine) && now() >= edgeOfflineUntil) {
         // Stop any lingering system TTS
         safeSendMessage({ type: MSG.STOP_SPEAK });
 
         const edgeOpts = {
+          engine: settings.ttsEngine,
           serverUrl: settings.edgeServerUrl,
           voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
           rate: settings.rate,
@@ -660,9 +669,13 @@
             }
             if (!fallbackNoticeShown) {
               fallbackNoticeShown = true;
+              const offlineMsg =
+                settings.ttsEngine === 'edge-direct'
+                  ? '微软 Edge 内置直连暂不可用，已临时回退系统语音'
+                  : '本地 Edge 语音服务未启动，已临时回退系统语音';
               const reason =
                 err && err.offline
-                  ? '本地 Edge 语音服务未启动，已临时回退系统语音'
+                  ? offlineMsg
                   : `Edge 语音出错，已回退系统语音：${(err && err.message) || ''}`;
               ui.showToast(reason, 3600);
             }
