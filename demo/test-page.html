@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chrome Reader 功能测试页</title>
+  <style>
+    body {
+      max-width: 760px;
+      margin: 40px auto 300px;
+      padding: 0 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      line-height: 1.9;
+      color: #1e293b;
+      background: #f8fafc;
+    }
+    h1, h2 { color: #0f172a; }
+    .tip {
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      color: #1e40af;
+      margin-bottom: 24px;
+    }
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 16px;
+      border-radius: 10px;
+      overflow-x: auto;
+      line-height: 1.5;
+    }
+    code {
+      background: #e2e8f0;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9em;
+    }
+    pre code { background: transparent; padding: 0; }
+    .katex-display {
+      text-align: center;
+      padding: 14px;
+      margin: 16px 0;
+      background: #ffffff;
+      border: 1px dashed #cbd5e1;
+      border-radius: 8px;
+      font-family: "Times New Roman", serif;
+      font-size: 1.15em;
+    }
+    .spacer { margin: 36px 0; }
+  </style>
+</head>
+<body>
+  <h1>Chrome Reader 智能网页朗读测试页</h1>
+  <div class="tip">
+    <strong>测试方法：</strong>全选或拖动选中下面任意多段内容，直接按 <code>Control + S</code> 或点击浮出的「朗读」按钮（也可右键 → 朗读选中文本），观察双层高亮、视口自动居中、切换声音以及代码/公式/表格/图注智能跳过效果。
+  </div>
+
+  <h2>一、中文段落与智能跳过代码</h2>
+  <p>
+    在日常阅读技术博客或论文时，我们经常希望一边听文章内容，一边让眼睛轻松跟读。使用 Chrome Reader 时，正在朗读的句子会以柔和的底色高亮，正在读的词语会以更深的强调色同步推进，并且页面会自动平滑滚动，将当前阅读位置始终保持在浏览器视口的正中央。
+  </p>
+  <p>
+    下面是一段示例代码，默认会被智能跳过，不会把一堆花括号和分号念出来：
+  </p>
+  <pre><code>function attention(Q, K, V) {
+  const scores = matmul(Q, transpose(K));
+  return matmul(softmax(scores), V);
+}</code></pre>
+  <p>
+    而正文里的短术语如 <code>Transformer</code> 或 <code>React</code> 会自然保留并正常朗读，但像 <code>const result = items.filter(x =&gt; x.id !== null);</code> 这样复杂的行内代码表达式会被智能跳过。
+  </p>
+
+  <div class="spacer"></div>
+
+  <h2>二、数学公式、链接与价格区分</h2>
+  <p>
+    论文中经常出现复杂的数学公式，例如下面的 KaTeX 公式块和原始 LaTeX 公式。朗读器应当自动跳过它们，同时保留正文中的普通价格数字（比如 $100 到 $200 美元）。
+  </p>
+  <div class="katex-display">
+    Attention(Q, K, V) = softmax(Q Kᵀ / √d_k) V
+  </div>
+  <p>
+    此外，原始文本里的行内公式 $E = mc^2$、展示公式 $$\sum_{i=1}^{n} x_i^2$$、长网址 https://developer.chrome.com/docs/extensions/reference/api/tts 以及文献引用标注 [1, 2] 都会被自动过滤，让听感更像播客。
+  </p>
+
+  <div class="spacer"></div>
+
+  <h2>三、表格与图片 Caption 智能跳过测试</h2>
+  <p>
+    论文和评测报告中常见的数据表格与图片说明，逐格朗读非常破坏节奏。下面这个表格和图注都会被自动静默跳过：
+  </p>
+  <table style="width:100%; border-collapse:collapse; background:#fff; margin:14px 0;">
+    <thead>
+      <tr style="background:#e2e8f0;">
+        <th style="padding:8px; border:1px solid #cbd5e1; text-align:left;">模型</th>
+        <th style="padding:8px; border:1px solid #cbd5e1; text-align:left;">吞吐量 (tok/s)</th>
+        <th style="padding:8px; border:1px solid #cbd5e1; text-align:left;">延迟 (ms)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td style="padding:8px; border:1px solid #cbd5e1;">Baseline</td>
+        <td style="padding:8px; border:1px solid #cbd5e1;">120.4</td>
+        <td style="padding:8px; border:1px solid #cbd5e1;">48.2</td>
+      </tr>
+      <tr>
+        <td style="padding:8px; border:1px solid #cbd5e1;">Optimized</td>
+        <td style="padding:8px; border:1px solid #cbd5e1;">318.9</td>
+        <td style="padding:8px; border:1px solid #cbd5e1;">18.5</td>
+      </tr>
+    </tbody>
+  </table>
+  <figure style="margin:18px 0; text-align:center;">
+    <div style="height:100px; border-radius:10px; background:linear-gradient(135deg,#dbeafe,#ede9fe); display:flex; align-items:center; justify-content:center; color:#475569; font-weight:600;">
+      [示意图占位区域]
+    </div>
+    <figcaption style="margin-top:8px; font-size:0.9em; color:#64748b;">
+      图 1：系统整体架构与数据流示意（这段图片说明会被智能跳过）。
+    </figcaption>
+  </figure>
+  <p>
+    跳过表格与图片说明后，朗读会无缝衔接到这里继续念正文。
+  </p>
+
+  <div class="spacer"></div>
+
+  <h2>四、英文段落与缩写分句测试</h2>
+  <p>
+    Reading long technical articles on screen can be tiring. Dr. Smith found that listening at 1.25x speed improves focus, e.g. when reviewing documentation or research papers. Even when a sentence includes decimals like 3.14 or abbreviations like Fig. 2, the splitter keeps the sentence intact instead of breaking it awkwardly.
+  </p>
+  <p>
+    As the reader progresses down this page, notice how the viewport gently scrolls to keep the highlighted sentence centered. If you manually scroll away with your mouse wheel to check an earlier paragraph, auto-centering pauses briefly so it never fights your scrollbar, and you can click the center button at any time to jump right back.
+  </p>
+  <p>
+    最后一段用于验证长页面底部的居中滚动与结束提示。你可以在底部悬浮控制条中随时切换不同的系统声音、调整朗读语速，或点击“过滤”即时开关各项智能跳过规则。感谢测试！
+  </p>
+</body>
+</html>

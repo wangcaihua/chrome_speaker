@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chrome Reader 设置</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="title-wrap">
+        <h1>Chrome Reader</h1>
+        <span class="subtitle">智能网页朗读助手</span>
+      </div>
+      <button id="btn-read-now" class="primary-btn" type="button">朗读选中文本</button>
+    </header>
+
+    <section class="card">
+      <div class="field">
+        <div class="label-row">
+          <label for="engine-select">语音引擎</label>
+          <span id="edge-status" class="status-badge">检测中...</span>
+        </div>
+        <select id="engine-select">
+          <option value="edge">微软 Edge Neural（免费 · 晓晓/云希超自然中文）</option>
+          <option value="system">系统内置语音（chrome.tts · 纯离线）</option>
+        </select>
+        <div id="edge-hint" class="edge-hint" style="display:none;">
+          本地服务未启动，终端运行：<code>./tts_server/start.sh</code>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="voice-select">朗读声音</label>
+        <select id="voice-select"></select>
+      </div>
+
+      <div class="field">
+        <div class="label-row">
+          <label for="rate-range">朗读语速</label>
+          <span id="rate-value" class="value-tag">1.0x</span>
+        </div>
+        <input id="rate-range" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+      </div>
+
+      <div class="field">
+        <div class="label-row">
+          <label for="volume-range">音量</label>
+          <span id="volume-value" class="value-tag">100%</span>
+        </div>
+        <input id="volume-range" type="range" min="0.1" max="1.0" step="0.05" value="1.0" />
+      </div>
+
+      <div class="field">
+        <label>高亮配色</label>
+        <div class="theme-group" id="theme-group"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-title">智能跳过</div>
+      <label class="toggle-row">
+        <span>跳过代码块与代码片段</span>
+        <input type="checkbox" id="opt-code" />
+      </label>
+      <label class="toggle-row">
+        <span>跳过数学公式（KaTeX / MathJax / LaTeX）</span>
+        <input type="checkbox" id="opt-formula" />
+      </label>
+      <label class="toggle-row">
+        <span>跳过表格（Table）</span>
+        <input type="checkbox" id="opt-table" />
+      </label>
+      <label class="toggle-row">
+        <span>跳过图片与图表说明（Caption）</span>
+        <input type="checkbox" id="opt-caption" />
+      </label>
+      <label class="toggle-row">
+        <span>跳过网址链接、UUID 与长哈希串</span>
+        <input type="checkbox" id="opt-url" />
+      </label>
+      <label class="toggle-row">
+        <span>跳过文献引用标注（如 [1], [2-4]）</span>
+        <input type="checkbox" id="opt-cite" />
+      </label>
+    </section>
+
+    <section class="card">
+      <div class="section-title">阅读体验</div>
+      <label class="toggle-row">
+        <span>朗读时自动将高亮文字居中显示</span>
+        <input type="checkbox" id="opt-center" />
+      </label>
+      <label class="toggle-row">
+        <span>读完选区后自动连读后续正文直到全文结束</span>
+        <input type="checkbox" id="opt-continue" />
+      </label>
+      <label class="toggle-row">
+        <span>选中文本时浮出“朗读”快捷按钮</span>
+        <input type="checkbox" id="opt-sel-btn" />
+      </label>
+    </section>
+
+    <footer class="footer">
+      <span>快捷键：<code>Control+S</code> 朗读选中 · <code>Alt+P</code> 暂停/继续</span>
+    </footer>
+  </div>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+:root {
+  --cr-sentence-bg: rgba(255, 213, 79, 0.35);
+  --cr-word-bg: rgba(255, 160, 0, 0.58);
+  --cr-word-color: inherit;
+}
+
+::highlight(chrome-reader-sentence) {
+  background-color: var(--cr-sentence-bg);
+}
+
+::highlight(chrome-reader-word) {
+  background-color: var(--cr-word-bg);
+  color: var(--cr-word-color);
+}

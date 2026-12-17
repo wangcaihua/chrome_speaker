@@ -1,0 +1,66 @@
+{
+  "manifest_version": 3,
+  "name": "Chrome Reader - 智能网页朗读",
+  "version": "1.0.0",
+  "description": "选中网页文本智能朗读：支持切换声音、无侵入双层高亮、视口自动居中，以及智能跳过代码、公式和链接。",
+  "permissions": [
+    "tts",
+    "storage",
+    "contextMenus",
+    "clipboardRead"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Chrome Reader 设置",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": [
+        "shared/defaults.js",
+        "content/skip-rules.js",
+        "content/splitter.js",
+        "content/extractor.js",
+        "content/highlighter.js",
+        "content/edge-player.js",
+        "content/ui.js",
+        "content/main.js"
+      ],
+      "css": ["content/highlight.css"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "read-selection": {
+      "suggested_key": {
+        "default": "Alt+R",
+        "mac": "MacCtrl+S"
+      },
+      "description": "朗读当前选中的文本"
+    },
+    "toggle-pause": {
+      "suggested_key": {
+        "default": "Alt+P"
+      },
+      "description": "暂停或继续朗读"
+    }
+  }
+}
