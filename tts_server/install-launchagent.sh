@@ -3,6 +3,9 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 LABEL="com.chrome-reader.edge-tts"
+UID_NUM="$(id -u)"
+DOMAIN_TARGET="gui/${UID_NUM}"
+SERVICE_TARGET="${DOMAIN_TARGET}/${LABEL}"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/${LABEL}.plist"
 LOG_DIR="$HOME/Library/Logs/chrome-reader-edge-tts"
@@ -49,24 +52,14 @@ ESC_LAUNCH_PATH="$(xml_escape "$LAUNCH_PATH")"
 mkdir -p "$PLIST_DIR" "$LOG_DIR"
 rm -f "$OLD_LOG_FILE"
 
-# Stop existing LaunchAgent if loaded
-launchctl bootout "gui/$(id -u)/${LABEL}" >/dev/null 2>&1 || true
+# Atomic plist generation + validation before touching existing config
+TMP_PLIST="$(mktemp "${PLIST_PATH}.XXXXXX")"
+cleanup_tmp() {
+  rm -f "$TMP_PLIST"
+}
+trap cleanup_tmp EXIT
 
-# Stop any manually started server currently holding the port
-if command -v lsof >/dev/null 2>&1; then
-  EXISTING_PIDS="$(lsof -ti "tcp:${PORT}" -sTCP:LISTEN || true)"
-  if [ -n "$EXISTING_PIDS" ]; then
-    echo "Stopping existing process on port ${PORT}..."
-    while IFS= read -r pid; do
-      if [[ "$pid" =~ ^[0-9]+$ ]]; then
-        kill "$pid" >/dev/null 2>&1 || true
-      fi
-    done <<< "$EXISTING_PIDS"
-    sleep 1
-  fi
-fi
-
-cat > "$PLIST_PATH" <<EOF
+cat > "$TMP_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -102,16 +95,79 @@ cat > "$PLIST_PATH" <<EOF
 </plist>
 EOF
 
-plutil -lint "$PLIST_PATH" >/dev/null
+plutil -lint "$TMP_PLIST" >/dev/null
 
-launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
-launchctl enable "gui/$(id -u)/${LABEL}"
+is_service_loaded() {
+  launchctl print "$SERVICE_TARGET" >/dev/null 2>&1
+}
 
-echo "已安装并启动开机自启服务：${LABEL}"
+wait_until_unloaded() {
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if ! is_service_loaded; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 0
+}
+
+stop_port_listeners() {
+  if ! command -v lsof >/dev/null 2>&1; then
+    return 0
+  fi
+  local existing_pids pid i
+  existing_pids="$(lsof -ti "tcp:${PORT}" -sTCP:LISTEN || true)"
+  if [ -z "$existing_pids" ]; then
+    return 0
+  fi
+  echo "Stopping existing process on port ${PORT}..."
+  while IFS= read -r pid; do
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+      kill "$pid" >/dev/null 2>&1 || true
+    fi
+  done <<< "$existing_pids"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -z "$(lsof -ti "tcp:${PORT}" -sTCP:LISTEN || true)" ]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
+# Fast idempotent path: plist unchanged & service already loaded -> kickstart in-place
+if [ -f "$PLIST_PATH" ] && cmp -s "$TMP_PLIST" "$PLIST_PATH" && is_service_loaded; then
+  rm -f "$TMP_PLIST"
+  launchctl enable "$SERVICE_TARGET" >/dev/null 2>&1 || true
+  launchctl kickstart -k "$SERVICE_TARGET"
+  echo "配置未变更，已原地平滑重启服务：${LABEL}"
+else
+  # Full idempotent install / update path
+  if is_service_loaded; then
+    launchctl bootout "$SERVICE_TARGET" >/dev/null 2>&1 || true
+    wait_until_unloaded
+  fi
+  stop_port_listeners
+
+  mv "$TMP_PLIST" "$PLIST_PATH"
+  launchctl bootstrap "$DOMAIN_TARGET" "$PLIST_PATH"
+  launchctl enable "$SERVICE_TARGET" >/dev/null 2>&1 || true
+  echo "已安装并启动开机自启服务：${LABEL}"
+fi
+
 echo "配置文件：${PLIST_PATH}"
 echo "滚动日志目录：${LOG_DIR}（按天滚动，最多保留 3 个文件）"
-sleep 1
-if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+
+HEALTH_OK=0
+for _ in 1 2 3 4 5 6; do
+  if curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    HEALTH_OK=1
+    break
+  fi
+  sleep 0.5
+done
+
+if [ "$HEALTH_OK" -eq 1 ]; then
   echo "健康检查通过：http://127.0.0.1:${PORT}/health"
 else
   echo "服务正在初始化中，稍等几秒可运行 curl http://127.0.0.1:${PORT}/health 确认。"
