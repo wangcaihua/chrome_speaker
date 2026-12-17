@@ -7,9 +7,51 @@
     'TFOOT', 'TH', 'THEAD', 'TR', 'UL', 'BR'
   ]);
 
-  const INVISIBLE_CHAR_RE = /[\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]/g;
+  const INVISIBLE_CHAR_RE = /[\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]/;
   const STRIP_SEARCH_RE = /[\s\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]+/g;
   const IS_IGNORED_CHAR_RE = /[\s\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]/;
+
+  const NON_BODY_CHROME_SELECTORS = [
+    'nav',
+    'aside',
+    'footer',
+    'header',
+    '[role="navigation"]',
+    '[role="complementary"]',
+    '[role="banner"]',
+    '[role="contentinfo"]',
+    '[class*="sidebar"]',
+    '[class*="comment-list"]',
+    '[class*="comments"]'
+  ].join(',');
+
+  const MAIN_ROOT_SELECTORS = [
+    '.page-block-children',
+    '.docx-editor',
+    '.bear-web-x-container',
+    '[data-content-editable-root="true"]',
+    '.notion-page-content',
+    'article',
+    'main',
+    '[role="main"]',
+    '.markdown-body',
+    '.post-content',
+    '.article-content',
+    '.entry-content',
+    '#mw-content-text'
+  ];
+
+  function getSkipRules() {
+    if (globalScope.ChromeReaderSkipRules) return globalScope.ChromeReaderSkipRules;
+    if (typeof require === 'function') return require('./skip-rules.js');
+    return null;
+  }
+
+  function getSplitter() {
+    if (globalScope.ChromeReaderSplitter) return globalScope.ChromeReaderSplitter;
+    if (typeof require === 'function') return require('./splitter.js');
+    return null;
+  }
 
   function stripInvisibleRanges(rawText) {
     const keptRuns = [];
@@ -17,13 +59,11 @@
     for (let i = 0; i < rawText.length; i++) {
       const ch = rawText[i];
       if (INVISIBLE_CHAR_RE.test(ch)) {
-        INVISIBLE_CHAR_RE.lastIndex = 0;
         if (start !== -1) {
           keptRuns.push({ start, end: i });
           start = -1;
         }
       } else {
-        INVISIBLE_CHAR_RE.lastIndex = 0;
         if (start === -1) start = i;
       }
     }
@@ -43,58 +83,64 @@
   }
 
   /**
-   * Check whether a TextNode sits inside a skippable ancestor element.
-   * Returns { element, reason } for the highest skippable ancestor, or null.
+   * Create a shared extraction context with per-extraction memoized ancestor skip caching
+   * (avoiding repeated getComputedStyle calls across sibling text nodes).
    */
-  function findSkippedAncestor(textNode, settings) {
-    const { getElementSkipReason } = globalScope.ChromeReaderSkipRules;
-    let cur = textNode.parentElement;
-    let skipped = null;
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      const reason = getElementSkipReason(cur, settings);
-      if (reason) {
-        skipped = { element: cur, reason };
-      }
-      cur = cur.parentElement;
-    }
-    return skipped;
-  }
-
-  /**
-   * Extract readable sentences and exact DOM segment mappings from the current Selection.
-   */
-  function extractFromSelection(selection, settings) {
-    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
-      return null;
-    }
-
-    const { findSkippedTextRanges } = globalScope.ChromeReaderSkipRules;
-    const { splitBlocksToSentences } = globalScope.ChromeReaderSplitter;
+  function createExtractionContext(settings = {}, baseOffset = 0) {
+    const { getElementSkipReason, findSkippedTextRanges } = getSkipRules();
+    const { splitBlocksToSentences } = getSplitter();
 
     const segments = []; // { textStart, textEnd, node, nodeStart, nodeEnd }
     const blocks = [];   // { text, globalStart }
     const skippedElementsSeen = new Set();
     const skippedStats = { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 };
+    const ancestorSkipCache = new Map();
 
-    let globalCursor = 0;
+    let globalCursor = baseOffset;
     let currentBlockText = '';
-    let currentBlockStart = 0;
+    let currentBlockStart = baseOffset;
     let lastBlockElement = null;
 
-    const flushBlock = () => {
+    function findSkippedAncestor(textNode) {
+      const chain = [];
+      let cur = textNode && textNode.parentElement;
+      let result = null;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (ancestorSkipCache.has(cur)) {
+          result = ancestorSkipCache.get(cur);
+          break;
+        }
+        chain.push(cur);
+        cur = cur.parentElement;
+      }
+      // Walk top-down so the highest skippable ancestor wins and children reuse its result
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const el = chain[i];
+        if (!result) {
+          const reason = getElementSkipReason(el, settings);
+          if (reason) {
+            result = { element: el, reason };
+          }
+        }
+        ancestorSkipCache.set(el, result);
+      }
+      return result;
+    }
+
+    function flushBlock() {
       if (currentBlockText.length > 0) {
         blocks.push({
           text: currentBlockText,
           globalStart: currentBlockStart
         });
-        // Add virtual newline separator between blocks so global offsets stay unique
+        // Virtual newline separator between blocks so global offsets stay unique
         globalCursor += 1;
         currentBlockText = '';
         currentBlockStart = globalCursor;
       }
-    };
+    }
 
-    const appendKeptSlice = (node, nodeStart, nodeEnd, rawSlice) => {
+    function appendKeptSlice(node, nodeStart, nodeEnd, rawSlice) {
       if (nodeEnd <= nodeStart || !rawSlice) return;
       // Strip invisible zero-width characters (e.g. Feishu Docs \u200b between spans) while keeping exact DOM offsets
       const runs = stripInvisibleRanges(rawSlice);
@@ -112,7 +158,94 @@
         currentBlockText += sub;
         globalCursor = textEnd;
       }
+    }
+
+    function processTextNode(textNode, root, sliceStart, sliceEnd) {
+      const fullNodeText = textNode.nodeValue || '';
+      if (!fullNodeText) return;
+
+      const skippedAncestor = findSkippedAncestor(textNode);
+      if (skippedAncestor) {
+        if (
+          skippedAncestor.reason !== 'hidden' &&
+          !skippedElementsSeen.has(skippedAncestor.element)
+        ) {
+          skippedElementsSeen.add(skippedAncestor.element);
+          if (skippedStats[skippedAncestor.reason] !== undefined) {
+            skippedStats[skippedAncestor.reason] += 1;
+          }
+        }
+        return;
+      }
+
+      const start = sliceStart !== undefined ? sliceStart : 0;
+      const end = sliceEnd !== undefined ? sliceEnd : fullNodeText.length;
+      if (end <= start) return;
+
+      const blockEl = findClosestBlockAncestor(textNode, root);
+      if (lastBlockElement && blockEl !== lastBlockElement) {
+        flushBlock();
+      }
+      lastBlockElement = blockEl;
+
+      const rawText = fullNodeText.slice(start, end);
+      const skippedRanges = findSkippedTextRanges(rawText, settings);
+
+      if (skippedRanges.length === 0) {
+        appendKeptSlice(textNode, start, end, rawText);
+      } else {
+        let cursor = 0;
+        for (const sr of skippedRanges) {
+          if (sr.start > cursor) {
+            appendKeptSlice(
+              textNode,
+              start + cursor,
+              start + sr.start,
+              rawText.slice(cursor, sr.start)
+            );
+          }
+          if (skippedStats[sr.reason] !== undefined) {
+            skippedStats[sr.reason] += 1;
+          }
+          cursor = sr.end;
+        }
+        if (cursor < rawText.length) {
+          appendKeptSlice(
+            textNode,
+            start + cursor,
+            start + rawText.length,
+            rawText.slice(cursor)
+          );
+        }
+      }
+    }
+
+    function finalize(includeNextBaseOffset = false) {
+      flushBlock();
+      const sentences = splitBlocksToSentences(blocks);
+      const result = { sentences, segments, skippedStats };
+      if (includeNextBaseOffset) {
+        result.nextBaseOffset = globalCursor;
+      }
+      return result;
+    }
+
+    return {
+      processTextNode,
+      flushBlock,
+      finalize
     };
+  }
+
+  /**
+   * Extract readable sentences and exact DOM segment mappings from the current Selection.
+   */
+  function extractFromSelection(selection, settings) {
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      return null;
+    }
+
+    const ctx = createExtractionContext(settings, 0);
 
     for (let r = 0; r < selection.rangeCount; r++) {
       const range = selection.getRangeAt(r);
@@ -144,72 +277,16 @@
       }
 
       for (const textNode of textNodes) {
-        const skippedAncestor = findSkippedAncestor(textNode, settings);
-        if (skippedAncestor) {
-          if (
-            skippedAncestor.reason !== 'hidden' &&
-            !skippedElementsSeen.has(skippedAncestor.element)
-          ) {
-            skippedElementsSeen.add(skippedAncestor.element);
-            if (skippedStats[skippedAncestor.reason] !== undefined) {
-              skippedStats[skippedAncestor.reason] += 1;
-            }
-          }
-          continue;
-        }
-
-        const fullNodeText = textNode.nodeValue || '';
+        const fullLen = (textNode.nodeValue || '').length;
         const sliceStart = textNode === range.startContainer ? range.startOffset : 0;
-        const sliceEnd = textNode === range.endContainer ? range.endOffset : fullNodeText.length;
-        if (sliceEnd <= sliceStart) continue;
-
-        const blockEl = findClosestBlockAncestor(textNode, root);
-        if (lastBlockElement && blockEl !== lastBlockElement) {
-          flushBlock();
-        }
-        lastBlockElement = blockEl;
-
-        const rawText = fullNodeText.slice(sliceStart, sliceEnd);
-        const skippedRanges = findSkippedTextRanges(rawText, settings);
-
-        if (skippedRanges.length === 0) {
-          appendKeptSlice(textNode, sliceStart, sliceEnd, rawText);
-        } else {
-          let cursor = 0;
-          for (const sr of skippedRanges) {
-            if (sr.start > cursor) {
-              appendKeptSlice(
-                textNode,
-                sliceStart + cursor,
-                sliceStart + sr.start,
-                rawText.slice(cursor, sr.start)
-              );
-            }
-            if (skippedStats[sr.reason] !== undefined) {
-              skippedStats[sr.reason] += 1;
-            }
-            cursor = sr.end;
-          }
-          if (cursor < rawText.length) {
-            appendKeptSlice(
-              textNode,
-              sliceStart + cursor,
-              sliceStart + rawText.length,
-              rawText.slice(cursor)
-            );
-          }
-        }
+        const sliceEnd = textNode === range.endContainer ? range.endOffset : fullLen;
+        ctx.processTextNode(textNode, root, sliceStart, sliceEnd);
       }
 
-      flushBlock();
+      ctx.flushBlock();
     }
 
-    const sentences = splitBlocksToSentences(blocks);
-    return {
-      sentences,
-      segments,
-      skippedStats
-    };
+    return ctx.finalize();
   }
 
   /**
@@ -266,98 +343,19 @@
    */
   function extractFromElements(elements, settings) {
     if (!elements || elements.length === 0) return null;
-    const { findSkippedTextRanges } = globalScope.ChromeReaderSkipRules;
-    const { splitBlocksToSentences } = globalScope.ChromeReaderSplitter;
-
-    const segments = [];
-    const blocks = [];
-    const skippedElementsSeen = new Set();
-    const skippedStats = { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 };
-
-    let globalCursor = 0;
-    let currentBlockText = '';
-    let currentBlockStart = 0;
-    let lastBlockElement = null;
-
-    const flushBlock = () => {
-      if (currentBlockText.length > 0) {
-        blocks.push({ text: currentBlockText, globalStart: currentBlockStart });
-        globalCursor += 1;
-        currentBlockText = '';
-        currentBlockStart = globalCursor;
-      }
-    };
-
-    const appendKeptSlice = (node, nodeStart, nodeEnd, rawSlice) => {
-      if (nodeEnd <= nodeStart || !rawSlice) return;
-      const runs = stripInvisibleRanges(rawSlice);
-      for (const run of runs) {
-        const sub = rawSlice.slice(run.start, run.end).replace(/[\r\n\t]/g, ' ');
-        const textStart = globalCursor;
-        const textEnd = textStart + sub.length;
-        segments.push({
-          textStart,
-          textEnd,
-          node,
-          nodeStart: nodeStart + run.start,
-          nodeEnd: nodeStart + run.end
-        });
-        currentBlockText += sub;
-        globalCursor = textEnd;
-      }
-    };
+    const ctx = createExtractionContext(settings, 0);
 
     for (const root of elements) {
       if (!root || !root.isConnected) continue;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       let textNode;
       while ((textNode = walker.nextNode())) {
-        if (!textNode.nodeValue) continue;
-        const skippedAncestor = findSkippedAncestor(textNode, settings);
-        if (skippedAncestor) {
-          if (
-            skippedAncestor.reason !== 'hidden' &&
-            !skippedElementsSeen.has(skippedAncestor.element)
-          ) {
-            skippedElementsSeen.add(skippedAncestor.element);
-            if (skippedStats[skippedAncestor.reason] !== undefined) {
-              skippedStats[skippedAncestor.reason] += 1;
-            }
-          }
-          continue;
-        }
-
-        const blockEl = findClosestBlockAncestor(textNode, root);
-        if (lastBlockElement && blockEl !== lastBlockElement) {
-          flushBlock();
-        }
-        lastBlockElement = blockEl;
-
-        const rawText = textNode.nodeValue;
-        const skippedRanges = findSkippedTextRanges(rawText, settings);
-        if (skippedRanges.length === 0) {
-          appendKeptSlice(textNode, 0, rawText.length, rawText);
-        } else {
-          let cursor = 0;
-          for (const sr of skippedRanges) {
-            if (sr.start > cursor) {
-              appendKeptSlice(textNode, cursor, sr.start, rawText.slice(cursor, sr.start));
-            }
-            if (skippedStats[sr.reason] !== undefined) {
-              skippedStats[sr.reason] += 1;
-            }
-            cursor = sr.end;
-          }
-          if (cursor < rawText.length) {
-            appendKeptSlice(textNode, cursor, rawText.length, rawText.slice(cursor));
-          }
-        }
+        ctx.processTextNode(textNode, root);
       }
-      flushBlock();
+      ctx.flushBlock();
     }
 
-    const sentences = splitBlocksToSentences(blocks);
-    return { sentences, segments, skippedStats };
+    return ctx.finalize();
   }
 
   /**
@@ -367,8 +365,8 @@
    */
   function extractFromPlainText(rawText, settings) {
     if (!rawText || !rawText.trim()) return null;
-    const { findSkippedTextRanges } = globalScope.ChromeReaderSkipRules;
-    const { splitBlocksToSentences } = globalScope.ChromeReaderSplitter;
+    const { findSkippedTextRanges } = getSkipRules();
+    const { splitBlocksToSentences } = getSplitter();
 
     // Attempt to locate a matching DOM range on the page for highlighting & auto-centering
     const domMatch = tryLocateTextInDom(rawText, settings);
@@ -409,31 +407,87 @@
     return (str || '').replace(STRIP_SEARCH_RE, '');
   }
 
+  /**
+   * Build a compact live DOM index organized per TextNode with binary-searchable intervals,
+   * skipping #chrome-reader-host subtrees directly via TreeWalker FILTER_REJECT.
+   */
   function buildLiveDomIndex() {
-    const compactChars = [];
-    const compactMap = [];
-    if (!document.body) return { haystack: '', compactMap };
+    const parts = [];
+    const entries = []; // { node, compactStart, compactEnd, offsets: number[] | null }
+    if (!document.body) return { haystack: '', entries };
 
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let totalLen = 0;
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (node.nodeType === 1) {
+            if (node.id === 'chrome-reader-host') {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_SKIP;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      }
+    );
+
     let node;
     while ((node = walker.nextNode())) {
       const val = node.nodeValue;
       if (!val) continue;
-      if (
-        node.parentElement &&
-        node.parentElement.closest &&
-        node.parentElement.closest('#chrome-reader-host')
-      ) {
-        continue;
-      }
+
+      let chunk = '';
+      let offsets = null;
       for (let i = 0; i < val.length; i++) {
-        if (!IS_IGNORED_CHAR_RE.test(val[i])) {
-          compactChars.push(val[i]);
-          compactMap.push({ node, offset: i });
+        const ch = val[i];
+        if (!IS_IGNORED_CHAR_RE.test(ch)) {
+          if (offsets !== null) {
+            offsets.push(i);
+          } else if (chunk.length !== i) {
+            // First gap encountered: materialize offsets for already-kept chars
+            offsets = [];
+            for (let k = 0; k < chunk.length; k++) offsets.push(k);
+            offsets.push(i);
+          }
+          chunk += ch;
         }
       }
+
+      if (chunk.length > 0) {
+        const compactStart = totalLen;
+        totalLen += chunk.length;
+        parts.push(chunk);
+        entries.push({
+          node,
+          compactStart,
+          compactEnd: totalLen,
+          offsets
+        });
+      }
     }
-    return { haystack: compactChars.join(''), compactMap };
+
+    return { haystack: parts.join(''), entries };
+  }
+
+  function resolveCompactPos(entries, idx) {
+    let lo = 0;
+    let hi = entries.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const entry = entries[mid];
+      if (idx < entry.compactStart) {
+        hi = mid - 1;
+      } else if (idx >= entry.compactEnd) {
+        lo = mid + 1;
+      } else {
+        const localIdx = idx - entry.compactStart;
+        const offset = entry.offsets ? entry.offsets[localIdx] : localIdx;
+        return { node: entry.node, offset };
+      }
+    }
+    return null;
   }
 
   function tryLocateTextInDom(rawText, settings) {
@@ -441,7 +495,7 @@
     const needle = normalizeForSearch(rawText);
     if (needle.length < 2) return null;
 
-    const { haystack, compactMap } = buildLiveDomIndex();
+    const { haystack, entries } = buildLiveDomIndex();
     let startIdx = haystack.indexOf(needle);
     let endIdx = startIdx !== -1 ? startIdx + needle.length - 1 : -1;
 
@@ -462,13 +516,12 @@
       }
     }
 
-    if (startIdx === -1 || endIdx === -1 || !compactMap[startIdx] || !compactMap[endIdx]) {
-      return null;
-    }
+    if (startIdx === -1 || endIdx === -1) return null;
+    const startPos = resolveCompactPos(entries, startIdx);
+    const endPos = resolveCompactPos(entries, endIdx);
+    if (!startPos || !endPos) return null;
 
     try {
-      const startPos = compactMap[startIdx];
-      const endPos = compactMap[endIdx];
       const range = document.createRange();
       range.setStart(startPos.node, startPos.offset);
       range.setEnd(endPos.node, Math.min(endPos.offset + 1, endPos.node.nodeValue.length));
@@ -484,42 +537,127 @@
     }
   }
 
+  function findAllOccurrences(haystack, needle) {
+    const indices = [];
+    let pos = 0;
+    while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+      indices.push(pos);
+      pos += 1;
+    }
+    return indices;
+  }
+
+  function getCandidateY(pos) {
+    if (!pos || !pos.node) return null;
+    try {
+      const r = document.createRange();
+      r.setStart(pos.node, pos.offset);
+      r.setEnd(pos.node, Math.min(pos.offset + 1, (pos.node.nodeValue || '').length));
+      const rect = r.getBoundingClientRect();
+      if (rect && Number.isFinite(rect.top)) {
+        return rect.top;
+      }
+    } catch {
+      // Fallback below
+    }
+    const parent = pos.node.parentElement;
+    if (parent && typeof parent.getBoundingClientRect === 'function') {
+      const rect = parent.getBoundingClientRect();
+      if (rect && Number.isFinite(rect.top)) return rect.top;
+    }
+    return null;
+  }
+
+  function pickBestOccurrence(indices, haystack, entries, needleLen, context) {
+    if (indices.length === 1) return indices[0];
+    const ctx = context && typeof context === 'object' ? context : {};
+    const prevRaw = typeof ctx.prevText === 'string' ? normalizeForSearch(ctx.prevText) : '';
+    const nextRaw = typeof ctx.nextText === 'string' ? normalizeForSearch(ctx.nextText) : '';
+    const prevAnchor = prevRaw.length >= 2 ? prevRaw.slice(-Math.min(24, prevRaw.length)) : '';
+    const nextAnchor = nextRaw.length >= 2 ? nextRaw.slice(0, Math.min(24, nextRaw.length)) : '';
+    const nearY = typeof ctx.nearY === 'number' && Number.isFinite(ctx.nearY) ? ctx.nearY : null;
+
+    if (!prevAnchor && !nextAnchor && nearY === null) {
+      return indices[0];
+    }
+
+    let bestIdx = indices[0];
+    let bestScore = -Infinity;
+
+    for (const idx of indices) {
+      let score = 0;
+      if (prevAnchor) {
+        const winStart = Math.max(0, idx - prevAnchor.length - 32);
+        const before = haystack.slice(winStart, idx);
+        const foundAt = before.lastIndexOf(prevAnchor);
+        if (foundAt !== -1) {
+          const gap = before.length - (foundAt + prevAnchor.length);
+          score += 100 - Math.min(gap, 32);
+        }
+      }
+      if (nextAnchor) {
+        const afterStart = idx + needleLen;
+        const after = haystack.slice(afterStart, afterStart + nextAnchor.length + 32);
+        const foundAt = after.indexOf(nextAnchor);
+        if (foundAt !== -1) {
+          score += 100 - Math.min(foundAt, 32);
+        }
+      }
+      if (nearY !== null) {
+        const pos = resolveCompactPos(entries, idx);
+        const candY = getCandidateY(pos);
+        if (candY !== null) {
+          const dist = Math.abs(candY - nearY);
+          score += 50 / (1 + dist / 100);
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+
+    return bestIdx;
+  }
+
   /**
    * Re-locate a single sentence in the live DOM when virtualized editors (e.g. Feishu Docs / React)
    * detach and recreate TextNodes during scrolling or selection changes.
+   * Supports optional context anchors ({ prevText, nextText, nearY }) to disambiguate repeated text.
    * Returns fresh segments indexed relative to [sentence.globalStart, sentence.globalEnd), or [].
    */
-  function relocateSentenceSegments(sentence) {
+  function relocateSentenceSegments(sentence, context = {}) {
     if (!sentence || !sentence.text || !document.body) return [];
     const cleanText = sentence.text;
     let needle = normalizeForSearch(cleanText);
     if (needle.length < 2) return [];
 
-    const { haystack, compactMap } = buildLiveDomIndex();
-    let startIdx = haystack.indexOf(needle);
+    const { haystack, entries } = buildLiveDomIndex();
+    let occurrences = findAllOccurrences(haystack, needle);
 
     // Strip possible markdown bullet/heading prefix copied by Feishu
     let prefixTrimChars = 0;
-    if (startIdx === -1) {
+    if (occurrences.length === 0) {
       const m = cleanText.match(/^(\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.)]\s+))/);
       if (m) {
         prefixTrimChars = m[1].length;
         needle = normalizeForSearch(cleanText.slice(prefixTrimChars));
         if (needle.length >= 2) {
-          startIdx = haystack.indexOf(needle);
+          occurrences = findAllOccurrences(haystack, needle);
         }
       }
     }
 
-    if (startIdx === -1) return [];
+    if (occurrences.length === 0) return [];
+    const startIdx = pickBestOccurrence(occurrences, haystack, entries, needle.length, context);
     const endIdx = startIdx + needle.length - 1;
-    if (!compactMap[startIdx] || !compactMap[endIdx]) return [];
+    if (!resolveCompactPos(entries, startIdx) || !resolveCompactPos(entries, endIdx)) return [];
 
     const freshSegments = [];
     let matchCursor = startIdx;
     for (let sIdx = prefixTrimChars; sIdx < cleanText.length; sIdx++) {
       if (IS_IGNORED_CHAR_RE.test(cleanText[sIdx])) continue;
-      const pos = compactMap[matchCursor];
+      const pos = resolveCompactPos(entries, matchCursor);
       if (!pos) break;
       matchCursor += 1;
 
@@ -545,36 +683,6 @@
     }
     return freshSegments;
   }
-
-  const NON_BODY_CHROME_SELECTORS = [
-    'nav',
-    'aside',
-    'footer',
-    'header',
-    '[role="navigation"]',
-    '[role="complementary"]',
-    '[role="banner"]',
-    '[role="contentinfo"]',
-    '[class*="sidebar"]',
-    '[class*="comment-list"]',
-    '[class*="comments"]'
-  ].join(',');
-
-  const MAIN_ROOT_SELECTORS = [
-    '.page-block-children',
-    '.docx-editor',
-    '.bear-web-x-container',
-    '[data-content-editable-root="true"]',
-    '.notion-page-content',
-    'article',
-    'main',
-    '[role="main"]',
-    '.markdown-body',
-    '.post-content',
-    '.article-content',
-    '.entry-content',
-    '#mw-content-text'
-  ];
 
   function findMainContentRoot(anchorNode) {
     let cur = anchorNode && anchorNode.nodeType === 3 ? anchorNode.parentElement : anchorNode;
@@ -631,47 +739,7 @@
       return null;
     }
 
-    const { findSkippedTextRanges } = globalScope.ChromeReaderSkipRules;
-    const { splitBlocksToSentences } = globalScope.ChromeReaderSplitter;
-
-    const segments = [];
-    const blocks = [];
-    const skippedElementsSeen = new Set();
-    const skippedStats = { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 };
-
-    let globalCursor = baseOffset;
-    let currentBlockText = '';
-    let currentBlockStart = baseOffset;
-    let lastBlockElement = null;
-
-    const flushBlock = () => {
-      if (currentBlockText.length > 0) {
-        blocks.push({ text: currentBlockText, globalStart: currentBlockStart });
-        globalCursor += 1;
-        currentBlockText = '';
-        currentBlockStart = globalCursor;
-      }
-    };
-
-    const appendKeptSlice = (node, nodeStart, nodeEnd, rawSlice) => {
-      if (nodeEnd <= nodeStart || !rawSlice) return;
-      const runs = stripInvisibleRanges(rawSlice);
-      for (const run of runs) {
-        const sub = rawSlice.slice(run.start, run.end).replace(/[\r\n\t]/g, ' ');
-        const textStart = globalCursor;
-        const textEnd = textStart + sub.length;
-        segments.push({
-          textStart,
-          textEnd,
-          node,
-          nodeStart: nodeStart + run.start,
-          nodeEnd: nodeStart + run.end
-        });
-        currentBlockText += sub;
-        globalCursor = textEnd;
-      }
-    };
-
+    const ctx = createExtractionContext(settings, baseOffset);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let textNode;
     while ((textNode = walker.nextNode())) {
@@ -683,68 +751,16 @@
       }
       if (isInsideNonBodyChrome(textNode, root)) continue;
 
-      const skippedAncestor = findSkippedAncestor(textNode, settings);
-      if (skippedAncestor) {
-        if (
-          skippedAncestor.reason !== 'hidden' &&
-          !skippedElementsSeen.has(skippedAncestor.element)
-        ) {
-          skippedElementsSeen.add(skippedAncestor.element);
-          if (skippedStats[skippedAncestor.reason] !== undefined) {
-            skippedStats[skippedAncestor.reason] += 1;
-          }
-        }
-        continue;
-      }
-
-      const fullNodeText = textNode.nodeValue || '';
+      const fullLen = (textNode.nodeValue || '').length;
       const sliceStart = textNode === range.startContainer ? range.startOffset : 0;
-      const sliceEnd = textNode === range.endContainer ? range.endOffset : fullNodeText.length;
-      if (sliceEnd <= sliceStart) continue;
-
-      const blockEl = findClosestBlockAncestor(textNode, root);
-      if (lastBlockElement && blockEl !== lastBlockElement) {
-        flushBlock();
-      }
-      lastBlockElement = blockEl;
-
-      const rawText = fullNodeText.slice(sliceStart, sliceEnd);
-      const skippedRanges = findSkippedTextRanges(rawText, settings);
-      if (skippedRanges.length === 0) {
-        appendKeptSlice(textNode, sliceStart, sliceEnd, rawText);
-      } else {
-        let cursor = 0;
-        for (const sr of skippedRanges) {
-          if (sr.start > cursor) {
-            appendKeptSlice(
-              textNode,
-              sliceStart + cursor,
-              sliceStart + sr.start,
-              rawText.slice(cursor, sr.start)
-            );
-          }
-          if (skippedStats[sr.reason] !== undefined) {
-            skippedStats[sr.reason] += 1;
-          }
-          cursor = sr.end;
-        }
-        if (cursor < rawText.length) {
-          appendKeptSlice(
-            textNode,
-            sliceStart + cursor,
-            sliceStart + rawText.length,
-            rawText.slice(cursor)
-          );
-        }
-      }
+      const sliceEnd = textNode === range.endContainer ? range.endOffset : fullLen;
+      ctx.processTextNode(textNode, root, sliceStart, sliceEnd);
     }
 
-    flushBlock();
-    const sentences = splitBlocksToSentences(blocks);
-    return { sentences, segments, skippedStats, nextBaseOffset: globalCursor };
+    return ctx.finalize(true);
   }
 
-  globalScope.ChromeReaderExtractor = {
+  const exportsObj = {
     extractFromSelection,
     extractFromElements,
     extractFromPlainText,
@@ -752,4 +768,9 @@
     relocateSentenceSegments,
     buildDomRanges
   };
+
+  globalScope.ChromeReaderExtractor = exportsObj;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportsObj;
+  }
 })(typeof globalThis !== 'undefined' ? globalThis : self);

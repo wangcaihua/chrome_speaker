@@ -1,5 +1,8 @@
 (function (globalScope) {
-  const { MSG } = globalScope.ChromeReaderDefaults;
+  const defaults =
+    globalScope.ChromeReaderDefaults ||
+    (typeof require === 'function' ? require('../shared/defaults.js') : null);
+  const { MSG } = defaults;
 
   function base64ToUint8Array(base64) {
     const binary = atob(base64);
@@ -24,7 +27,7 @@
   }
 
   class EdgeAudioPlayer {
-    constructor() {
+    constructor(config = {}) {
       this.audioCtx = null;
       this.gainNode = null;
       this.currentSource = null;
@@ -32,9 +35,12 @@
       this.currentBlobUrl = null;
       this.currentPort = null;
       this.rafId = null;
+      this.sourceOpenTimer = null;
       this.activeToken = 0;
       this.prefetchCache = new Map();
       this.maxPrefetchEntries = 16;
+      this.sourceOpenTimeoutMs =
+        typeof config.sourceOpenTimeoutMs === 'number' ? config.sourceOpenTimeoutMs : 800;
       this.mseSupported =
         typeof MediaSource !== 'undefined' &&
         typeof MediaSource.isTypeSupported === 'function' &&
@@ -48,7 +54,11 @@
     unlock(volume) {
       try {
         if (!this.audioCtx || this.audioCtx.state === 'closed') {
-          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          const AudioCtx =
+            (typeof window !== 'undefined' &&
+              (window.AudioContext || window.webkitAudioContext)) ||
+            globalScope.AudioContext ||
+            globalScope.webkitAudioContext;
           if (!AudioCtx) return;
           this.audioCtx = new AudioCtx();
           this.gainNode = this.audioCtx.createGain();
@@ -58,18 +68,45 @@
           this.gainNode.gain.value = volume;
         }
         if (this.audioCtx.state === 'suspended') {
-          this.audioCtx.resume().catch(() => {});
+          this.audioCtx.resume().catch((err) => {
+            console.warn('[ChromeReader]', 'AudioContext resume failed:', err);
+          });
         }
-      } catch {
-        // Ignore unlock errors
+      } catch (err) {
+        console.warn('[ChromeReader]', 'AudioContext unlock failed:', err);
       }
+    }
+
+    suspend() {
+      if (this.audioCtx && this.audioCtx.state === 'running') {
+        this.audioCtx.suspend().catch((err) => {
+          console.warn('[ChromeReader]', 'AudioContext suspend failed:', err);
+        });
+      }
+    }
+
+    dispose() {
+      this.stop();
+      this.clearPrefetchCache();
+      if (this.audioCtx) {
+        const ctx = this.audioCtx;
+        this.audioCtx = null;
+        this.gainNode = null;
+        ctx.close().catch((err) => {
+          console.warn('[ChromeReader]', 'AudioContext close failed:', err);
+        });
+      }
+    }
+
+    clearPrefetchCache() {
+      this.prefetchCache.clear();
     }
 
     _cacheKey(text, options) {
       return `${options.serverUrl || ''}|${options.voice || ''}|${options.rate || 1}|${options.pitch || 1}|${text}`;
     }
 
-    _fetchSynthesis(text, options) {
+    _fetchSynthesis(text, options, extra = {}) {
       const key = this._cacheKey(text, options);
       if (this.prefetchCache.has(key)) {
         return this.prefetchCache.get(key);
@@ -84,7 +121,8 @@
               text,
               voice: options.voice,
               rate: options.rate,
-              pitch: options.pitch
+              pitch: options.pitch,
+              prefetch: Boolean(extra && extra.prefetch)
             },
             (resp) => {
               if (chrome.runtime.lastError) {
@@ -123,7 +161,7 @@
 
     prefetch(text, options) {
       if (!text || !text.trim()) return;
-      this._fetchSynthesis(text, options).catch(() => {});
+      this._fetchSynthesis(text, options, { prefetch: true }).catch(() => {});
     }
 
     setVolume(volume) {
@@ -136,8 +174,38 @@
       }
     }
 
+    _clearSourceOpenTimer() {
+      if (this.sourceOpenTimer !== null) {
+        clearTimeout(this.sourceOpenTimer);
+        this.sourceOpenTimer = null;
+      }
+    }
+
+    _cleanupMediaResources() {
+      if (this.currentHtmlAudio) {
+        try {
+          this.currentHtmlAudio.onended = null;
+          this.currentHtmlAudio.onerror = null;
+          this.currentHtmlAudio.pause();
+          this.currentHtmlAudio.src = '';
+        } catch (err) {
+          console.warn('[ChromeReader]', 'Failed to cleanup HTMLAudioElement:', err);
+        }
+        this.currentHtmlAudio = null;
+      }
+      if (this.currentBlobUrl) {
+        try {
+          URL.revokeObjectURL(this.currentBlobUrl);
+        } catch (err) {
+          console.warn('[ChromeReader]', 'Failed to revoke Blob URL:', err);
+        }
+        this.currentBlobUrl = null;
+      }
+    }
+
     stop() {
       this.activeToken += 1;
+      this._clearSourceOpenTimer();
       if (this.rafId !== null) {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
@@ -160,21 +228,7 @@
         }
         this.currentSource = null;
       }
-      if (this.currentHtmlAudio) {
-        try {
-          this.currentHtmlAudio.onended = null;
-          this.currentHtmlAudio.onerror = null;
-          this.currentHtmlAudio.pause();
-          this.currentHtmlAudio.src = '';
-        } catch {
-          // Ignore
-        }
-        this.currentHtmlAudio = null;
-      }
-      if (this.currentBlobUrl) {
-        URL.revokeObjectURL(this.currentBlobUrl);
-        this.currentBlobUrl = null;
-      }
+      this._cleanupMediaResources();
     }
 
     _startBoundarySync(token, boundariesRef, getElapsedMs, onWord) {
@@ -203,18 +257,26 @@
       this.rafId = requestAnimationFrame(tick);
     }
 
-    async _playDecodedBytes(token, bytes, boundaries, volume, onWord, onEnd) {
+    async _playDecodedBytes(token, bytes, boundaries, volume, onWord, onEnd, onError) {
+      if (token !== this.activeToken) return;
+
       if (this.audioCtx) {
         if (this.audioCtx.state === 'suspended') {
           await Promise.race([
-            this.audioCtx.resume().catch(() => {}),
+            this.audioCtx.resume().catch((err) => {
+              console.warn('[ChromeReader]', 'AudioContext resume failed:', err);
+            }),
             new Promise((r) => setTimeout(r, 300))
           ]);
         }
         if (token !== this.activeToken) return;
 
         if (this.audioCtx.state === 'running') {
-          const audioBuffer = await this.audioCtx.decodeAudioData(bytes.buffer.slice(0));
+          const arrayBuffer =
+            bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+              ? bytes.buffer
+              : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
           if (token !== this.activeToken) return;
 
           const source = this.audioCtx.createBufferSource();
@@ -224,6 +286,12 @@
 
           const startTime = this.audioCtx.currentTime;
           source.onended = () => {
+            source.onended = null;
+            try {
+              source.disconnect();
+            } catch (err) {
+              console.warn('[ChromeReader]', 'Failed to disconnect audio source:', err);
+            }
             if (token !== this.activeToken) return;
             if (this.rafId !== null) {
               cancelAnimationFrame(this.rafId);
@@ -244,7 +312,10 @@
         }
       }
 
+      if (token !== this.activeToken) return;
+
       // Fallback to HTMLAudioElement with Blob URL
+      this._cleanupMediaResources();
       const blob = new Blob([bytes], { type: 'audio/mpeg' });
       const blobUrl = URL.createObjectURL(blob);
       this.currentBlobUrl = blobUrl;
@@ -259,9 +330,17 @@
         onEnd && onEnd();
       };
 
+      audio.onerror = (err) => {
+        if (token !== this.activeToken) return;
+        console.warn('[ChromeReader]', 'HTMLAudioElement playback error:', err);
+        this.stop();
+        onError && onError({ offline: false, message: 'Audio playback error' });
+      };
+
       await audio.play();
       if (token !== this.activeToken) {
         audio.pause();
+        this._cleanupMediaResources();
         return;
       }
       this._startBoundarySync(token, boundaries, () => audio.currentTime * 1000, onWord);
@@ -278,12 +357,51 @@
       const fallbackChunks = [];
 
       let mseFailed = !this.mseSupported;
+      let fallbackTriggered = false;
       let streamDone = false;
       let playStarted = false;
+      let playConfirmed = false;
+      let sourceOpened = false;
+      let sourceOpenTimedOut = false;
       let sourceBuffer = null;
       let mediaSource = null;
       let audio = null;
       const appendQueue = [];
+
+      const triggerFallback = (reason) => {
+        if (token !== this.activeToken || fallbackTriggered) return;
+        fallbackTriggered = true;
+        mseFailed = true;
+        this.mseSupported = false;
+        this._clearSourceOpenTimer();
+        console.warn('[ChromeReader]', 'MSE fallback triggered:', reason);
+        this._cleanupMediaResources();
+        audio = null;
+        sourceBuffer = null;
+        mediaSource = null;
+        appendQueue.length = 0;
+
+        if (streamDone) {
+          if (fallbackChunks.length > 0) {
+            this._playDecodedBytes(
+              token,
+              concatUint8Arrays(fallbackChunks),
+              boundaries,
+              options.volume,
+              onWord,
+              onEnd,
+              onError
+            ).catch((e) => {
+              if (token === this.activeToken) {
+                console.warn('[ChromeReader]', 'Fallback playback failed:', e);
+                onError && onError(e);
+              }
+            });
+          } else {
+            onError && onError({ offline: false, message: reason || 'MSE playback failed' });
+          }
+        }
+      };
 
       const flushQueue = () => {
         if (mseFailed || !sourceBuffer || sourceBuffer.updating) return;
@@ -291,23 +409,23 @@
           const next = appendQueue.shift();
           try {
             sourceBuffer.appendBuffer(next);
-          } catch {
-            mseFailed = true;
-            this.mseSupported = false;
+          } catch (err) {
+            triggerFallback(`appendBuffer failed: ${err && err.message ? err.message : err}`);
           }
           return;
         }
         if (streamDone && mediaSource && mediaSource.readyState === 'open') {
           try {
             mediaSource.endOfStream();
-          } catch {
-            // Ignore
+          } catch (err) {
+            console.warn('[ChromeReader]', 'MediaSource endOfStream failed:', err);
           }
         }
       };
 
       if (!mseFailed) {
         try {
+          this._cleanupMediaResources();
           mediaSource = new MediaSource();
           const blobUrl = URL.createObjectURL(mediaSource);
           this.currentBlobUrl = blobUrl;
@@ -324,53 +442,59 @@
             onEnd && onEnd();
           };
 
+          audio.onerror = () => {
+            triggerFallback('HTMLAudioElement error during MSE playback');
+          };
+
+          this.sourceOpenTimer = setTimeout(() => {
+            this.sourceOpenTimer = null;
+            if (token !== this.activeToken || sourceOpened || mseFailed) return;
+            sourceOpenTimedOut = true;
+            if (fallbackChunks.length > 0 || streamDone) {
+              triggerFallback('MediaSource sourceopen timeout');
+            }
+          }, this.sourceOpenTimeoutMs);
+
           mediaSource.addEventListener('sourceopen', () => {
+            sourceOpened = true;
+            this._clearSourceOpenTimer();
             if (token !== this.activeToken || mseFailed) return;
             try {
               sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg');
               sourceBuffer.mode = 'sequence';
               sourceBuffer.addEventListener('updateend', () => {
-                if (token !== this.activeToken) return;
+                if (token !== this.activeToken || mseFailed) return;
                 if (!playStarted && audio) {
                   playStarted = true;
-                  audio
+                  const activeAudio = audio;
+                  activeAudio
                     .play()
                     .then(() => {
-                      if (token !== this.activeToken) return;
+                      if (token !== this.activeToken || mseFailed) return;
+                      playConfirmed = true;
+                      fallbackChunks.length = 0;
                       this._startBoundarySync(
                         token,
                         boundaries,
-                        () => (audio ? audio.currentTime * 1000 : 0),
+                        () => (activeAudio ? activeAudio.currentTime * 1000 : 0),
                         onWord
                       );
                     })
-                    .catch(() => {
-                      // Blocked by CSP or Autoplay; fall back to AudioContext once stream completes
-                      mseFailed = true;
-                      this.mseSupported = false;
-                      if (streamDone && fallbackChunks.length > 0) {
-                        this._playDecodedBytes(
-                          token,
-                          concatUint8Arrays(fallbackChunks),
-                          boundaries,
-                          options.volume,
-                          onWord,
-                          onEnd
-                        ).catch((e) => onError && onError(e));
-                      }
+                    .catch((err) => {
+                      triggerFallback(
+                        `audio.play rejected: ${err && err.message ? err.message : err}`
+                      );
                     });
                 }
                 flushQueue();
               });
               flushQueue();
-            } catch {
-              mseFailed = true;
-              this.mseSupported = false;
+            } catch (err) {
+              triggerFallback(`addSourceBuffer failed: ${err && err.message ? err.message : err}`);
             }
           });
-        } catch {
-          mseFailed = true;
-          this.mseSupported = false;
+        } catch (err) {
+          triggerFallback(`MediaSource init failed: ${err && err.message ? err.message : err}`);
         }
       }
 
@@ -379,8 +503,20 @@
         port = chrome.runtime.connect({ name: 'cr-edge-stream' });
         this.currentPort = port;
       } catch (err) {
+        this._clearSourceOpenTimer();
+        this._cleanupMediaResources();
         onError && onError({ offline: true, message: err.message });
         return;
+      }
+
+      if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
+        port.onDisconnect.addListener(() => {
+          if (!streamDone && token === this.activeToken) {
+            console.warn('[ChromeReader]', 'Streaming port disconnected unexpectedly');
+            this.stop();
+            onError && onError({ offline: true, message: 'Stream disconnected unexpectedly' });
+          }
+        });
       }
 
       port.onMessage.addListener((msg) => {
@@ -388,7 +524,13 @@
 
         if (msg.type === 'audio' && msg.data) {
           const bytes = base64ToUint8Array(msg.data);
-          fallbackChunks.push(bytes);
+          if (mseFailed || !playConfirmed) {
+            fallbackChunks.push(bytes);
+          }
+          if (sourceOpenTimedOut && !sourceOpened && !mseFailed) {
+            triggerFallback('MediaSource sourceopen timeout');
+            return;
+          }
           if (!mseFailed) {
             appendQueue.push(bytes);
             flushQueue();
@@ -409,6 +551,7 @@
 
         if (msg.type === 'done') {
           streamDone = true;
+          this._clearSourceOpenTimer();
           try {
             port.disconnect();
           } catch {
@@ -416,7 +559,13 @@
           }
           if (this.currentPort === port) this.currentPort = null;
 
-          if (!mseFailed) {
+          if (
+            !mseFailed &&
+            (!sourceBuffer || (!playStarted && !sourceBuffer.updating && appendQueue.length === 0)) &&
+            fallbackChunks.length > 0
+          ) {
+            triggerFallback('Stream completed before MSE playback started');
+          } else if (!mseFailed) {
             flushQueue();
           } else if (fallbackChunks.length > 0) {
             this._playDecodedBytes(
@@ -425,8 +574,14 @@
               boundaries,
               options.volume,
               onWord,
-              onEnd
-            ).catch((e) => onError && onError(e));
+              onEnd,
+              onError
+            ).catch((e) => {
+              if (token === this.activeToken) {
+                console.warn('[ChromeReader]', 'Fallback playback failed:', e);
+                onError && onError(e);
+              }
+            });
           } else {
             onEnd && onEnd();
           }
@@ -462,7 +617,15 @@
           const { audioBase64, boundaries } = await this._fetchSynthesis(text, options);
           if (token !== this.activeToken) return;
           const bytes = base64ToUint8Array(audioBase64);
-          await this._playDecodedBytes(token, bytes, boundaries, options.volume, onWord, onEnd);
+          await this._playDecodedBytes(
+            token,
+            bytes,
+            boundaries,
+            options.volume,
+            onWord,
+            onEnd,
+            onError
+          );
         } catch (err) {
           if (token !== this.activeToken) return;
           onError && onError(err);
@@ -476,4 +639,10 @@
   }
 
   globalScope.ChromeReaderEdgePlayer = EdgeAudioPlayer;
+  if (typeof module !== 'undefined' && module.exports) {
+    EdgeAudioPlayer.EdgeAudioPlayer = EdgeAudioPlayer;
+    EdgeAudioPlayer.base64ToUint8Array = base64ToUint8Array;
+    EdgeAudioPlayer.concatUint8Arrays = concatUint8Arrays;
+    module.exports = EdgeAudioPlayer;
+  }
 })(typeof globalThis !== 'undefined' ? globalThis : self);

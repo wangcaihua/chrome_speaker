@@ -1,6 +1,68 @@
 (function (globalScope) {
   const SPEED_OPTIONS = [0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
 
+  const SKIP_META_FALLBACK = {
+    skipCode: {
+      statsKey: 'code',
+      shortLabel: '代码',
+      uiLabel: '跳过代码块',
+      uiInputId: 'cr-opt-code',
+      prop: 'optCode'
+    },
+    skipFormula: {
+      statsKey: 'formula',
+      shortLabel: '公式',
+      uiLabel: '跳过数学公式',
+      uiInputId: 'cr-opt-formula',
+      prop: 'optFormula'
+    },
+    skipTables: {
+      statsKey: 'table',
+      shortLabel: '表格',
+      uiLabel: '跳过表格',
+      uiInputId: 'cr-opt-table',
+      prop: 'optTable'
+    },
+    skipCaptions: {
+      statsKey: 'caption',
+      shortLabel: '图注',
+      uiLabel: '跳过图片/图表说明',
+      uiInputId: 'cr-opt-caption',
+      prop: 'optCaption'
+    },
+    skipUrls: {
+      statsKey: 'url',
+      shortLabel: '链接',
+      uiLabel: '跳过链接 / 哈希串',
+      uiInputId: 'cr-opt-url',
+      prop: 'optUrl'
+    },
+    skipCitations: {
+      statsKey: 'citation',
+      shortLabel: '引用',
+      uiLabel: '跳过引用标注 [1]',
+      uiInputId: 'cr-opt-cite',
+      prop: 'optCite'
+    }
+  };
+
+  function getSkipOptionSpecs() {
+    const raw =
+      (globalScope.ChromeReaderDefaults && globalScope.ChromeReaderDefaults.SKIP_OPTION_SPECS) ||
+      Object.keys(SKIP_META_FALLBACK).map((key) => ({ key }));
+    return raw.map((spec) => {
+      const fb = SKIP_META_FALLBACK[spec.key] || {};
+      return {
+        key: spec.key,
+        statsKey: spec.statsKey || fb.statsKey || spec.key,
+        shortLabel: spec.shortLabel || fb.shortLabel || spec.label || spec.key,
+        uiLabel: fb.uiLabel || spec.label || spec.key,
+        uiInputId: spec.uiInputId || (spec.elId ? `cr-${spec.elId}` : fb.uiInputId),
+        prop: fb.prop || spec.key
+      };
+    });
+  }
+
   const ICONS = {
     speaker: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>`,
     play: `<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`,
@@ -101,10 +163,6 @@
     }
     .cr-icon-btn.primary:hover {
       background: #2563eb;
-    }
-    .cr-icon-btn.highlight-pulse {
-      background: #f59e0b;
-      color: #111827;
     }
     .cr-pill-btn {
       display: inline-flex;
@@ -234,14 +292,38 @@
       this.host = null;
       this.shadow = null;
       this.els = {};
+      this.skipSpecs = [];
       this.toastTimer = null;
       this.popoverOpen = false;
+      this._pendingVoices = null;
+      this._pendingSettings = null;
+      this._pendingPlaybackState = null;
+      this._pendingUserScrollPaused = null;
+    }
+
+    _ensureMounted() {
+      if (this.host) return;
       this._mount();
+      if (this._pendingVoices) {
+        const { voices, selectedVoiceName, opts } = this._pendingVoices;
+        this._applyVoices(voices, selectedVoiceName, opts);
+      }
+      if (this._pendingSettings) {
+        this._applySettings(this._pendingSettings);
+      }
+      if (this._pendingPlaybackState) {
+        this._applyPlaybackState(this._pendingPlaybackState);
+      }
+      if (this._pendingUserScrollPaused !== null) {
+        this._applyUserScrollPaused(this._pendingUserScrollPaused);
+      }
     }
 
     _mount() {
       const existing = document.getElementById('chrome-reader-host');
       if (existing) existing.remove();
+
+      this.skipSpecs = getSkipOptionSpecs();
 
       this.host = document.createElement('div');
       this.host.id = 'chrome-reader-host';
@@ -269,17 +351,19 @@
       this.shadow.appendChild(selBtn);
 
       // 2. Floating mini player
+      const skipCheckboxesHtml = this.skipSpecs
+        .map(
+          (spec) =>
+            `<label class="cr-check"><input type="checkbox" id="${spec.uiInputId}" />${spec.uiLabel}</label>`
+        )
+        .join('\n          ');
+
       const player = document.createElement('div');
       player.className = 'cr-player';
       player.innerHTML = `
         <div class="cr-popover" id="cr-popover">
           <div class="cr-popover-title">智能跳过与滚动</div>
-          <label class="cr-check"><input type="checkbox" id="cr-opt-code" />跳过代码块</label>
-          <label class="cr-check"><input type="checkbox" id="cr-opt-formula" />跳过数学公式</label>
-          <label class="cr-check"><input type="checkbox" id="cr-opt-table" />跳过表格</label>
-          <label class="cr-check"><input type="checkbox" id="cr-opt-caption" />跳过图片/图表说明</label>
-          <label class="cr-check"><input type="checkbox" id="cr-opt-url" />跳过链接 / 哈希串</label>
-          <label class="cr-check"><input type="checkbox" id="cr-opt-cite" />跳过引用标注 [1]</label>
+          ${skipCheckboxesHtml}
           <label class="cr-check"><input type="checkbox" id="cr-opt-center" />自动居中高亮</label>
         </div>
         <div class="cr-row">
@@ -328,14 +412,11 @@
         metaRow: q('#cr-meta-row'),
         skipBadge: q('#cr-skip-badge'),
         statusHint: q('#cr-status-hint'),
-        optCode: q('#cr-opt-code'),
-        optFormula: q('#cr-opt-formula'),
-        optTable: q('#cr-opt-table'),
-        optCaption: q('#cr-opt-caption'),
-        optUrl: q('#cr-opt-url'),
-        optCite: q('#cr-opt-cite'),
         optCenter: q('#cr-opt-center')
       };
+      for (const spec of this.skipSpecs) {
+        this.els[spec.prop] = q(`#${spec.uiInputId}`);
+      }
 
       // Populate rate dropdown
       for (const speed of SPEED_OPTIONS) {
@@ -379,20 +460,19 @@
       });
 
       const bindToggle = (inputEl, key) => {
+        if (!inputEl) return;
         inputEl.addEventListener('change', () => {
           callbacks.onSettingChange && callbacks.onSettingChange({ [key]: inputEl.checked });
         });
       };
-      bindToggle(els.optCode, 'skipCode');
-      bindToggle(els.optFormula, 'skipFormula');
-      bindToggle(els.optTable, 'skipTables');
-      bindToggle(els.optCaption, 'skipCaptions');
-      bindToggle(els.optUrl, 'skipUrls');
-      bindToggle(els.optCite, 'skipCitations');
+      for (const spec of this.skipSpecs) {
+        bindToggle(els[spec.prop], spec.key);
+      }
       bindToggle(els.optCenter, 'autoCenter');
     }
 
     showSelectionButton(x, y) {
+      this._ensureMounted();
       const btn = this.els.selBtn;
       const clampedX = Math.max(12, Math.min(window.innerWidth - 96, x));
       const clampedY = Math.max(12, Math.min(window.innerHeight - 44, y));
@@ -402,21 +482,30 @@
     }
 
     hideSelectionButton() {
+      if (!this.host) return;
       this.els.selBtn.classList.remove('visible');
     }
 
     showPlayer() {
+      this._ensureMounted();
       this.els.player.classList.add('visible');
     }
 
     hidePlayer() {
-      this.els.player.classList.remove('visible');
       this.popoverOpen = false;
+      if (!this.host) return;
+      this.els.player.classList.remove('visible');
       this.els.popover.classList.remove('visible');
       this.els.filterBtn.classList.remove('active');
     }
 
-    setVoices(voices, selectedVoiceName, { includeDefaultOption = true } = {}) {
+    setVoices(voices, selectedVoiceName, opts = {}) {
+      this._pendingVoices = { voices, selectedVoiceName, opts };
+      if (!this.host) return;
+      this._applyVoices(voices, selectedVoiceName, opts);
+    }
+
+    _applyVoices(voices, selectedVoiceName, { includeDefaultOption = true } = {}) {
       const select = this.els.voiceSelect;
       select.innerHTML = '';
 
@@ -448,6 +537,12 @@
 
     syncSettings(settings) {
       if (!settings) return;
+      this._pendingSettings = settings;
+      if (!this.host) return;
+      this._applySettings(settings);
+    }
+
+    _applySettings(settings) {
       const activeVoice =
         settings.ttsEngine === 'edge' ? settings.edgeVoiceName || '' : settings.voiceName || '';
       if (
@@ -460,29 +555,32 @@
       if ([...this.els.rateSelect.options].some((o) => o.value === rateStr)) {
         this.els.rateSelect.value = rateStr;
       }
-      this.els.optCode.checked = settings.skipCode !== false;
-      this.els.optFormula.checked = settings.skipFormula !== false;
-      this.els.optTable.checked = settings.skipTables !== false;
-      this.els.optCaption.checked = settings.skipCaptions !== false;
-      this.els.optUrl.checked = settings.skipUrls !== false;
-      this.els.optCite.checked = settings.skipCitations !== false;
+      for (const spec of this.skipSpecs) {
+        if (this.els[spec.prop]) {
+          this.els[spec.prop].checked = settings[spec.key] !== false;
+        }
+      }
       this.els.optCenter.checked = settings.autoCenter !== false;
       this.els.continueBtn.classList.toggle('active', Boolean(settings.continueReading));
     }
 
-    updatePlaybackState({ isPlaying, currentIndex, total, skippedStats }) {
+    updatePlaybackState(payload) {
+      this._pendingPlaybackState = payload;
+      if (!this.host) return;
+      this._applyPlaybackState(payload);
+    }
+
+    _applyPlaybackState({ isPlaying, currentIndex, total, skippedStats }) {
       this.els.toggleBtn.innerHTML = isPlaying ? ICONS.pause : ICONS.play;
       this.els.toggleBtn.title = isPlaying ? '暂停 (Alt+P)' : '继续 (Alt+P)';
       this.els.progress.textContent = `${Math.min(currentIndex + 1, total)} / ${total}`;
 
       const parts = [];
       if (skippedStats) {
-        if (skippedStats.code > 0) parts.push(`${skippedStats.code} 处代码`);
-        if (skippedStats.formula > 0) parts.push(`${skippedStats.formula} 处公式`);
-        if (skippedStats.table > 0) parts.push(`${skippedStats.table} 处表格`);
-        if (skippedStats.caption > 0) parts.push(`${skippedStats.caption} 处图注`);
-        if (skippedStats.url > 0) parts.push(`${skippedStats.url} 处链接`);
-        if (skippedStats.citation > 0) parts.push(`${skippedStats.citation} 处引用`);
+        for (const spec of this.skipSpecs) {
+          const count = skippedStats[spec.statsKey];
+          if (count > 0) parts.push(`${count} 处${spec.shortLabel}`);
+        }
       }
 
       if (parts.length > 0) {
@@ -497,6 +595,12 @@
     }
 
     setUserScrollPaused(isPaused) {
+      this._pendingUserScrollPaused = isPaused;
+      if (!this.host) return;
+      this._applyUserScrollPaused(isPaused);
+    }
+
+    _applyUserScrollPaused(isPaused) {
       this.els.centerBtn.classList.toggle('active', isPaused);
       this.els.statusHint.textContent = isPaused ? '已暂停自动居中（点击“居中”恢复）' : '';
       if (isPaused || this.els.skipBadge.textContent) {
@@ -507,6 +611,7 @@
     }
 
     showToast(text, duration = 2200) {
+      this._ensureMounted();
       this.els.toast.textContent = text;
       this.els.toast.classList.add('visible');
       if (this.toastTimer) clearTimeout(this.toastTimer);
@@ -517,4 +622,7 @@
   }
 
   globalScope.ChromeReaderUI = ReaderUI;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = ReaderUI;
+  }
 })(typeof globalThis !== 'undefined' ? globalThis : self);

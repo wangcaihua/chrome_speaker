@@ -59,6 +59,15 @@
     }
   };
 
+  const SKIP_OPTION_SPECS = [
+    { key: 'skipCode', elId: 'opt-code', label: '跳过代码块与代码片段', defaultValue: true },
+    { key: 'skipFormula', elId: 'opt-formula', label: '跳过数学公式（KaTeX / MathJax / LaTeX）', defaultValue: true },
+    { key: 'skipTables', elId: 'opt-table', label: '跳过表格（Table）', defaultValue: true },
+    { key: 'skipCaptions', elId: 'opt-caption', label: '跳过图片与图表说明（Caption）', defaultValue: true },
+    { key: 'skipUrls', elId: 'opt-url', label: '跳过网址链接、UUID 与长哈希串', defaultValue: true },
+    { key: 'skipCitations', elId: 'opt-cite', label: '跳过文献引用标注（如 [1], [2-4]）', defaultValue: true }
+  ];
+
   const MSG = {
     GET_VOICES: 'CR_GET_VOICES',
     SPEAK_CHUNK: 'CR_SPEAK_CHUNK',
@@ -66,7 +75,6 @@
     TTS_EVENT: 'CR_TTS_EVENT',
     START_READ_SELECTION: 'CR_START_READ_SELECTION',
     TOGGLE_PAUSE: 'CR_TOGGLE_PAUSE',
-    SETTINGS_UPDATED: 'CR_SETTINGS_UPDATED',
     EDGE_HEALTH: 'CR_EDGE_HEALTH',
     EDGE_GET_VOICES: 'CR_EDGE_GET_VOICES',
     EDGE_SYNTHESIZE: 'CR_EDGE_SYNTHESIZE'
@@ -76,6 +84,7 @@
     DEFAULT_SETTINGS,
     EDGE_DEFAULT_VOICES,
     HIGHLIGHT_THEMES,
+    SKIP_OPTION_SPECS,
     MSG
   };
 

@@ -3,6 +3,7 @@
   const WORD_HIGHLIGHT_KEY = 'chrome-reader-word';
   const USER_SCROLL_PAUSE_MS = 6000;
   const CENTER_DEADZONE_PX = 36;
+  const WORD_SCROLL_THROTTLE_MS = 250;
 
   class ReaderHighlighter {
     constructor(onUserScrollStateChange) {
@@ -13,6 +14,8 @@
       this.lastSentenceRanges = [];
       this.lastWordRanges = [];
       this.isListeningScroll = false;
+      this._cachedScrollContainer = null;
+      this._lastAutoScrollAt = 0;
 
       this._onUserInteract = this._onUserInteract.bind(this);
       this._onKeyDown = this._onKeyDown.bind(this);
@@ -140,6 +143,8 @@
     clear() {
       this.lastSentenceRanges = [];
       this.lastWordRanges = [];
+      this._cachedScrollContainer = null;
+      this._lastAutoScrollAt = 0;
       if (this.supportsCustomHighlight()) {
         CSS.highlights.delete(SENTENCE_HIGHLIGHT_KEY);
         CSS.highlights.delete(WORD_HIGHLIGHT_KEY);
@@ -165,7 +170,20 @@
     }
 
     _findScrollContainer(node) {
-      let cur = node && node.nodeType === 3 ? node.parentElement : node;
+      const targetEl = node && node.nodeType === 3 ? node.parentElement : node;
+      if (this._cachedScrollContainer) {
+        if (
+          this._cachedScrollContainer.isConnected &&
+          (!targetEl ||
+            typeof this._cachedScrollContainer.contains !== 'function' ||
+            this._cachedScrollContainer.contains(targetEl))
+        ) {
+          return this._cachedScrollContainer;
+        }
+        this._cachedScrollContainer = null;
+      }
+
+      let cur = targetEl;
       while (cur && cur !== document.body && cur !== document.documentElement) {
         try {
           const style = window.getComputedStyle(cur);
@@ -174,6 +192,7 @@
             (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
             cur.scrollHeight > cur.clientHeight + 4
           ) {
+            this._cachedScrollContainer = cur;
             return cur;
           }
         } catch {
@@ -189,6 +208,11 @@
       if (!force && this.isUserScrollPaused()) return;
       if (!ranges || ranges.length === 0) return;
 
+      const now = Date.now();
+      if (!force && this._lastAutoScrollAt > 0 && now - this._lastAutoScrollAt < WORD_SCROLL_THROTTLE_MS) {
+        return;
+      }
+
       const rect = this._getPrimaryRect(ranges);
       if (!rect) return;
 
@@ -200,12 +224,14 @@
         const containerCenterY = containerRect.top + containerRect.height / 2;
         const delta = targetCenterY - containerCenterY;
         if (!force && Math.abs(delta) < CENTER_DEADZONE_PX) return;
+        this._lastAutoScrollAt = now;
         const nextTop = Math.max(0, container.scrollTop + delta);
         container.scrollTo({ top: nextTop, behavior: 'smooth' });
       } else {
         const viewportCenterY = window.innerHeight / 2;
         const delta = targetCenterY - viewportCenterY;
         if (!force && Math.abs(delta) < CENTER_DEADZONE_PX) return;
+        this._lastAutoScrollAt = now;
         const nextTop = Math.max(0, window.scrollY + delta);
         window.scrollTo({ top: nextTop, behavior: 'smooth' });
       }
@@ -213,4 +239,7 @@
   }
 
   globalScope.ChromeReaderHighlighter = ReaderHighlighter;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = ReaderHighlighter;
+  }
 })(typeof globalThis !== 'undefined' ? globalThis : self);

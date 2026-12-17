@@ -111,7 +111,7 @@
 
   /**
    * Determine if a DOM element should be skipped and why.
-   * Returns null if readable, or one of: 'hidden' | 'formula' | 'code' | 'citation'
+   * Returns null if readable, or one of: 'hidden' | 'formula' | 'code' | 'table' | 'caption' | 'citation'
    */
   function getElementSkipReason(el, settings = {}) {
     if (!el || el.nodeType !== 1) return null;
@@ -263,7 +263,7 @@
       addMatches(/\b0x[0-9a-f]{8,}\b/gi, 'url');
       addMatches(/\b[0-9a-f]{24,}\b/gi, 'url');
       // Very long opaque tokens (e.g. API tokens, base64 strings without spaces)
-      addMatches(/\b(?=[A-Za-z0-9_-]{32,}\b)(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9_-]{32,}\b/g, 'url');
+      addMatches(/\b[A-Za-z0-9_-]{32,}\b/g, 'url', (tok) => /[A-Za-z]/.test(tok) && /[0-9]/.test(tok));
     }
 
     if (settings.skipCitations !== false) {

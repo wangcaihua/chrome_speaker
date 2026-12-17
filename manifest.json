@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "105",
   "name": "Chrome Reader - 智能网页朗读",
   "version": "1.0.0",
   "description": "选中网页文本智能朗读：支持切换声音、无侵入双层高亮、视口自动居中，以及智能跳过代码、公式和链接。",
