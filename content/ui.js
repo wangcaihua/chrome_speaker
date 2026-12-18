@@ -372,8 +372,8 @@
           <button class="cr-icon-btn" id="cr-next" title="下一句">${ICONS.next}</button>
           <span class="cr-progress" id="cr-progress">0 / 0</span>
           <div class="cr-divider"></div>
-          <select class="cr-select" id="cr-voice" title="选择语音"></select>
-          <select class="cr-select" id="cr-rate" title="语速" style="max-width:74px;"></select>
+          <select class="cr-select" id="cr-voice" title="临时切换当前页声音（不改全局默认）"></select>
+          <select class="cr-select" id="cr-rate" title="临时调整当前页语速（不改全局默认）" style="max-width:74px;"></select>
           <button class="cr-pill-btn" id="cr-continue" title="开启后：读完选中内容会继续向后朗读正文直到全文结束">${ICONS.continue}<span>连读</span></button>
           <button class="cr-pill-btn" id="cr-center" title="将当前朗读文字居中">${ICONS.center}<span>居中</span></button>
           <button class="cr-pill-btn" id="cr-filter" title="智能跳过设置">${ICONS.filter}<span>过滤</span></button>
@@ -455,8 +455,12 @@
       });
 
       els.rateSelect.addEventListener('change', () => {
-        callbacks.onSettingChange &&
-          callbacks.onSettingChange({ rate: parseFloat(els.rateSelect.value) || 1.0 });
+        const rate = parseFloat(els.rateSelect.value) || 1.0;
+        if (callbacks.onRateChange) {
+          callbacks.onRateChange(rate);
+        } else if (callbacks.onSettingChange) {
+          callbacks.onSettingChange({ rate });
+        }
       });
 
       const bindToggle = (inputEl, key) => {

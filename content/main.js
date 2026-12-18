@@ -219,10 +219,14 @@
       onVoiceChange: (voiceValue) => {
         edgePlayer.unlock(settings.volume);
         if (settings.ttsEngine === 'edge' || settings.ttsEngine === 'edge-direct') {
-          updateSettings({ edgeVoiceName: voiceValue });
+          applySettingsPatch({ edgeVoiceName: voiceValue }, { persist: false });
         } else {
-          updateSettings({ voiceName: voiceValue });
+          applySettingsPatch({ voiceName: voiceValue }, { persist: false });
         }
+      },
+      onRateChange: (rateValue) => {
+        edgePlayer.unlock(settings.volume);
+        applySettingsPatch({ rate: rateValue }, { persist: false });
       },
       onSettingChange: (patch) => updateSettings(patch)
     });
