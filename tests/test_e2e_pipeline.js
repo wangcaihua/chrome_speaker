@@ -7,6 +7,9 @@ const { webcrypto } = require('node:crypto');
 
 const { createBackgroundController } = require('../background.js');
 const { MSG } = require('../shared/defaults.js');
+const pdfUtils = require('../shared/pdf-utils.js');
+const pdfLayout = require('../pdf-viewer/pdf-text-layout.js');
+const { createPdfViewerController } = require('../pdf-viewer/viewer-controller.js');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CRYPTO_IMPL =
@@ -192,6 +195,10 @@ function createDomEnvironment() {
       }
       if (this.id) this._attrs.id = this.id;
       this.hidden = Boolean(opts.hidden);
+      this.disabled = Boolean(opts.disabled);
+      this.dataset = Object.assign({}, opts.dataset || {});
+      this.width = opts.width || 0;
+      this.height = opts.height || 0;
       this.style = Object.assign({}, opts.style || {});
       this.type = opts.type || '';
       this.title = opts.title || '';
@@ -266,6 +273,14 @@ function createDomEnvironment() {
     }
 
     appendChild(child) {
+      if (child && child.nodeType === 11 && Array.isArray(child.childNodes)) {
+        const moved = child.childNodes.slice();
+        child.childNodes = [];
+        for (const item of moved) {
+          this.appendChild(item);
+        }
+        return child;
+      }
       if (child.parentNode) {
         const idx = child.parentNode.childNodes.indexOf(child);
         if (idx !== -1) child.parentNode.childNodes.splice(idx, 1);
@@ -273,6 +288,18 @@ function createDomEnvironment() {
       child.parentNode = this;
       this.childNodes.push(child);
       return child;
+    }
+
+    getContext(type) {
+      if (this.tagName !== 'CANVAS' || type !== '2d') return null;
+      return {
+        font: '',
+        setTransform() {},
+        clearRect() {},
+        measureText(text) {
+          return { width: String(text || '').length * 6 };
+        }
+      };
     }
 
     removeChild(child) {
@@ -537,6 +564,22 @@ function createDomEnvironment() {
     hasFocus: () => true,
     createElement: (tag) => new MockElement(tag),
     createTextNode: (text) => new MockTextNode(text),
+    createDocumentFragment() {
+      return {
+        nodeType: 11,
+        childNodes: [],
+        appendChild(child) {
+          if (child && child.nodeType === 11 && Array.isArray(child.childNodes)) {
+            const moved = child.childNodes.slice();
+            child.childNodes = [];
+            for (const item of moved) this.childNodes.push(item);
+            return child;
+          }
+          this.childNodes.push(child);
+          return child;
+        }
+      };
+    },
     createRange: () => new MockRange(),
     createTreeWalker,
     getElementById(id) {
@@ -599,10 +642,14 @@ function createChromeBus({
 
   const bgMessageListeners = [];
   const bgConnectListeners = [];
+  const tabUpdatedListeners = [];
   const tabMessageListeners = new Map(); // tabId -> Array<{ frameId, fn }>
   const sentMessages = [];
   const tabMessages = [];
+  const tabUpdates = [];
   let currentSessionGetDelayMs = sessionGetDelayMs;
+  const extOrigin = 'chrome-extension://mock-ext-id';
+  const getExtUrl = (relPath) => `${extOrigin}/${String(relPath || '').replace(/^\/+/, '')}`;
 
   const ttsState = {
     speakCalls: [],
@@ -618,6 +665,7 @@ function createChromeBus({
   const bgChrome = {
     runtime: {
       lastError: null,
+      getURL: getExtUrl,
       onInstalled: { addListener() {} },
       onStartup: { addListener() {} },
       onMessage: {
@@ -658,7 +706,15 @@ function createChromeBus({
         return Promise.resolve({ ok: true });
       },
       onRemoved: { addListener() {} },
-      onUpdated: { addListener() {} }
+      onUpdated: {
+        addListener(fn) {
+          tabUpdatedListeners.push(fn);
+        }
+      },
+      update(tabId, updateProperties) {
+        tabUpdates.push({ tabId, updateProperties });
+        return Promise.resolve({ id: tabId, ...(updateProperties || {}) });
+      }
     },
     storage: {
       sync: {
@@ -729,6 +785,7 @@ function createChromeBus({
     return {
       runtime: {
         lastError: null,
+        getURL: getExtUrl,
         sendMessage(payload, cb) {
           sentMessages.push({ tabId, frameId: normalizedFrameId, payload });
           const sender = { tab: { id: tabId }, frameId: normalizedFrameId };
@@ -844,6 +901,12 @@ function createChromeBus({
     }
   }
 
+  function emitTabUpdated(tabId, changeInfo, tab) {
+    for (const fn of tabUpdatedListeners) {
+      fn(tabId, changeInfo || {}, tab || { id: tabId });
+    }
+  }
+
   return {
     bgChrome,
     createTabChrome,
@@ -853,6 +916,8 @@ function createChromeBus({
     sessionStore,
     sentMessages,
     tabMessages,
+    tabUpdates,
+    emitTabUpdated,
     simulateSwRestart
   };
 }
@@ -1088,8 +1153,16 @@ function createTabInstance({
     }
   };
 
+  const locationReplaces = [];
   const win = {
-    location: { hostname: 'example.com' },
+    location: {
+      hostname: 'example.com',
+      href: 'https://example.com/',
+      replace(nextUrl) {
+        locationReplaces.push(nextUrl);
+        win.location.href = nextUrl;
+      }
+    },
     innerWidth: 1280,
     innerHeight: 800,
     scrollY: 0,
@@ -1236,6 +1309,7 @@ function createTabInstance({
     audioState,
     edgePlayer: edgePlayers[0] || null,
     scrollCalls,
+    locationReplaces,
     controller,
     selectRange,
     flushRaf
@@ -2703,6 +2777,7 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
     const replayBtn = host.shadowRoot.querySelector('#cr-summary-replay');
     const cursorBtn = host.shadowRoot.querySelector('#cr-summary-cursor');
     const toggleBtn = host.shadowRoot.querySelector('#cr-summary-toggle');
+    assert.equal(cursorBtn, null, '"从光标开始" button should be removed');
 
     assert.equal(summaryCard.classList.contains('visible'), true);
     assert.match(summaryTitle.textContent, /AI 全文重点/);
@@ -2733,11 +2808,11 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
     assert.equal(playerEl.classList.contains('visible'), true, 'Player should stay open after summary finish');
     assert.equal(summaryCard.classList.contains('visible'), true, 'Summary card should stay open after finish');
 
-    // 6. Summary card interaction: click sentence 1 & press "从光标开始" -> replays from exact sentence 1
+    // 6. Summary card interaction: double-click sentence 1 -> replays from exact sentence 1
     const bufCountBeforeCursor = tab.audioState.bufferSources.length;
     sumSpans[1].dispatchEvent('click');
     assert.equal(sumSpans[1].classList.contains('cursor-selected'), true);
-    cursorBtn.dispatchEvent('click');
+    sumSpans[1].dispatchEvent('dblclick');
     await waitFor(
       () =>
         tab.controller.getState().status === 'playing' &&
@@ -3098,5 +3173,433 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
     await flushAsync(6);
     assert.equal(tabSys.controller.getState().finished, true);
     tabSys.controller.stopReading();
+  });
+
+  it('Chain 6a: PDF 全链路模块级 E2E（自动重定向 → 双栏/旋转/去连字符/去页码提取 → LLM 摘要 → 原生回退防死循环）', async () => {
+    const sourcePdfUrl = 'https://arxiv.org/pdf/2512.18134v1';
+    assert.equal(pdfUtils.isPdfUrl(sourcePdfUrl), true, 'arXiv PDF URL should be detected as PDF');
+
+    const { MockEdgeWebSocket, wsLog } = createMockEdgeWebSocket();
+    const llmRequests = [];
+    const mockLlmFetch = async (url, init) => {
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      llmRequests.push({ url, body });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: '本文提出双栏架构优化与旋转坐标映射方法。' } }]
+        })
+      };
+    };
+
+    const bus = createChromeBus({
+      initialSyncSettings: {
+        ttsEngine: 'edge-direct',
+        pdfAutoOpen: true,
+        llmBaseUrl: 'https://llm.example.com/v1',
+        llmModel: 'gpt-4o-mini'
+      },
+      initialLocalStorage: {
+        cr_llm_api_key: 'sk-e2e-pdf-key'
+      }
+    });
+    const bg = createBackgroundController({ chrome: bus.bgChrome, fetch: mockLlmFetch });
+    await bg.ready;
+
+    // 1. Simulate tab 901 navigating to arXiv PDF -> background redirects to pdf-viewer/viewer.html?src=...
+    const tabId = 901;
+    bus.emitTabUpdated(
+      tabId,
+      { status: 'loading', url: sourcePdfUrl },
+      { id: tabId, url: sourcePdfUrl, active: true }
+    );
+    await waitFor(() => bus.tabUpdates.length === 1);
+
+    const expectedViewerUrl = pdfUtils.buildPdfViewerUrl(sourcePdfUrl, bus.bgChrome.runtime.getURL);
+    assert.equal(bus.tabUpdates[0].tabId, tabId);
+    assert.equal(bus.tabUpdates[0].updateProperties.url, expectedViewerUrl);
+    assert.equal(pdfUtils.isPdfViewerUrl(expectedViewerUrl), true);
+    assert.equal(pdfUtils.extractPdfSourceUrl(expectedViewerUrl), sourcePdfUrl);
+
+    // Notify background that tab has transitioned into the extension PDF viewer
+    bus.emitTabUpdated(
+      tabId,
+      { status: 'complete', url: expectedViewerUrl },
+      { id: tabId, url: expectedViewerUrl, active: true }
+    );
+
+    // 2. Boot real content/main.js + real createPdfViewerController inside the PDF viewer tab
+    const tabChrome = bus.createTabChrome(tabId);
+    const tab = createTabInstance({
+      tabId,
+      tabChrome,
+      WebSocketImpl: MockEdgeWebSocket
+    });
+    const { doc, body, h } = tab.dom;
+    tab.win.location.href = expectedViewerUrl;
+    tab.win.location.hostname = 'mock-ext-id';
+    tab.win.__chromeReaderController = tab.controller;
+
+    // Mount viewer.html control & container elements
+    const viewerMain = h('main', { id: 'viewer-main', clientHeight: 800 });
+    viewerMain.clientWidth = 960;
+    const statusBanner = h(
+      'div',
+      { id: 'status-banner', hidden: true },
+      h('div', { id: 'status-spinner', hidden: true }),
+      h('div', { id: 'status-title' }),
+      h('div', { id: 'status-desc' }),
+      h('div', { id: 'status-actions' })
+    );
+    const pdfPages = h('div', { id: 'pdf-pages' });
+    viewerMain.appendChild(statusBanner);
+    viewerMain.appendChild(pdfPages);
+
+    body.appendChild(
+      h(
+        'header',
+        { id: 'pdf-toolbar' },
+        h('button', { id: 'btn-toggle-outline', disabled: true }),
+        h('span', { id: 'doc-title' }, 'Chrome Reader PDF'),
+        h('button', { id: 'btn-prev-page', disabled: true }),
+        h('input', { id: 'page-input', value: '1' }),
+        h('span', { id: 'page-count' }, '0'),
+        h('button', { id: 'btn-next-page', disabled: true }),
+        h('button', { id: 'btn-zoom-out' }),
+        h('span', { id: 'zoom-label' }, '100%'),
+        h('button', { id: 'btn-zoom-in' }),
+        h('button', { id: 'btn-fit-width' }),
+        h('button', { id: 'btn-read-page', disabled: true }),
+        h('button', { id: 'btn-summary-pdf', disabled: true }),
+        h('button', { id: 'btn-translate-pdf', disabled: true }),
+        h('input', { id: 'local-file-input', hidden: true }),
+        h('button', { id: 'btn-open-local' }),
+        h('button', { id: 'btn-open-native', style: { display: 'none' } })
+      )
+    );
+    body.appendChild(
+      h(
+        'aside',
+        { id: 'outline-sidebar', hidden: true },
+        h('button', { id: 'btn-close-outline' }),
+        h('div', { id: 'outline-list' })
+      )
+    );
+    body.appendChild(viewerMain);
+    body.appendChild(h('div', { id: 'drop-overlay', hidden: true }));
+
+    // Construct a 2-page PDF:
+    // - Page 1: Two-column academic layout (interleaved left/right items in raw PDF order) + English hyphenation + footer page number "1"
+    // - Page 2: 90-degree rotated viewport transform + English hyphenation + rotated footer "Page 2 of 2"
+    const leftLines = [
+      'Left column introduces archi-',
+      'tectural design principles.',
+      'Left line three explains token',
+      'scheduling across worker pools.',
+      'Left line five discusses cache',
+      'locality in modern runtimes.',
+      'Left line seven summarizes the',
+      'first half of the paper.'
+    ];
+    const rightLines = [
+      'Right column evaluates perfor-',
+      'mance benchmarks carefully.',
+      'Right line three compares memory',
+      'footprint under heavy loads.',
+      'Right line five validates tail',
+      'latency across test suites.',
+      'Right line seven concludes the',
+      'experimental section cleanly.'
+    ];
+    const page1Items = [];
+    for (let i = 0; i < leftLines.length; i += 1) {
+      const baselineY = 680 - i * 16;
+      // Intentionally interleave left & right column items at the same baselineY
+      page1Items.push({
+        str: leftLines[i],
+        transform: [12, 0, 0, 12, 40, baselineY],
+        width: 210,
+        height: 12,
+        fontName: 'g_f1'
+      });
+      page1Items.push({
+        str: rightLines[i],
+        transform: [12, 0, 0, 12, 330, baselineY],
+        width: 210,
+        height: 12,
+        fontName: 'g_f1'
+      });
+    }
+    // Footer page number on Page 1 (top = 800 - 20 - 10.2 = 769.8 > 800 * 0.93 = 744)
+    page1Items.push({
+      str: '1',
+      transform: [10, 0, 0, 10, 295, 20],
+      width: 10,
+      height: 10,
+      fontName: 'g_f1'
+    });
+
+    // Page 2 with 90-degree rotated viewport transform: [0, scale, scale, 0, 0, 0]
+    // Under mulTransform([0, 1, 1, 0, 0, 0], [0, 12, -12, 0, origX, origY]):
+    //   left = origY, ty = origX, top = origX - 10.2
+    const page2Items = [
+      {
+        str: 'Rotated page verifies coordi-',
+        transform: [0, 12, -12, 0, 120, 60],
+        width: 260,
+        height: 12,
+        fontName: 'g_f1'
+      },
+      {
+        str: 'nate mapping accurately.',
+        transform: [0, 12, -12, 0, 136, 60],
+        width: 220,
+        height: 12,
+        fontName: 'g_f1'
+      },
+      {
+        // Rotated footer page number: top = 580 - 8.5 = 571.5 > 600 * 0.93 = 558
+        str: 'Page 2 of 2',
+        transform: [0, 10, -10, 0, 580, 360],
+        width: 70,
+        height: 10,
+        fontName: 'g_f1'
+      }
+    ];
+
+    const mockPages = {
+      1: {
+        getViewport({ scale }) {
+          return {
+            scale,
+            width: 600 * scale,
+            height: 800 * scale,
+            transform: [scale, 0, 0, -scale, 0, 800 * scale]
+          };
+        },
+        async getTextContent() {
+          return { items: page1Items, styles: { g_f1: { fontFamily: 'serif' } } };
+        },
+        render() {
+          return { promise: Promise.resolve(), cancel() {} };
+        },
+        cleanup() {}
+      },
+      2: {
+        getViewport({ scale }) {
+          return {
+            scale,
+            width: 800 * scale,
+            height: 600 * scale,
+            transform: [0, scale, scale, 0, 0, 0]
+          };
+        },
+        async getTextContent() {
+          return { items: page2Items, styles: { g_f1: { fontFamily: 'serif' } } };
+        },
+        render() {
+          return { promise: Promise.resolve(), cancel() {} };
+        },
+        cleanup() {}
+      }
+    };
+
+    const mockPdfjsLib = {
+      GlobalWorkerOptions: { workerSrc: '' },
+      Util: {
+        transform(m1, m2) {
+          return [
+            m1[0] * m2[0] + m1[2] * m2[1],
+            m1[1] * m2[0] + m1[3] * m2[1],
+            m1[0] * m2[2] + m1[2] * m2[3],
+            m1[1] * m2[2] + m1[3] * m2[3],
+            m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+            m1[1] * m2[4] + m1[3] * m2[5] + m1[5]
+          ];
+        }
+      },
+      getDocument() {
+        return {
+          promise: Promise.resolve({
+            numPages: 2,
+            async getMetadata() {
+              return { info: { Title: 'Two-Column Rotated ArXiv Paper' } };
+            },
+            async getOutline() {
+              return null;
+            },
+            async getPage(pageNum) {
+              return mockPages[pageNum];
+            },
+            destroy() {}
+          }),
+          destroy() {}
+        };
+      }
+    };
+
+    const pdfMagicBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+    const mockPdfFetch = async (url) => {
+      assert.equal(url, sourcePdfUrl, 'Viewer should fetch the exact source PDF URL');
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          get(name) {
+            const lower = String(name).toLowerCase();
+            if (lower === 'content-type') return 'application/pdf';
+            if (lower === 'content-length') return String(pdfMagicBytes.byteLength);
+            return null;
+          }
+        },
+        async arrayBuffer() {
+          return pdfMagicBytes.buffer.slice(0);
+        }
+      };
+    };
+
+    const viewerCtrl = createPdfViewerController({
+      window: tab.win,
+      document: doc,
+      chrome: tabChrome,
+      pdfjsLib: mockPdfjsLib,
+      pdfUtils,
+      pdfLayout,
+      defaults: tab.win.ChromeReaderDefaults,
+      fetch: mockPdfFetch,
+      IntersectionObserver: null
+    });
+
+    await waitFor(
+      () =>
+        viewerCtrl.state.numPages === 2 &&
+        Boolean(viewerCtrl.state.pageStates.get(1) && viewerCtrl.state.pageStates.get(1).layoutResult)
+    );
+    assert.equal(viewerCtrl.state.pageStates.get(1).layoutResult.isTwoColumn, true);
+    assert.equal(typeof tab.win.__CR_EXTRACT_PAGE_TEXT_ASYNC__, 'function');
+
+    // 3. Trigger full-document summary via content/main.js -> __CR_EXTRACT_PAGE_TEXT_ASYNC__ -> background -> LLM
+    await tab.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    await waitFor(
+      () =>
+        llmRequests.length === 1 &&
+        tab.controller.getState().status === 'playing' &&
+        wsLog.length >= 1 &&
+        wsLog[0].closed
+    );
+
+    const userMsg = (llmRequests[0].body.messages || []).find((m) => m.role === 'user');
+    assert.ok(userMsg && typeof userMsg.content === 'string', 'LLM request must include user message content');
+    const sentText = userMsg.content;
+
+    // Verify two-column reordering (all left column text precedes right column text)
+    const leftStartIdx = sentText.indexOf('Left column introduces architectural design principles.');
+    const leftEndIdx = sentText.indexOf('first half of the paper.');
+    const rightStartIdx = sentText.indexOf('Right column evaluates performance benchmarks carefully.');
+    const rightEndIdx = sentText.indexOf('experimental section cleanly.');
+    const rotatedIdx = sentText.indexOf('Rotated page verifies coordinate mapping accurately.');
+
+    assert.ok(leftStartIdx >= 0, `Expected de-hyphenated left column start in LLM text:\n${sentText}`);
+    assert.ok(leftEndIdx > leftStartIdx, 'Expected left column end after left column start');
+    assert.ok(rightStartIdx > leftEndIdx, 'Expected right column to appear AFTER entire left column');
+    assert.ok(rightEndIdx > rightStartIdx, 'Expected right column end after right column start');
+    assert.ok(rotatedIdx > rightEndIdx, 'Expected rotated page 2 text after page 1 right column');
+
+    // Verify hyphenated English splits were cleanly merged
+    assert.equal(sentText.includes('archi-'), false, 'Hyphenated "archi-" must be merged');
+    assert.equal(sentText.includes('perfor-'), false, 'Hyphenated "perfor-" must be merged');
+    assert.equal(sentText.includes('coordi-'), false, 'Hyphenated "coordi-" must be merged');
+
+    // Verify footer page numbers were filtered out
+    assert.equal(sentText.includes('Page 2 of 2'), false, 'Rotated footer page number must be stripped');
+    assert.equal(/(?:^|\n)1(?:\n|$)/.test(sentText), false, 'Standalone footer page number "1" must be stripped');
+
+    tab.controller.stopReading();
+    await flushAsync(4);
+
+    // 4. Fallback to native viewer -> background registers bypassedPdfTabs & #cr-native-pdf -> no redirect loop
+    viewerCtrl.openInNativeViewer();
+    await waitFor(() => tab.locationReplaces.length === 1);
+
+    const expectedNativeUrl = pdfUtils.appendNativeBypassHash(sourcePdfUrl);
+    assert.equal(tab.locationReplaces[0], expectedNativeUrl);
+    assert.equal(pdfUtils.hasNativeBypassHash(tab.locationReplaces[0]), true);
+    assert.ok(
+      bus.sentMessages.some((m) => m.tabId === tabId && m.payload && m.payload.type === MSG.BYPASS_PDF_AUTO_OPEN),
+      'openInNativeViewer must notify background with MSG.BYPASS_PDF_AUTO_OPEN'
+    );
+    assert.ok(
+      Array.isArray(bus.sessionStore.cr_bypassed_pdf_tabs) &&
+        bus.sessionStore.cr_bypassed_pdf_tabs.includes(tabId),
+      'background must register tabId in bypassedPdfTabs session state'
+    );
+
+    // Emit tabs.onUpdated with both the #cr-native-pdf URL and the bare sourcePdfUrl -> must NEVER redirect again
+    bus.emitTabUpdated(
+      tabId,
+      { status: 'loading', url: expectedNativeUrl },
+      { id: tabId, url: expectedNativeUrl, active: true }
+    );
+    bus.emitTabUpdated(
+      tabId,
+      { status: 'loading', url: sourcePdfUrl },
+      { id: tabId, url: sourcePdfUrl, active: true }
+    );
+    await flushAsync(8);
+
+    assert.equal(
+      bus.tabUpdates.length,
+      1,
+      'Subsequent tabs.onUpdated after native fallback must NOT trigger another redirect (no loop)'
+    );
+    viewerCtrl.cleanupCurrentDoc();
+  });
+
+  it('Chain 6b: viewer.html 与 manifest.json 核心脚本一致性契约及打包/Staging 资源同步', () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'manifest.json'), 'utf8'));
+    const manifestScripts =
+      manifest &&
+      Array.isArray(manifest.content_scripts) &&
+      manifest.content_scripts[0] &&
+      Array.isArray(manifest.content_scripts[0].js)
+        ? manifest.content_scripts[0].js
+        : [];
+    assert.ok(manifestScripts.length > 0, 'manifest.json content_scripts[0].js must be non-empty');
+
+    const viewerHtml = fs.readFileSync(path.join(ROOT_DIR, 'pdf-viewer/viewer.html'), 'utf8');
+    const viewerScriptSrcs = [];
+    const scriptTagRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
+    let match;
+    while ((match = scriptTagRe.exec(viewerHtml))) {
+      const normalized = path.posix.normalize(path.posix.join('pdf-viewer', match[1]));
+      viewerScriptSrcs.push(normalized);
+    }
+
+    const manifestSet = new Set(manifestScripts);
+    const matchedViewerCoreScripts = viewerScriptSrcs.filter((s) => manifestSet.has(s));
+    assert.deepEqual(
+      matchedViewerCoreScripts,
+      manifestScripts,
+      'pdf-viewer/viewer.html must load all manifest.json content_scripts[0].js in the exact same relative order'
+    );
+
+    const e2eBrowserSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/e2e-browser.js'), 'utf8');
+    const entriesMatch = e2eBrowserSrc.match(/const\s+EXTENSION_RUNTIME_ENTRIES\s*=\s*\[([\s\S]*?)\];/);
+    assert.ok(entriesMatch, 'scripts/e2e-browser.js must define EXTENSION_RUNTIME_ENTRIES');
+    const runtimeEntries = Array.from(entriesMatch[1].matchAll(/['"]([^'"]+)['"]/g), (m) => m[1]);
+    assert.ok(
+      runtimeEntries.includes('pdf-viewer'),
+      'scripts/e2e-browser.js EXTENSION_RUNTIME_ENTRIES must include "pdf-viewer"'
+    );
+    assert.ok(
+      runtimeEntries.includes('vendor'),
+      'scripts/e2e-browser.js EXTENSION_RUNTIME_ENTRIES must include "vendor"'
+    );
+
+    const packShSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/pack.sh'), 'utf8');
+    assert.match(packShSrc, /(?:^|\s)pdf-viewer(?:\s|\\|$)/m, 'scripts/pack.sh must bundle pdf-viewer');
+    assert.match(packShSrc, /(?:^|\s)vendor(?:\s|\\|$)/m, 'scripts/pack.sh must bundle vendor');
   });
 });

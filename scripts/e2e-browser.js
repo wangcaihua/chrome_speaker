@@ -29,6 +29,8 @@ const EXTENSION_RUNTIME_ENTRIES = [
   'shared',
   'content',
   'popup',
+  'pdf-viewer',
+  'vendor',
   'icons'
 ];
 

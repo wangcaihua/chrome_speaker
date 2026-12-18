@@ -547,19 +547,20 @@ test('Summary UI: selection summary button, loading card, active sentence highli
     assert.equal(scrolled[0].top, 100);
     assert.equal(scrolled[0].behavior, 'smooth');
 
-    // Summary Replay & Play-from-cursor buttons
+    // Summary Replay button & double-click sentence to play from index ("从光标开始" button removed)
+    assert.equal(ui.els.summaryCursorBtn, undefined);
     ui.els.summaryReplayBtn.dispatch('click');
     assert.equal(replayClicked, 1);
 
     // Before clicking any sentence, cursor index is -1
-    ui.els.summaryCursorBtn.dispatch('click');
-    assert.equal(playFromCalls.at(-1), -1);
+    assert.equal(ui.getSummaryCursorIndex(), -1);
 
-    // After clicking sentence 1, it gets cursor-selected highlight and cursor index resolves to 1
+    // After clicking sentence 1, it gets cursor-selected highlight; double-clicking plays from 1
     ui._summarySpanEls[1].dispatch('click');
     assert.equal(ui._summarySpanEls[1].classList.contains('cursor-selected'), true);
     assert.equal(ui._summarySpanEls[0].classList.contains('cursor-selected'), false);
-    ui.els.summaryCursorBtn.dispatch('click');
+    assert.equal(ui.getSummaryCursorIndex(), 1);
+    ui._summarySpanEls[1].dispatch('dblclick');
     assert.equal(playFromCalls.at(-1), 1);
 
     // Collapse & expand summary card keeps bottom control bar anchored when player has explicit top
@@ -976,10 +977,6 @@ test('P1-6: selTranslateBtn, summaryCopyBtn (success/failure/empty), and getSumm
       throw new Error('boom');
     };
     assert.equal(ui.getSummaryCursorIndex(), 1);
-
-    // summaryCursorBtn mousedown calls preventDefault
-    const curMd = ui.els.summaryCursorBtn.dispatch('mousedown');
-    assert.equal(curMd.defaultPrevented, true);
 
     ui.dispose();
   } finally {
@@ -1492,13 +1489,13 @@ test('Summary cursor selection clears when clicking blank area inside or outside
     assert.equal(ui.getSummaryCursorIndex(), 2);
     assert.equal(countDocListeners('mousedown'), 1);
 
-    // 2. Clicking "从光标开始" button preserves selection so click handler reads index 2
+    // 2. Clicking sentence 2 itself preserves selection; double-clicking plays from index 2
     for (const fn of [...docListeners.mousedown]) {
-      fn({ target: ui.host, composedPath: () => [ui.els.summaryCursorBtn, ui.els.summaryCard, ui.host] });
+      fn({ target: ui.host, composedPath: () => [span2, ui.els.summaryBody, ui.els.summaryCard, ui.host] });
     }
     assert.equal(span2.classList.contains('cursor-selected'), true);
     assert.equal(ui.getSummaryCursorIndex(), 2);
-    ui.els.summaryCursorBtn.dispatch('click');
+    span2.dispatch('dblclick');
     assert.deepEqual(playedFrom, [2]);
 
     // 3. Clicking blank area inside summaryBody clears cursor-selected and unregisters listener

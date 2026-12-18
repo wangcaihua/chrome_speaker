@@ -265,6 +265,17 @@
     let awaitingStreamMore = false;
     let lastSummarySnapshot = null;
     let currentSummaryTitle = '';
+    let customPageTextExtractor = null;
+
+    function registerPageTextExtractor(fn) {
+      if (typeof fn !== 'function') return () => {};
+      customPageTextExtractor = fn;
+      return () => {
+        if (customPageTextExtractor === fn) {
+          customPageTextExtractor = null;
+        }
+      };
+    }
 
     function saveSummarySnapshot() {
       if (state.mode === 'summary' && Array.isArray(state.sentences) && state.sentences.length > 0) {
@@ -783,11 +794,37 @@
 
       try {
         if (scope === 'page') {
-          const extractedPage =
-            typeof extractFullPageText === 'function' ? extractFullPageText(settings) : null;
+          reqSeq = ++summaryRequestSeq;
+          let extractedPage = null;
+          const asyncExtractor =
+            typeof customPageTextExtractor === 'function'
+              ? customPageTextExtractor
+              : win && typeof win.__CR_EXTRACT_PAGE_TEXT_ASYNC__ === 'function'
+                ? win.__CR_EXTRACT_PAGE_TEXT_ASYNC__
+                : null;
+          if (asyncExtractor) {
+            try {
+              extractedPage = await asyncExtractor(settings);
+            } catch (err) {
+              if (reqSeq !== summaryRequestSeq) return;
+              if (!silentIfEmpty) {
+                const errMsg = (err && err.message) || `提取页面正文失败，无法${actionNoun}`;
+                ui.showToast(errMsg, 4000);
+              }
+              return;
+            }
+            if (reqSeq !== summaryRequestSeq) return;
+          }
+          if (!extractedPage || (!extractedPage.text && !extractedPage.emptyReason)) {
+            extractedPage =
+              typeof extractFullPageText === 'function' ? extractFullPageText(settings) : null;
+          }
           if (extractedPage && extractedPage.text) {
             sourceText = extractedPage.text;
             if (extractedPage.title) pageTitle = extractedPage.title;
+          } else if (extractedPage && extractedPage.emptyReason) {
+            if (!silentIfEmpty) ui.showToast(extractedPage.emptyReason, 4000);
+            return;
           } else if (doc && doc.body) {
             sourceText = (doc.body.innerText || doc.body.textContent || '').trim();
           }
@@ -819,7 +856,7 @@
           }
         }
 
-        reqSeq = ++summaryRequestSeq;
+        if (!reqSeq) reqSeq = ++summaryRequestSeq;
         disconnectActiveLlmPort();
         edgePlayer.stop();
         safeSendMessage({ type: MSG.STOP_SPEAK });
@@ -2246,6 +2283,7 @@
       startReadingCurrentSelection,
       startSummaryReading,
       startTranslateReading,
+      registerPageTextExtractor,
       restoreLastSummary,
       getLiveRangesForSentence,
       tryAppendFollowingContent,
@@ -2267,7 +2305,7 @@
   } else if (typeof window !== 'undefined') {
     if (!window.__chromeReaderInitialized) {
       window.__chromeReaderInitialized = true;
-      createReaderController();
+      window.__chromeReaderController = createReaderController();
     }
   }
 })(typeof globalThis !== 'undefined' ? globalThis : self);

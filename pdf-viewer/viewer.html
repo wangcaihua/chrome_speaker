@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chrome Reader PDF</title>
+  <link rel="stylesheet" href="../content/highlight.css" />
+  <link rel="stylesheet" href="./viewer.css" />
+</head>
+<body class="cr-pdf-body">
+  <header class="cr-pdf-toolbar" id="pdf-toolbar">
+    <div class="toolbar-left">
+      <button id="btn-toggle-outline" class="tb-btn icon-btn" type="button" title="目录大纲" disabled>☰</button>
+      <div class="doc-title-wrap">
+        <span class="doc-badge">PDF</span>
+        <span id="doc-title" class="doc-title" title="Chrome Reader PDF">Chrome Reader PDF</span>
+      </div>
+    </div>
+
+    <div class="toolbar-center">
+      <div class="page-nav">
+        <button id="btn-prev-page" class="tb-btn icon-btn" type="button" title="上一页" disabled>‹</button>
+        <input id="page-input" class="page-input" type="number" min="1" value="1" aria-label="当前页码" />
+        <span class="page-total">/ <span id="page-count">0</span></span>
+        <button id="btn-next-page" class="tb-btn icon-btn" type="button" title="下一页" disabled>›</button>
+      </div>
+
+      <span class="tb-sep"></span>
+
+      <div class="zoom-nav">
+        <button id="btn-zoom-out" class="tb-btn icon-btn" type="button" title="缩小">−</button>
+        <span id="zoom-label" class="zoom-label">100%</span>
+        <button id="btn-zoom-in" class="tb-btn icon-btn" type="button" title="放大">+</button>
+        <button id="btn-fit-width" class="tb-btn" type="button" title="适合页面宽度">适宽</button>
+      </div>
+
+      <span class="tb-sep"></span>
+
+      <div class="reader-actions">
+        <button id="btn-read-page" class="tb-btn primary-btn" type="button" title="从当前页开始朗读（支持高亮跟随与连读）" disabled>
+          🔊 朗读本页
+        </button>
+        <button id="btn-summary-pdf" class="tb-btn accent-btn" type="button" title="AI 提炼整篇 PDF 核心重点并朗读" disabled>
+          ✨ 全文说重点
+        </button>
+        <button id="btn-translate-pdf" class="tb-btn accent-btn" type="button" title="AI 翻译整篇 PDF 为中文并朗读" disabled>
+          🌐 全文译读
+        </button>
+      </div>
+    </div>
+
+    <div class="toolbar-right">
+      <input id="local-file-input" type="file" accept="application/pdf,.pdf" hidden />
+      <button id="btn-open-local" class="tb-btn" type="button" title="打开本地 PDF 文件">📂 打开本地</button>
+      <button id="btn-open-native" class="tb-btn" type="button" title="切回 Chrome 原生 PDF 查看器" style="display:none;">
+        ↗ 原生查看器
+      </button>
+    </div>
+  </header>
+
+  <div class="cr-pdf-shell">
+    <aside id="outline-sidebar" class="outline-sidebar" hidden>
+      <div class="outline-header">
+        <span>目录大纲</span>
+        <button id="btn-close-outline" class="tb-btn icon-btn" type="button" title="收起目录">✕</button>
+      </div>
+      <div id="outline-list" class="outline-list"></div>
+    </aside>
+
+    <main id="viewer-main" class="viewer-main" tabindex="-1">
+      <div id="status-banner" class="status-banner" hidden>
+        <div id="status-spinner" class="spinner" hidden></div>
+        <div class="status-body">
+          <div id="status-title" class="status-title">正在加载 PDF...</div>
+          <div id="status-desc" class="status-desc"></div>
+          <div id="status-actions" class="status-actions"></div>
+        </div>
+      </div>
+
+      <div id="pdf-pages" class="pdf-pages"></div>
+    </main>
+  </div>
+
+  <div id="drop-overlay" class="drop-overlay" hidden>
+    <div class="drop-card">松开鼠标，立即在 Chrome Reader 中打开此 PDF</div>
+  </div>
+
+  <!-- Reuse Chrome Reader core scripts for 100% unified UX -->
+  <script src="../shared/defaults.js"></script>
+  <script src="../shared/pdf-utils.js"></script>
+  <script src="../content/skip-rules.js"></script>
+  <script src="../content/splitter.js"></script>
+  <script src="../content/extractor.js"></script>
+  <script src="../content/highlighter.js"></script>
+  <script src="../shared/edge-protocol.js"></script>
+  <script src="../edge-direct.js"></script>
+  <script src="../content/edge-player.js"></script>
+  <script src="../content/ui.js"></script>
+  <script src="../content/main.js"></script>
+  <script src="./pdf-text-layout.js"></script>
+  <script src="./viewer-controller.js"></script>
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>

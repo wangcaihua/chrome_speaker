@@ -323,13 +323,18 @@ test('Lifecycle, events, commands, contextMenus, tabs, and fallback without sess
   });
   background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
 
-  // onInstalled & onStartup (5 context menus per setup, all visible in page/selection/editable for Feishu/Notion)
+  // onInstalled & onStartup (6 context menus per setup: 5 reading menus + 1 PDF viewer menu)
   ctx.listeners.onInstalled[0]();
   ctx.listeners.onStartup[0]();
   assert.equal(ctx.contextMenuCalls.removeAll, 2);
-  assert.equal(ctx.contextMenuCalls.create.length, 10);
+  assert.equal(ctx.contextMenuCalls.create.length, 12);
   for (const item of ctx.contextMenuCalls.create) {
-    assert.deepEqual(item.contexts, ['page', 'selection', 'editable']);
+    if (item.id === 'chrome-reader-open-pdf-viewer') {
+      assert.deepEqual(item.contexts, ['page', 'frame', 'selection']);
+      assert.equal(item.visible, false);
+    } else {
+      assert.deepEqual(item.contexts, ['page', 'selection', 'editable']);
+    }
   }
 
   // contextMenus.onClicked
@@ -986,7 +991,7 @@ test('Selection context menus are hidden by default and dynamically toggled per 
 
   ctx.listeners.onInstalled[0]();
   const created = ctx.contextMenuCalls.create;
-  assert.equal(created.length, 5);
+  assert.equal(created.length, 6);
 
   const selectionIds = [
     'chrome-reader-read-selection',
@@ -1948,4 +1953,391 @@ test('P2-5: handleEdgeTtsPort treats DNR setup as best-effort without aborting s
     assert.equal(ensureCalls, 1, 'ensureEdgeDnrRules should not be redundantly awaited after already installed');
     assert.equal(posted.filter((m) => m.type === 'done').length, 2);
   }
+});
+
+test('P1-6: maybeRedirectPdfTab deduplicates rapid onUpdated within 1500ms, clears on viewerUrl/onRemoved, and logs tabs.update errors', async () => {
+  const updatedTabs = [];
+  let failUpdate = false;
+  const ctx = createMockChrome();
+  ctx.chromeMock.runtime.getURL = (p) => `chrome-extension://ext-id/${p}`;
+  ctx.chromeMock.storage.sync = {
+    get: (defs, cb) => cb({ ...defs, pdfAutoOpen: true })
+  };
+  ctx.chromeMock.tabs.update = (tabId, props) => {
+    updatedTabs.push({ tabId, props });
+    if (failUpdate) return Promise.reject(new Error('Tab was closed'));
+    return Promise.resolve();
+  };
+
+  const ctrl = background.createBackgroundController({ chrome: ctx.chromeMock });
+  await ctrl.ready;
+
+  const pdfUrl = 'https://arxiv.org/pdf/2401.12345';
+
+  // First onUpdated triggers redirect
+  ctx.listeners.onUpdated[0](101, { status: 'loading', url: pdfUrl }, { id: 101, url: pdfUrl, active: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(updatedTabs.length, 1);
+  assert.equal(
+    updatedTabs[0].props.url,
+    `chrome-extension://ext-id/pdf-viewer/viewer.html?src=${encodeURIComponent(pdfUrl)}`
+  );
+
+  // Second onUpdated for same tab & URL within 1500ms must be deduplicated (not prematurely released in finally)
+  ctx.listeners.onUpdated[0](101, { status: 'loading' }, { id: 101, url: pdfUrl, active: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(updatedTabs.length, 1, 'rapid duplicate onUpdated within 1500ms must not trigger second tabs.update');
+
+  // Navigating to viewerUrl clears the dedupe lock immediately
+  const viewerUrl = updatedTabs[0].props.url;
+  ctx.listeners.onUpdated[0](101, { url: viewerUrl }, { id: 101, url: viewerUrl, active: true });
+
+  // After lock is cleared by viewerUrl, navigating back to pdfUrl can redirect again
+  ctx.listeners.onUpdated[0](101, { url: pdfUrl }, { id: 101, url: pdfUrl, active: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(updatedTabs.length, 2, 'lock should be cleared after navigating to viewerUrl');
+
+  // tabs.onRemoved clears dedupe lock immediately
+  ctx.listeners.onRemoved[0](101);
+  ctx.listeners.onUpdated[0](101, { url: pdfUrl }, { id: 101, url: pdfUrl, active: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(updatedTabs.length, 3, 'lock should be cleared on tabs.onRemoved');
+
+  // tabs.update rejection is caught and logged via console.debug
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args.join(' '));
+  try {
+    failUpdate = true;
+    ctx.listeners.onRemoved[0](102);
+    ctx.listeners.onUpdated[0](102, { url: pdfUrl }, { id: 102, url: pdfUrl, active: false });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(debugLogs.some((l) => l.includes('Tab was closed')));
+  } finally {
+    console.debug = origDebug;
+  }
+
+  // pdfAutoOpen: false skips redirect
+  failUpdate = false;
+  ctx.chromeMock.storage.sync = {
+    get: (defs, cb) => cb({ ...defs, pdfAutoOpen: false })
+  };
+  const countBeforeDisabled = updatedTabs.length;
+  ctx.listeners.onUpdated[0](103, { url: pdfUrl }, { id: 103, url: pdfUrl, active: false });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(updatedTabs.length, countBeforeDisabled, 'pdfAutoOpen=false must not redirect');
+});
+
+test('P1-6: bypassedPdfTabs persists in session storage to prevent 301/302 hash-loss and SW-restart redirect loops', async () => {
+  const sharedSession = {};
+  const makeEnv = () => {
+    const updatedTabs = [];
+    const ctx = createMockChrome({ initialSession: sharedSession });
+    ctx.chromeMock.runtime.getURL = (p) => `chrome-extension://ext-id/${p}`;
+    ctx.chromeMock.storage.sync = {
+      get: (defs, cb) => cb({ ...defs, pdfAutoOpen: true })
+    };
+    ctx.chromeMock.storage.session = {
+      get: async (key) => {
+        assert.equal(typeof key, 'string', 'hydrateSession should use single string key for backward compatibility');
+        return key in sharedSession ? { [key]: sharedSession[key] } : {};
+      },
+      set: async (obj) => {
+        Object.assign(sharedSession, obj);
+      }
+    };
+    ctx.chromeMock.tabs.update = (tabId, props) => {
+      updatedTabs.push({ tabId, props });
+      return Promise.resolve();
+    };
+    return { ctx, updatedTabs };
+  };
+
+  // 1. User clicks "Open native PDF" in Tab 201 -> registers tabId in bypassedPdfTabs & session storage
+  const env1 = makeEnv();
+  const ctrl1 = background.createBackgroundController({ chrome: env1.ctx.chromeMock });
+  await ctrl1.ready;
+
+  const bypassResp = await sendRuntimeMessage(
+    env1.ctx.listeners,
+    { type: defaults.MSG.BYPASS_PDF_AUTO_OPEN, url: 'https://example.com/redirect.pdf' },
+    { tab: { id: 201 } }
+  );
+  assert.equal(bypassResp.ok, true);
+  assert.equal(bypassResp.nativeUrl, 'https://example.com/redirect.pdf#cr-native-pdf');
+  assert.ok(Array.isArray(sharedSession.cr_bypassed_pdf_tabs));
+  assert.ok(sharedSession.cr_bypassed_pdf_tabs.includes(201));
+
+  // 2. Simulate SW cold restart + 301/302 redirect to a different PDF URL that dropped #cr-native-pdf hash
+  const env2 = makeEnv();
+  background.createBackgroundController({ chrome: env2.ctx.chromeMock });
+  const redirectedPdfUrl = 'https://cdn.example.com/final-paper.pdf';
+  env2.ctx.listeners.onUpdated[0](201, { status: 'loading', url: redirectedPdfUrl }, { id: 201, url: redirectedPdfUrl });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    env2.updatedTabs.length,
+    0,
+    'Tab 201 must not be redirected back to viewer after 301/302 hash loss and SW restart'
+  );
+
+  // 3. Navigating Tab 201 to a non-PDF page clears bypass for Tab 201
+  env2.ctx.listeners.onUpdated[0](
+    201,
+    { status: 'loading', url: 'https://example.com/index.html' },
+    { id: 201, url: 'https://example.com/index.html' }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sharedSession.cr_bypassed_pdf_tabs.includes(201), false);
+
+  // Subsequent PDF navigation in Tab 201 should auto-open again
+  env2.ctx.listeners.onUpdated[0](201, { status: 'loading', url: redirectedPdfUrl }, { id: 201, url: redirectedPdfUrl });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(env2.updatedTabs.length, 1, 'after visiting non-PDF page, Tab 201 should auto-open PDF again');
+
+  // 4. Bypass with explicit message.tabId and cleanup on tabs.onRemoved
+  await sendRuntimeMessage(
+    env2.ctx.listeners,
+    { type: defaults.MSG.BYPASS_PDF_AUTO_OPEN, url: 'https://example.com/b.pdf', tabId: 202 },
+    {}
+  );
+  assert.ok(sharedSession.cr_bypassed_pdf_tabs.includes(202));
+  env2.ctx.listeners.onRemoved[0](202);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sharedSession.cr_bypassed_pdf_tabs.includes(202), false);
+});
+
+test('P2-5: syncPdfContextMenuForTab ignores stale tabs.get callback when activeTabId has changed', async () => {
+  const pendingGets = new Map();
+  const ctx = createMockChrome();
+  ctx.chromeMock.tabs.get = (tabId, cb) => {
+    pendingGets.set(tabId, cb);
+  };
+
+  background.createBackgroundController({ chrome: ctx.chromeMock });
+
+  // Activate Tab 1 (PDF), tabs.get(1) is still pending
+  ctx.listeners.onActivated[0]({ tabId: 1 });
+  // Immediately switch to Tab 2 (regular web page)
+  ctx.listeners.onActivated[0]({ tabId: 2 });
+
+  // Tab 2 resolves first as non-PDF
+  pendingGets.get(2)({ id: 2, url: 'https://example.com/article' });
+  const pdfUpdatesAfterTab2 = ctx.contextMenuCalls.update.filter(
+    (u) => u.id === 'chrome-reader-open-pdf-viewer'
+  );
+  assert.equal(pdfUpdatesAfterTab2.at(-1).props.visible, false);
+
+  // Stale Tab 1 callback arrives late with a PDF URL -> must be ignored
+  const countBeforeStale = pdfUpdatesAfterTab2.length;
+  pendingGets.get(1)({ id: 1, url: 'https://example.com/paper.pdf' });
+  const pdfUpdatesAfterStale = ctx.contextMenuCalls.update.filter(
+    (u) => u.id === 'chrome-reader-open-pdf-viewer'
+  );
+  assert.equal(
+    pdfUpdatesAfterStale.length,
+    countBeforeStale,
+    'stale tabs.get callback for inactive tab must not overwrite PDF context menu visibility'
+  );
+
+  // Active tab lastError hides PDF menu
+  ctx.listeners.onActivated[0]({ tabId: 3 });
+  pendingGets.get(3)({ id: 3, url: 'https://example.com/paper.pdf' });
+  assert.equal(
+    ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-open-pdf-viewer').at(-1).props.visible,
+    true
+  );
+  ctx.listeners.onActivated[0]({ tabId: 4 });
+  ctx.chromeMock.runtime.lastError = { message: 'No tab with id 4' };
+  pendingGets.get(4)(undefined);
+  ctx.chromeMock.runtime.lastError = null;
+  assert.equal(
+    ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-open-pdf-viewer').at(-1).props.visible,
+    false
+  );
+});
+
+test('P2-8(bg): PDF message routes and context menu enforce supported protocol validation and fallback paths', async () => {
+  const updatedTabs = [];
+  const createdTabs = [];
+  const ctx = createMockChrome();
+  ctx.chromeMock.runtime.getURL = (p) => `chrome-extension://ext-id/${p}`;
+  ctx.chromeMock.tabs.update = (tabId, props) => {
+    updatedTabs.push({ tabId, props });
+    return Promise.resolve();
+  };
+  ctx.chromeMock.tabs.create = (props) => {
+    createdTabs.push(props);
+    return Promise.resolve();
+  };
+
+  background.createBackgroundController({ chrome: ctx.chromeMock });
+
+  // 1. BYPASS_PDF_AUTO_OPEN rejects unsupported protocols & empty URL
+  const emptyBypass = await sendRuntimeMessage(ctx.listeners, {
+    type: defaults.MSG.BYPASS_PDF_AUTO_OPEN,
+    url: ''
+  });
+  assert.equal(emptyBypass.ok, false);
+
+  for (const badUrl of ['javascript:alert(1)', 'chrome://settings', 'data:application/pdf,abc']) {
+    const resp = await sendRuntimeMessage(ctx.listeners, {
+      type: defaults.MSG.BYPASS_PDF_AUTO_OPEN,
+      url: badUrl
+    });
+    assert.deepEqual(resp, { ok: false, error: '不支持的 PDF 协议地址' });
+  }
+
+  // 2. OPEN_PDF_VIEWER rejects unsupported protocols when rawUrl is non-empty
+  for (const badUrl of ['javascript:alert(1)', 'chrome://extensions', 'ftp://example.com/a.pdf']) {
+    const resp = await sendRuntimeMessage(ctx.listeners, {
+      type: defaults.MSG.OPEN_PDF_VIEWER,
+      url: badUrl
+    });
+    assert.deepEqual(resp, { ok: false, error: '不支持的 PDF 协议地址' });
+  }
+  assert.equal(updatedTabs.length, 0);
+  assert.equal(createdTabs.length, 0);
+
+  // 3. OPEN_PDF_VIEWER allows empty url (opens blank viewer in new tab)
+  const emptyOpenResp = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.OPEN_PDF_VIEWER, url: '', newTab: true },
+    { tab: { id: 10 } }
+  );
+  assert.equal(emptyOpenResp.ok, true);
+  assert.equal(emptyOpenResp.viewerUrl, 'chrome-extension://ext-id/pdf-viewer/viewer.html');
+  assert.equal(createdTabs.length, 1);
+
+  // 4. OPEN_PDF_VIEWER updates current tab when newTab is falsy and tabId is available
+  const updateOpenResp = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.OPEN_PDF_VIEWER, url: 'https://example.com/book.pdf' },
+    { tab: { id: 15 } }
+  );
+  assert.equal(updateOpenResp.ok, true);
+  assert.equal(updatedTabs.length, 1);
+  assert.equal(updatedTabs[0].tabId, 15);
+
+  // 5. Context menu CONTEXT_MENU_OPEN_PDF_VIEWER_ID rejects unsupported protocol and accepts https
+  ctx.listeners.onClicked[0](
+    { menuItemId: 'chrome-reader-open-pdf-viewer', pageUrl: 'chrome://settings' },
+    { id: 16, url: 'chrome://settings' }
+  );
+  ctx.listeners.onClicked[0](
+    { menuItemId: 'chrome-reader-open-pdf-viewer', pageUrl: 'javascript:void(0)' },
+    { id: 16, url: 'javascript:void(0)' }
+  );
+  assert.equal(updatedTabs.length, 1, 'unsupported protocols must not trigger tabs.update from context menu');
+
+  ctx.listeners.onClicked[0](
+    { menuItemId: 'chrome-reader-open-pdf-viewer' },
+    { id: 17, url: 'https://example.com/manual.pdf#cr-native-pdf' }
+  );
+  assert.equal(updatedTabs.length, 2);
+  assert.equal(updatedTabs[1].tabId, 17);
+  assert.equal(
+    updatedTabs[1].props.url,
+    `chrome-extension://ext-id/pdf-viewer/viewer.html?src=${encodeURIComponent('https://example.com/manual.pdf')}`
+  );
+
+  // 6. OPEN_PDF_VIEWER error propagation when tabs.create / tabs.update rejects
+  ctx.chromeMock.tabs.create = () => Promise.reject(new Error('Create failed'));
+  const createErrResp = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.OPEN_PDF_VIEWER, url: 'https://example.com/a.pdf', newTab: true },
+    { tab: { id: 18 } }
+  );
+  assert.deepEqual(createErrResp, { ok: false, error: 'Create failed' });
+
+  ctx.chromeMock.tabs.update = () => Promise.reject(new Error('Update failed'));
+  const updateErrResp = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.OPEN_PDF_VIEWER, url: 'https://example.com/a.pdf' },
+    { tab: { id: 18 } }
+  );
+  assert.deepEqual(updateErrResp, { ok: false, error: 'Update failed' });
+
+  // 7. OPEN_PDF_VIEWER fallback when tabs.create/update are unavailable
+  const ctxNoTabsApi = createMockChrome();
+  ctxNoTabsApi.chromeMock.runtime.getURL = (p) => `chrome-extension://ext-id/${p}`;
+  background.createBackgroundController({ chrome: ctxNoTabsApi.chromeMock });
+  const noApiResp = await sendRuntimeMessage(
+    ctxNoTabsApi.listeners,
+    { type: defaults.MSG.OPEN_PDF_VIEWER, url: 'https://example.com/a.pdf' },
+    { tab: { id: 18 } }
+  );
+  assert.equal(noApiResp.ok, false);
+  assert.match(noApiResp.error, /不支持打开标签页/);
+});
+
+test('P3-bg: contextMenus.update lastError resets visibility cache and windows.onFocusChanged syncs PDF & selection menus', async () => {
+  const ctx = createMockChrome({
+    activeTabs: [{ id: 50, url: 'https://example.com/slides.pdf' }]
+  });
+  let failMenuUpdate = false;
+  ctx.chromeMock.contextMenus.update = (id, props, cb) => {
+    ctx.contextMenuCalls.update.push({ id, props });
+    if (failMenuUpdate) {
+      ctx.chromeMock.runtime.lastError = { message: 'Cannot find menu item' };
+    }
+    if (cb) cb();
+    ctx.chromeMock.runtime.lastError = null;
+  };
+
+  background.createBackgroundController({ chrome: ctx.chromeMock });
+
+  // 1. First PDF menu update fails with lastError -> cache must reset so retrying same visible=true actually calls update again
+  failMenuUpdate = true;
+  ctx.listeners.onUpdated[0](50, { url: 'https://example.com/slides.pdf' }, { id: 50, url: 'https://example.com/slides.pdf', active: true });
+  const pdfUpdatesAfterFail = ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-open-pdf-viewer');
+  assert.equal(pdfUpdatesAfterFail.length, 1);
+
+  failMenuUpdate = false;
+  ctx.listeners.onUpdated[0](50, { url: 'https://example.com/slides.pdf' }, { id: 50, url: 'https://example.com/slides.pdf', active: true });
+  const pdfUpdatesAfterRetry = ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-open-pdf-viewer');
+  assert.equal(pdfUpdatesAfterRetry.length, 2, 'PDF menu cache must reset after lastError');
+
+  // 2. Selection menu update fails with lastError -> cache must reset so retrying same visible=true actually calls update again
+  failMenuUpdate = true;
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true },
+    { tab: { id: 50, active: true }, frameId: 0 }
+  );
+  const selUpdatesAfterFail = ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-read-selection');
+  assert.equal(selUpdatesAfterFail.length, 1);
+
+  failMenuUpdate = false;
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true },
+    { tab: { id: 50, active: true }, frameId: 0 }
+  );
+  const selUpdatesAfterRetry = ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-read-selection');
+  assert.equal(selUpdatesAfterRetry.length, 2, 'Selection menu cache must reset after lastError');
+
+  // 3. contextMenus.update throwing synchronously also resets cache
+  ctx.chromeMock.contextMenus.update = () => {
+    throw new Error('Menu not ready');
+  };
+  ctx.listeners.onUpdated[0](50, { url: 'https://example.com/plain.html' }, { id: 50, url: 'https://example.com/plain.html', active: true });
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: false },
+    { tab: { id: 50, active: true }, frameId: 0 }
+  );
+  // Restore update and verify next call runs cleanly
+  ctx.chromeMock.contextMenus.update = (id, props, cb) => {
+    ctx.contextMenuCalls.update.push({ id, props });
+    if (cb) cb();
+  };
+
+  // 4. windows.onFocusChanged syncs activeTabId, selection menus, and PDF menu (and ignores windowId < 0)
+  ctx.listeners.onFocusChanged[0](-1);
+  ctx.chromeMock.tabs.query = (_q, cb) => cb([{ id: 60, url: 'https://example.com/normal.html' }]);
+  ctx.listeners.onFocusChanged[0](1);
+  const lastPdfMenu = ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-open-pdf-viewer').at(-1);
+  assert.equal(lastPdfMenu.props.visible, false);
+  const lastSelMenu = ctx.contextMenuCalls.update.filter((u) => u.id === 'chrome-reader-read-selection').at(-1);
+  assert.equal(lastSelMenu.props.visible, false);
 });

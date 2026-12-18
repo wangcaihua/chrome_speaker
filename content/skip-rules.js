@@ -60,7 +60,8 @@
     '.docx-mindnote-block',
     '.docx-file-block',
     '.docx-isv-block',
-    '.docx-comment-badge'
+    '.docx-comment-badge',
+    '[data-cr-pdf-chrome="true"]'
   ].join(',');
 
   const FORMULA_SELECTORS = [

@@ -3515,3 +3515,116 @@ test('P3-1: isClipboardPermissionError excludes Document is not focused errors f
     );
   }
 });
+
+test('P2-2 & P2-10: registerPageTextExtractor registration/unregistration, async error toast, and stopReading cancellation race', async () => {
+  // Case 1: registerPageTextExtractor takes priority over window.__CR_EXTRACT_PAGE_TEXT_ASYNC__,
+  // and unregistering restores fallback to window.__CR_EXTRACT_PAGE_TEXT_ASYNC__.
+  {
+    let llmCalls = [];
+    const h = createHarness({
+      onSendMessage: (payload, cb) => {
+        if (payload.type === defaults.MSG.SUMMARIZE_TEXT) {
+          llmCalls.push(payload);
+          cb && cb({ ok: true, summary: '摘要一句。', model: 'gpt-4o-mini' });
+          return;
+        }
+        cb && cb({ ok: true, voices: [] });
+      }
+    });
+
+    assert.equal(typeof h.controller.registerPageTextExtractor, 'function');
+
+    h.mockWindow.__CR_EXTRACT_PAGE_TEXT_ASYNC__ = async () => ({
+      text: 'window 全局提取文本',
+      title: 'Window Title'
+    });
+
+    const fn1 = async () => ({ text: '显式注册提取文本一', title: 'Custom Title 1' });
+    const fn2 = async () => ({ text: '显式注册提取文本二', title: 'Custom Title 2' });
+    const unregister1 = h.controller.registerPageTextExtractor(fn1);
+    assert.equal(typeof unregister1, 'function');
+
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    assert.equal(llmCalls.length, 1);
+    assert.equal(llmCalls[0].text, '显式注册提取文本一');
+    assert.equal(llmCalls[0].title, 'Custom Title 1');
+
+    // Non-function argument returns a safe no-op unregister without breaking existing extractor
+    const noopUnregister = h.controller.registerPageTextExtractor(null);
+    assert.equal(typeof noopUnregister, 'function');
+    noopUnregister();
+
+    // Registering fn2 and calling stale unregister1 must NOT clear fn2
+    const unregister2 = h.controller.registerPageTextExtractor(fn2);
+    unregister1();
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    assert.equal(llmCalls.length, 2);
+    assert.equal(llmCalls[1].text, '显式注册提取文本二');
+
+    // Unregistering fn2 falls back to win.__CR_EXTRACT_PAGE_TEXT_ASYNC__
+    unregister2();
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    assert.equal(llmCalls.length, 3);
+    assert.equal(llmCalls[2].text, 'window 全局提取文本');
+  }
+
+  // Case 2: async page text extractor throwing error shows graceful toast and does not crash or send LLM request
+  {
+    let llmCalled = 0;
+    const h = createHarness({
+      onSendMessage: (payload, cb) => {
+        if (payload.type === defaults.MSG.SUMMARIZE_TEXT) llmCalled += 1;
+        cb && cb({ ok: true, voices: [] });
+      }
+    });
+
+    h.controller.registerPageTextExtractor(async () => {
+      throw new Error('PDF 文本提取超时');
+    });
+
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary', silentIfEmpty: false });
+    assert.equal(llmCalled, 0);
+    assert.ok(
+      h.uiCalls.showToast.some((t) => /PDF 文本提取超时/.test(String(t.text))),
+      'Should show graceful toast when async page extractor throws'
+    );
+
+    // silentIfEmpty: true should NOT toast, and isStarting must be reset so subsequent calls work
+    const toastCountBefore = h.uiCalls.showToast.length;
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary', silentIfEmpty: true });
+    assert.equal(h.uiCalls.showToast.length, toastCountBefore);
+    assert.equal(llmCalled, 0);
+  }
+
+  // Case 3: calling stopReading() while async page extractor is pending cancels LLM request
+  {
+    let llmCalled = 0;
+    let resolveExtract;
+    const h = createHarness({
+      onSendMessage: (payload, cb) => {
+        if (payload.type === defaults.MSG.SUMMARIZE_TEXT) llmCalled += 1;
+        cb && cb({ ok: true, voices: [] });
+      }
+    });
+
+    h.controller.registerPageTextExtractor(
+      () =>
+        new Promise((resolve) => {
+          resolveExtract = resolve;
+        })
+    );
+
+    const pendingRun = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    assert.equal(typeof resolveExtract, 'function');
+
+    // User clicks stop while PDF/page text extraction is still running
+    h.controller.stopReading();
+
+    // Now extractor resolves with text -> MUST abort and NOT send LLM request
+    resolveExtract({ text: '延迟返回的全文内容', title: 'Late Doc' });
+    await pendingRun;
+
+    assert.equal(llmCalled, 0, 'Must NOT send LLM request after stopReading() during async extraction');
+    assert.equal(h.controller.getState().status, 'idle');
+  }
+});

@@ -17,6 +17,7 @@ function createMockElement(tagName = 'div', id = '') {
     value: '',
     checked: false,
     style: {},
+    dataset: {},
     children,
     _textContent: '',
     get firstChild() {
@@ -1455,4 +1456,212 @@ test('P3-2: probeEdgeConnection catch branch does not overwrite status badge aft
   assert.equal(env.elements['edge-status'].className, 'status-badge offline');
   assert.equal(disposed, 2);
   assert.equal(testBtn.disabled, false);
+});
+
+test('P3-popup & P1-8: #opt-pdf-auto-open syncs and persists pdfAutoOpen setting', () => {
+  const env = createPopupEnv({
+    storedSettings: { pdfAutoOpen: false }
+  });
+  const pdfAutoOpenEl = env.documentMock.createElement('input');
+  pdfAutoOpenEl.id = 'opt-pdf-auto-open';
+  env.elements['opt-pdf-auto-open'] = pdfAutoOpenEl;
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  // Initial state reflected from storage
+  assert.equal(pdfAutoOpenEl.checked, false);
+
+  // Toggle on -> saves { pdfAutoOpen: true }
+  pdfAutoOpenEl.checked = true;
+  pdfAutoOpenEl.dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { pdfAutoOpen: true });
+
+  // Toggle off -> saves { pdfAutoOpen: false }
+  pdfAutoOpenEl.checked = false;
+  pdfAutoOpenEl.dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { pdfAutoOpen: false });
+});
+
+test('P3-popup & P1-8: native PDF tab uses pdfUtils.isNativePdfUrl, shows #btn-open-pdf-viewer, handles success/error without closing on error', async () => {
+  const pdfUtils = require('../shared/pdf-utils.js');
+
+  // Case 1: Native PDF tab -> calls pdfUtils.isNativePdfUrl, shows button, handles error & success
+  {
+    let isNativeCalledWith = [];
+    const trackedPdfUtils = {
+      ...pdfUtils,
+      isNativePdfUrl(url) {
+        isNativeCalledWith.push(url);
+        return pdfUtils.isNativePdfUrl(url);
+      }
+    };
+
+    let openResp = { ok: false, error: '无法打开 PDF 阅读器' };
+    let openLastError = null;
+    const env = createPopupEnv({
+      activeTabs: [{ id: 88, url: 'https://arxiv.org/pdf/2401.12345#cr-native-pdf' }]
+    });
+    env.elements['btn-open-pdf-viewer'] = env.documentMock.createElement('button');
+    env.elements['btn-open-pdf-viewer'].id = 'btn-open-pdf-viewer';
+
+    const origSend = env.chromeMock.runtime.sendMessage;
+    env.chromeMock.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === defaults.MSG.OPEN_PDF_VIEWER) {
+        env.sentRuntimeMessages.push(msg);
+        if (openLastError) {
+          env.chromeMock.runtime.lastError = openLastError;
+          cb && cb(undefined);
+          env.chromeMock.runtime.lastError = null;
+          return;
+        }
+        cb && cb(openResp);
+        return;
+      }
+      return origSend(msg, cb);
+    };
+
+    popup.initPopup({
+      document: env.documentMock,
+      window: env.windowMock,
+      chrome: env.chromeMock,
+      defaults,
+      pdfUtils: trackedPdfUtils
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.deepEqual(isNativeCalledWith, ['https://arxiv.org/pdf/2401.12345#cr-native-pdf']);
+    assert.equal(env.elements['btn-open-pdf-viewer'].style.display, 'block');
+    assert.equal(env.elements['btn-open-pdf-viewer'].dataset.pdfUrl, 'https://arxiv.org/pdf/2401.12345');
+    assert.equal(env.elements['btn-open-pdf-viewer'].dataset.pdfTabId, '88');
+
+    // Click with resp.ok === false -> shows action error and does NOT close popup
+    env.elements['btn-open-pdf-viewer'].dispatch('click');
+    assert.deepEqual(env.sentRuntimeMessages.at(-1), {
+      type: defaults.MSG.OPEN_PDF_VIEWER,
+      url: 'https://arxiv.org/pdf/2401.12345',
+      tabId: 88
+    });
+    assert.equal(env.elements['action-error'].style.display, 'block');
+    assert.equal(env.elements['action-error'].textContent, '无法打开 PDF 阅读器');
+    assert.equal(env.isClosed(), false);
+
+    // Click with chrome.runtime.lastError -> shows action error and does NOT close popup
+    openLastError = { message: '后台服务不可用' };
+    env.elements['btn-open-pdf-viewer'].dispatch('click');
+    assert.equal(env.elements['action-error'].style.display, 'block');
+    assert.equal(env.elements['action-error'].textContent, '后台服务不可用');
+    assert.equal(env.isClosed(), false);
+
+    // Click with resp.ok === true -> clears error and closes popup
+    openLastError = null;
+    openResp = { ok: true };
+    env.elements['btn-open-pdf-viewer'].dispatch('click');
+    assert.equal(env.elements['action-error'].style.display, 'none');
+    assert.equal(env.isClosed(), true);
+  }
+
+  // Case 2: Normal web page hides #btn-open-pdf-viewer
+  {
+    const env = createPopupEnv({
+      activeTabs: [{ id: 89, url: 'https://example.com/article' }]
+    });
+    env.elements['btn-open-pdf-viewer'] = env.documentMock.createElement('button');
+    env.elements['btn-open-pdf-viewer'].id = 'btn-open-pdf-viewer';
+    env.elements['btn-open-pdf-viewer'].style.display = 'block';
+
+    popup.initPopup({
+      document: env.documentMock,
+      window: env.windowMock,
+      chrome: env.chromeMock,
+      defaults,
+      pdfUtils
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(env.elements['btn-open-pdf-viewer'].style.display, 'none');
+  }
+
+  // Case 3: Legacy mock pdfUtils without isNativePdfUrl still works via fallback
+  {
+    const legacyPdfUtils = {
+      stripNativeBypassHash: pdfUtils.stripNativeBypassHash,
+      isPdfViewerUrl: pdfUtils.isPdfViewerUrl,
+      isPdfUrl: pdfUtils.isPdfUrl
+    };
+    const env = createPopupEnv({
+      activeTabs: [{ id: 90, url: 'https://example.com/doc.pdf' }]
+    });
+    env.elements['btn-open-pdf-viewer'] = env.documentMock.createElement('button');
+    env.elements['btn-open-pdf-viewer'].id = 'btn-open-pdf-viewer';
+
+    popup.initPopup({
+      document: env.documentMock,
+      window: env.windowMock,
+      chrome: env.chromeMock,
+      defaults,
+      pdfUtils: legacyPdfUtils
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(env.elements['btn-open-pdf-viewer'].style.display, 'block');
+  }
+});
+
+test('P3-popup & P1-8: #btn-open-local-pdf opens blank PDF viewer and handles failure without closing popup', () => {
+  let openResp = { ok: false, error: '创建标签页失败' };
+  let openLastError = null;
+  const env = createPopupEnv();
+  env.elements['btn-open-local-pdf'] = env.documentMock.createElement('button');
+  env.elements['btn-open-local-pdf'].id = 'btn-open-local-pdf';
+
+  const origSend = env.chromeMock.runtime.sendMessage;
+  env.chromeMock.runtime.sendMessage = (msg, cb) => {
+    if (msg.type === defaults.MSG.OPEN_PDF_VIEWER) {
+      env.sentRuntimeMessages.push(msg);
+      if (openLastError) {
+        env.chromeMock.runtime.lastError = openLastError;
+        cb && cb(undefined);
+        env.chromeMock.runtime.lastError = null;
+        return;
+      }
+      cb && cb(openResp);
+      return;
+    }
+    return origSend(msg, cb);
+  };
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  // Failure via resp.ok === false -> shows error, does not close
+  env.elements['btn-open-local-pdf'].dispatch('click');
+  assert.deepEqual(env.sentRuntimeMessages.at(-1), {
+    type: defaults.MSG.OPEN_PDF_VIEWER,
+    url: '',
+    newTab: true
+  });
+  assert.equal(env.elements['action-error'].style.display, 'block');
+  assert.equal(env.elements['action-error'].textContent, '创建标签页失败');
+  assert.equal(env.isClosed(), false);
+
+  // Failure via runtime.lastError -> shows error, does not close
+  openLastError = { message: '扩展上下文已失效' };
+  env.elements['btn-open-local-pdf'].dispatch('click');
+  assert.equal(env.elements['action-error'].style.display, 'block');
+  assert.equal(env.elements['action-error'].textContent, '扩展上下文已失效');
+  assert.equal(env.isClosed(), false);
+
+  // Success -> clears error and closes popup
+  openLastError = null;
+  openResp = { ok: true };
+  env.elements['btn-open-local-pdf'].dispatch('click');
+  assert.equal(env.elements['action-error'].style.display, 'none');
+  assert.equal(env.isClosed(), true);
 });

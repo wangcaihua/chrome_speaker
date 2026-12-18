@@ -24,6 +24,7 @@
       </div>
     </div>
     <button id="btn-restore-summary" class="restore-btn" type="button" style="display:none;">↩ 恢复上次摘要 / 译读</button>
+    <button id="btn-open-pdf-viewer" class="restore-btn" type="button" style="display:none;">📄 在 Chrome Reader PDF 视图中打开</button>
     <div id="action-error" class="hint-text" style="display:none;color:#f87171;"></div>
 
     <section class="card">
@@ -165,6 +166,10 @@
         <span>剪贴板兼容（飞书/Notion 选区）</span>
         <input type="checkbox" id="opt-clipboard-compat" />
       </label>
+      <label class="toggle-row">
+        <span>自动用内置阅读器打开 PDF（支持高亮/译读/说重点）</span>
+        <input type="checkbox" id="opt-pdf-auto-open" />
+      </label>
       <div class="field" style="margin-top:4px;">
         <label for="ui-theme-select">悬浮控台外观</label>
         <select id="ui-theme-select">
@@ -173,6 +178,7 @@
           <option value="auto">跟随系统深浅色</option>
         </select>
       </div>
+      <button id="btn-open-local-pdf" class="secondary-btn" type="button" style="width:100%;margin-top:6px;">📂 打开本地 PDF 阅读器</button>
     </section>
 
     <footer class="footer">
@@ -181,6 +187,7 @@
   </div>
 
   <script src="../shared/defaults.js"></script>
+  <script src="../shared/pdf-utils.js"></script>
   <script src="../shared/edge-protocol.js"></script>
   <script src="../edge-direct.js"></script>
   <script src="popup.js"></script>

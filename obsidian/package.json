@@ -1,0 +1,25 @@
+{
+  "name": "obsidian-reader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Obsidian desktop plugin aligned with Chrome Reader: built-in Edge Neural TTS, dual-layer highlighting, AI summary, and translate-read.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production",
+    "test": "node --test tests/test_*.mjs",
+    "test:coverage": "node --test --experimental-test-coverage tests/test_*.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@codemirror/state": "^6.4.1",
+    "@codemirror/view": "^6.26.3",
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.24.0",
+    "obsidian": "^1.7.2",
+    "typescript": "^5.6.3"
+  }
+}

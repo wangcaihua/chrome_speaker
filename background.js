@@ -1,6 +1,7 @@
 (function (globalScope) {
   if (typeof importScripts === 'function') {
     if (!globalScope.ChromeReaderDefaults) importScripts('shared/defaults.js');
+    if (!globalScope.ChromeReaderPdfUtils) importScripts('shared/pdf-utils.js');
     if (!globalScope.ChromeReaderLlmClient) importScripts('shared/llm-client.js');
     if (!globalScope.ChromeReaderEdgeProtocol) importScripts('shared/edge-protocol.js');
     if (!globalScope.ChromeReaderEdgeDirect) importScripts('edge-direct.js');
@@ -10,6 +11,11 @@
     typeof module !== 'undefined' && module.exports
       ? require('./shared/defaults.js')
       : globalScope.ChromeReaderDefaults;
+
+  const pdfUtils =
+    typeof module !== 'undefined' && module.exports
+      ? require('./shared/pdf-utils.js')
+      : globalScope.ChromeReaderPdfUtils;
 
   const llmClient =
     typeof module !== 'undefined' && module.exports
@@ -23,12 +29,16 @@
   const CONTEXT_MENU_SUMMARY_PAGE_ID = 'chrome-reader-summary-page';
   const CONTEXT_MENU_TRANSLATE_SEL_ID = 'chrome-reader-translate-selection';
   const CONTEXT_MENU_TRANSLATE_PAGE_ID = 'chrome-reader-translate-page';
+  const CONTEXT_MENU_OPEN_PDF_VIEWER_ID = 'chrome-reader-open-pdf-viewer';
+  const PDF_BYPASS_TTL_MS = 15000;
+  const PDF_REDIRECT_DEDUPE_MS = 1500;
   const SELECTION_CONTEXT_MENU_IDS = [
     CONTEXT_MENU_ID,
     CONTEXT_MENU_SUMMARY_SEL_ID,
     CONTEXT_MENU_TRANSLATE_SEL_ID
   ];
   const SESSION_STORAGE_KEY = 'cr_active_session';
+  const BYPASSED_PDF_TABS_KEY = 'cr_bypassed_pdf_tabs';
   const EDGE_DNR_RULE_ID = 98761;
   const EDGE_CLOCK_SYNC_URLS = [
     'https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
@@ -180,6 +190,7 @@
     };
 
     const activeLlmControllers = new Map();
+    const bypassedPdfTabs = new Set();
     let inFlightLlmCount = 0;
     let inFlightEdgeProxyCount = 0;
     let keepaliveTimer = null;
@@ -288,13 +299,24 @@
       setActiveSession({ tabId: null, frameId: null, utteranceId: null, engine: null });
     }
 
+    function persistBypassedPdfTabs() {
+      if (sessionStorage && typeof sessionStorage.set === 'function') {
+        Promise.resolve(
+          sessionStorage.set({ [BYPASSED_PDF_TABS_KEY]: Array.from(bypassedPdfTabs) })
+        ).catch(() => {});
+      }
+    }
+
     let isHydrated = false;
 
     async function hydrateSession() {
       if (!sessionStorage || typeof sessionStorage.get !== 'function') return activeSession;
       try {
-        const stored = await sessionStorage.get(SESSION_STORAGE_KEY);
-        const s = stored && stored[SESSION_STORAGE_KEY];
+        const [storedSession, storedBypassedObj] = await Promise.all([
+          sessionStorage.get(SESSION_STORAGE_KEY),
+          sessionStorage.get(BYPASSED_PDF_TABS_KEY)
+        ]);
+        const s = storedSession && storedSession[SESSION_STORAGE_KEY];
         if (s && typeof s === 'object' && activeSession.tabId === null) {
           const hydratedTabId = typeof s.tabId === 'number' ? s.tabId : null;
           activeSession = {
@@ -303,6 +325,12 @@
             utteranceId: s.utteranceId || null,
             engine: s.engine || null
           };
+        }
+        const storedBypassed = storedBypassedObj && storedBypassedObj[BYPASSED_PDF_TABS_KEY];
+        if (Array.isArray(storedBypassed)) {
+          for (const id of storedBypassed) {
+            if (typeof id === 'number') bypassedPdfTabs.add(id);
+          }
         }
       } catch {
         // Fallback to in-memory session
@@ -376,6 +404,7 @@
     const tabSelectionFrames = new Map();
     let activeTabId = null;
     let lastSelectionMenuVisible = null;
+    let lastPdfMenuVisible = null;
 
     function getTabHasSelection(tabId) {
       if (typeof tabId !== 'number') return false;
@@ -395,13 +424,17 @@
       for (const id of SELECTION_CONTEXT_MENU_IDS) {
         try {
           const maybePromise = chromeApi.contextMenus.update(id, { visible: nextVisible }, () => {
-            void (chromeApi.runtime && chromeApi.runtime.lastError);
+            if (chromeApi.runtime && chromeApi.runtime.lastError) {
+              lastSelectionMenuVisible = null;
+            }
           });
           if (maybePromise && typeof maybePromise.catch === 'function') {
-            maybePromise.catch(() => {});
+            maybePromise.catch(() => {
+              lastSelectionMenuVisible = null;
+            });
           }
         } catch {
-          // Ignore update errors before menu initialization
+          lastSelectionMenuVisible = null;
         }
       }
     }
@@ -426,9 +459,82 @@
       }
     }
 
+    function syncPdfContextMenu(visible) {
+      const nextVisible = Boolean(visible);
+      if (lastPdfMenuVisible === nextVisible) return;
+      lastPdfMenuVisible = nextVisible;
+      if (!chromeApi.contextMenus || typeof chromeApi.contextMenus.update !== 'function') return;
+      try {
+        const maybePromise = chromeApi.contextMenus.update(
+          CONTEXT_MENU_OPEN_PDF_VIEWER_ID,
+          { visible: nextVisible },
+          () => {
+            if (chromeApi.runtime && chromeApi.runtime.lastError) {
+              lastPdfMenuVisible = null;
+            }
+          }
+        );
+        if (maybePromise && typeof maybePromise.catch === 'function') {
+          maybePromise.catch(() => {
+            lastPdfMenuVisible = null;
+          });
+        }
+      } catch {
+        lastPdfMenuVisible = null;
+      }
+    }
+
+    function isNativePdfTabUrl(rawUrl) {
+      if (!pdfUtils || typeof rawUrl !== 'string' || !rawUrl) return false;
+      return pdfUtils.isNativePdfUrl(rawUrl);
+    }
+
+    function isSupportedPdfUrlProtocol(rawUrl) {
+      if (!pdfUtils || typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+      const parsed = pdfUtils.safeParseUrl(rawUrl);
+      return Boolean(parsed && pdfUtils.isSupportedPdfProtocol(parsed.protocol));
+    }
+
+    function syncPdfContextMenuForTab(tabId, knownUrl) {
+      if (typeof knownUrl === 'string' && knownUrl) {
+        syncPdfContextMenu(isNativePdfTabUrl(knownUrl));
+        return;
+      }
+      if (!chromeApi.tabs || typeof chromeApi.tabs.get !== 'function' || typeof tabId !== 'number') {
+        syncPdfContextMenu(false);
+        return;
+      }
+      try {
+        chromeApi.tabs.get(tabId, (tab) => {
+          if (activeTabId !== null && tabId !== activeTabId) return;
+          if (chromeApi.runtime && chromeApi.runtime.lastError) {
+            syncPdfContextMenu(false);
+            return;
+          }
+          syncPdfContextMenu(Boolean(tab && isNativePdfTabUrl(tab.url)));
+        });
+      } catch {
+        syncPdfContextMenu(false);
+      }
+    }
+
+    function syncPdfContextMenuForActiveTab() {
+      if (!chromeApi.tabs || typeof chromeApi.tabs.query !== 'function') return;
+      try {
+        chromeApi.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          if (chromeApi.runtime && chromeApi.runtime.lastError) return;
+          const tab = tabs && tabs[0];
+          syncPdfContextMenu(Boolean(tab && isNativePdfTabUrl(tab.url)));
+        });
+      } catch {
+        // ignore query error
+      }
+    }
+
     function setupContextMenu() {
       const contexts = ['page', 'selection', 'editable'];
       lastSelectionMenuVisible = false;
+      lastPdfMenuVisible = false;
       chromeApi.contextMenus.removeAll(() => {
         chromeApi.contextMenus.create({
           id: CONTEXT_MENU_ID,
@@ -458,6 +564,13 @@
           title: '全文译读',
           contexts
         });
+        chromeApi.contextMenus.create({
+          id: CONTEXT_MENU_OPEN_PDF_VIEWER_ID,
+          title: '用 Chrome Reader 打开此 PDF',
+          contexts: ['page', 'frame', 'selection'],
+          visible: false
+        });
+        syncPdfContextMenuForActiveTab();
       });
     }
 
@@ -486,8 +599,95 @@
       installEdgeDnrRules();
     });
 
+    const bypassedPdfUrls = new Map();
+    const redirectingPdfTabs = new Map();
+
+    function pruneExpiredPdfBypasses() {
+      const now = Date.now();
+      for (const [key, expiresAt] of bypassedPdfUrls.entries()) {
+        if (expiresAt <= now) bypassedPdfUrls.delete(key);
+      }
+    }
+
+    function markPdfUrlBypassed(rawUrl) {
+      if (!pdfUtils || !rawUrl) return;
+      pruneExpiredPdfBypasses();
+      const clean = pdfUtils.stripNativeBypassHash(rawUrl);
+      if (clean) {
+        bypassedPdfUrls.set(clean, Date.now() + PDF_BYPASS_TTL_MS);
+      }
+    }
+
+    function isPdfUrlBypassed(rawUrl) {
+      if (!pdfUtils || !rawUrl) return false;
+      if (pdfUtils.hasNativeBypassHash(rawUrl)) return true;
+      pruneExpiredPdfBypasses();
+      const clean = pdfUtils.stripNativeBypassHash(rawUrl);
+      const expiresAt = bypassedPdfUrls.get(clean);
+      return typeof expiresAt === 'number' && expiresAt > Date.now();
+    }
+
+    function getPdfViewerUrl(sourceUrl) {
+      const getUrlFn =
+        chromeApi.runtime && typeof chromeApi.runtime.getURL === 'function'
+          ? (p) => chromeApi.runtime.getURL(p)
+          : null;
+      return pdfUtils.buildPdfViewerUrl(sourceUrl, getUrlFn);
+    }
+
+    function maybeRedirectPdfTab(tabId, candidateUrl) {
+      if (!pdfUtils || typeof tabId !== 'number' || !candidateUrl) return;
+      if (!chromeApi.tabs || typeof chromeApi.tabs.update !== 'function') return;
+      if (!pdfUtils.isPdfUrl(candidateUrl)) return;
+      if (isPdfUrlBypassed(candidateUrl) || (isHydrated && bypassedPdfTabs.has(tabId))) return;
+      const now = Date.now();
+      const prev = redirectingPdfTabs.get(tabId);
+      if (prev && prev.url === candidateUrl && prev.expiresAt > now) return;
+      const lockEntry = { url: candidateUrl, expiresAt: now + PDF_REDIRECT_DEDUPE_MS };
+      redirectingPdfTabs.set(tabId, lockEntry);
+
+      Promise.all([ready, readSyncSettings()])
+        .then(([, syncCfg]) => {
+          if (
+            syncCfg.pdfAutoOpen === false ||
+            bypassedPdfTabs.has(tabId) ||
+            isPdfUrlBypassed(candidateUrl)
+          ) {
+            if (redirectingPdfTabs.get(tabId) === lockEntry) redirectingPdfTabs.delete(tabId);
+            return;
+          }
+          const viewerUrl = getPdfViewerUrl(candidateUrl);
+          if (!viewerUrl) {
+            if (redirectingPdfTabs.get(tabId) === lockEntry) redirectingPdfTabs.delete(tabId);
+            return;
+          }
+          lockEntry.expiresAt = Date.now() + PDF_REDIRECT_DEDUPE_MS;
+          return Promise.resolve(chromeApi.tabs.update(tabId, { url: viewerUrl })).catch((err) => {
+            console.debug(
+              '[ChromeReader] Failed to redirect PDF tab:',
+              err && err.message ? err.message : err
+            );
+          });
+        })
+        .catch(() => {
+          if (redirectingPdfTabs.get(tabId) === lockEntry) redirectingPdfTabs.delete(tabId);
+        });
+    }
+
     chromeApi.contextMenus.onClicked.addListener((info, tab) => {
       if (!tab || typeof tab.id !== 'number') return;
+      if (info.menuItemId === CONTEXT_MENU_OPEN_PDF_VIEWER_ID) {
+        const sourceUrl = (tab && tab.url) || info.pageUrl || '';
+        if (
+          isSupportedPdfUrlProtocol(sourceUrl) &&
+          chromeApi.tabs &&
+          typeof chromeApi.tabs.update === 'function'
+        ) {
+          const viewerUrl = getPdfViewerUrl(sourceUrl);
+          Promise.resolve(chromeApi.tabs.update(tab.id, { url: viewerUrl })).catch(() => {});
+        }
+        return;
+      }
       const menuToMsg = {
         [CONTEXT_MENU_ID]: MSG.START_READ_SELECTION,
         [CONTEXT_MENU_SUMMARY_SEL_ID]: MSG.START_SUMMARY_SELECTION,
@@ -512,11 +712,18 @@
     chromeApi.tabs.onRemoved.addListener((tabId) => {
       abortLlmForTab(tabId);
       tabSelectionFrames.delete(tabId);
+      redirectingPdfTabs.delete(tabId);
+      if (bypassedPdfTabs.delete(tabId)) {
+        persistBypassedPdfTabs();
+      }
       if (activeTabId === tabId) {
         activeTabId = null;
         syncSelectionContextMenus(false);
       }
       runAfterReady(() => {
+        if (bypassedPdfTabs.delete(tabId)) {
+          persistBypassedPdfTabs();
+        }
         if (activeSession.tabId === tabId) {
           ttsProvider.stop();
           clearActiveSession();
@@ -524,7 +731,27 @@
       });
     });
 
-    chromeApi.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      const nextUrl = (changeInfo && changeInfo.url) || (tab && tab.url) || '';
+      if (nextUrl && pdfUtils) {
+        if (pdfUtils.isPdfViewerUrl(nextUrl)) {
+          redirectingPdfTabs.delete(tabId);
+        } else if (!pdfUtils.isNativePdfUrl(nextUrl)) {
+          if (bypassedPdfTabs.delete(tabId)) {
+            persistBypassedPdfTabs();
+          } else if (!isHydrated) {
+            runAfterReady(() => {
+              if (bypassedPdfTabs.delete(tabId)) persistBypassedPdfTabs();
+            });
+          }
+        }
+      }
+      if (changeInfo && (changeInfo.url || changeInfo.status === 'loading') && nextUrl) {
+        maybeRedirectPdfTab(tabId, nextUrl);
+      }
+      if ((tab && tab.active === true) || activeTabId === tabId) {
+        if (nextUrl) syncPdfContextMenu(isNativePdfTabUrl(nextUrl));
+      }
       if (changeInfo.status === 'loading') {
         abortLlmForTab(tabId);
         tabSelectionFrames.delete(tabId);
@@ -549,6 +776,7 @@
         if (!activeInfo || typeof activeInfo.tabId !== 'number') return;
         activeTabId = activeInfo.tabId;
         syncSelectionContextMenus(getTabHasSelection(activeTabId));
+        syncPdfContextMenuForTab(activeTabId);
       });
     }
 
@@ -565,6 +793,7 @@
           if (!tab || typeof tab.id !== 'number') return;
           activeTabId = tab.id;
           syncSelectionContextMenus(getTabHasSelection(activeTabId));
+          syncPdfContextMenuForTab(activeTabId, tab.url);
         });
       });
     }
@@ -1084,6 +1313,65 @@
           }
         });
         return true;
+      }
+
+      if (message.type === MSG.BYPASS_PDF_AUTO_OPEN) {
+        const rawUrl = typeof message.url === 'string' ? message.url : '';
+        if (!pdfUtils || !rawUrl.trim()) {
+          sendResponse({ ok: false, error: '无效的 PDF 地址' });
+          return false;
+        }
+        if (!isSupportedPdfUrlProtocol(rawUrl)) {
+          sendResponse({ ok: false, error: '不支持的 PDF 协议地址' });
+          return false;
+        }
+        markPdfUrlBypassed(rawUrl);
+        const targetTabId =
+          typeof message.tabId === 'number'
+            ? message.tabId
+            : sender && sender.tab && typeof sender.tab.id === 'number'
+              ? sender.tab.id
+              : null;
+        if (targetTabId !== null) {
+          bypassedPdfTabs.add(targetTabId);
+          persistBypassedPdfTabs();
+        }
+        sendResponse({ ok: true, nativeUrl: pdfUtils.appendNativeBypassHash(rawUrl) });
+        return false;
+      }
+
+      if (message.type === MSG.OPEN_PDF_VIEWER) {
+        const rawUrl = typeof message.url === 'string' ? message.url : '';
+        if (rawUrl.trim() && !isSupportedPdfUrlProtocol(rawUrl)) {
+          sendResponse({ ok: false, error: '不支持的 PDF 协议地址' });
+          return false;
+        }
+        const viewerUrl = pdfUtils ? getPdfViewerUrl(rawUrl) : '';
+        if (!viewerUrl) {
+          sendResponse({ ok: false, error: '无法构建 PDF 阅读器地址' });
+          return false;
+        }
+        const targetTabId =
+          typeof message.tabId === 'number'
+            ? message.tabId
+            : sender && sender.tab && typeof sender.tab.id === 'number'
+              ? sender.tab.id
+              : null;
+        if (message.newTab || targetTabId === null) {
+          if (chromeApi.tabs && typeof chromeApi.tabs.create === 'function') {
+            Promise.resolve(chromeApi.tabs.create({ url: viewerUrl }))
+              .then(() => sendResponse({ ok: true, viewerUrl }))
+              .catch((err) => sendResponse({ ok: false, error: (err && err.message) || '打开失败' }));
+            return true;
+          }
+        } else if (chromeApi.tabs && typeof chromeApi.tabs.update === 'function') {
+          Promise.resolve(chromeApi.tabs.update(targetTabId, { url: viewerUrl }))
+            .then(() => sendResponse({ ok: true, viewerUrl }))
+            .catch((err) => sendResponse({ ok: false, error: (err && err.message) || '打开失败' }));
+          return true;
+        }
+        sendResponse({ ok: false, error: '当前环境不支持打开标签页' });
+        return false;
       }
 
       if (message.type === MSG.TEST_LLM_CONNECTION) {

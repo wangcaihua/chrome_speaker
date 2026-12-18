@@ -19,6 +19,8 @@ zip -rq "$OUT_ZIP" \
   shared \
   content \
   popup \
+  pdf-viewer \
+  vendor \
   icons \
   -x "*.DS_Store" "*__MACOSX*"
 

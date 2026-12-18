@@ -11,6 +11,7 @@
     const nav = deps.navigator || (typeof navigator !== 'undefined' ? navigator : null);
     const chromeApi = deps.chrome || globalScope.chrome;
     const defaults = deps.defaults || (win && win.ChromeReaderDefaults);
+    const pdfUtils = deps.pdfUtils || (win && win.ChromeReaderPdfUtils) || null;
     const debounceMs = typeof deps.debounceMs === 'number' ? deps.debounceMs : 250;
 
     const {
@@ -29,6 +30,8 @@
 
     const els = {
       restoreSummaryBtn: doc.getElementById('btn-restore-summary'),
+      openPdfViewerBtn: doc.getElementById('btn-open-pdf-viewer'),
+      openLocalPdfBtn: doc.getElementById('btn-open-local-pdf'),
       globalPlayerBar: doc.getElementById('global-player-bar'),
       globalPlayerTitle: doc.getElementById('global-player-title'),
       globalPauseBtn: doc.getElementById('btn-global-pause'),
@@ -60,6 +63,7 @@
       optContinue: doc.getElementById('opt-continue'),
       optSelBtn: doc.getElementById('opt-sel-btn'),
       optClipboardCompat: doc.getElementById('opt-clipboard-compat'),
+      optPdfAutoOpen: doc.getElementById('opt-pdf-auto-open'),
       uiThemeSelect: doc.getElementById('ui-theme-select')
     };
 
@@ -350,6 +354,9 @@
       els.optCenter.checked = settings.autoCenter !== false;
       els.optContinue.checked = Boolean(settings.continueReading);
       els.optSelBtn.checked = settings.showSelectionButton !== false;
+      if (els.optPdfAutoOpen) {
+        els.optPdfAutoOpen.checked = settings.pdfAutoOpen !== false;
+      }
       if (els.uiThemeSelect) {
         els.uiThemeSelect.value = settings.uiTheme || 'dark';
       }
@@ -427,6 +434,9 @@
     bindCheckbox(els.optCenter, 'autoCenter');
     bindCheckbox(els.optContinue, 'continueReading');
     bindCheckbox(els.optSelBtn, 'showSelectionButton');
+    if (els.optPdfAutoOpen) {
+      bindCheckbox(els.optPdfAutoOpen, 'pdfAutoOpen');
+    }
     if (els.optClipboardCompat) {
       const permsApi = chromeApi.permissions;
       if (permsApi && typeof permsApi.contains === 'function') {
@@ -884,6 +894,21 @@
         chromeApi.tabs.query({ active: true, currentWindow: true }, (tabs) => {
           const tab = tabs && tabs[0];
           if (!tab || typeof tab.id !== 'number') return;
+          // 2b. Show "Open in Chrome Reader PDF Viewer" button when active tab is a native PDF
+          if (els.openPdfViewerBtn && pdfUtils && typeof tab.url === 'string') {
+            const stripped = pdfUtils.stripNativeBypassHash(tab.url);
+            const isNativePdf =
+              typeof pdfUtils.isNativePdfUrl === 'function'
+                ? pdfUtils.isNativePdfUrl(tab.url)
+                : !pdfUtils.isPdfViewerUrl(tab.url) && pdfUtils.isPdfUrl(stripped);
+            if (isNativePdf) {
+              els.openPdfViewerBtn.dataset.pdfUrl = stripped;
+              els.openPdfViewerBtn.dataset.pdfTabId = String(tab.id);
+              els.openPdfViewerBtn.style.display = 'block';
+            } else {
+              els.openPdfViewerBtn.style.display = 'none';
+            }
+          }
           Promise.resolve(
             chromeApi.tabs.sendMessage(tab.id, { type: MSG.GET_PLAYBACK_STATUS }, { frameId: 0 })
           )
@@ -905,6 +930,53 @@
     if (els.restoreSummaryBtn) {
       els.restoreSummaryBtn.addEventListener('click', () => {
         sendActiveTabMessage({ type: MSG.RESTORE_LAST_SUMMARY });
+      });
+    }
+
+    if (els.openPdfViewerBtn) {
+      els.openPdfViewerBtn.addEventListener('click', () => {
+        const url = els.openPdfViewerBtn.dataset.pdfUrl || '';
+        const tabId = Number(els.openPdfViewerBtn.dataset.pdfTabId);
+        if (!url || !chromeApi.runtime || typeof chromeApi.runtime.sendMessage !== 'function') return;
+        clearActionError();
+        chromeApi.runtime.sendMessage(
+          {
+            type: MSG.OPEN_PDF_VIEWER,
+            url,
+            tabId: Number.isFinite(tabId) ? tabId : undefined
+          },
+          (resp) => {
+            const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+            if (lastErr || (resp && resp.ok === false)) {
+              const errMsg =
+                (lastErr && lastErr.message) ||
+                (resp && resp.error) ||
+                '打开 PDF 阅读器失败，请重试';
+              showActionError(errMsg);
+              return;
+            }
+            if (win && typeof win.close === 'function') win.close();
+          }
+        );
+      });
+    }
+
+    if (els.openLocalPdfBtn) {
+      els.openLocalPdfBtn.addEventListener('click', () => {
+        if (!chromeApi.runtime || typeof chromeApi.runtime.sendMessage !== 'function') return;
+        clearActionError();
+        chromeApi.runtime.sendMessage({ type: MSG.OPEN_PDF_VIEWER, url: '', newTab: true }, (resp) => {
+          const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+          if (lastErr || (resp && resp.ok === false)) {
+            const errMsg =
+              (lastErr && lastErr.message) ||
+              (resp && resp.error) ||
+              '打开本地 PDF 阅读器失败，请重试';
+            showActionError(errMsg);
+            return;
+          }
+          if (win && typeof win.close === 'function') win.close();
+        });
       });
     }
 

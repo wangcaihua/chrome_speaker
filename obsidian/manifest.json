@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-reader",
+  "name": "Obsidian Reader",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "智能笔记朗读与 AI 听读插件：内置微软 Edge Neural 流式语音、双层高亮自动居中、智能跳过代码与公式，以及 AI 说重点与译读。",
+  "author": "Chrome Reader",
+  "authorUrl": "https://github.com/wangcaihua/chrome_speaker",
+  "isDesktopOnly": true
+}

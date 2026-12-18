@@ -857,7 +857,6 @@
             <span id="cr-summary-title">AI 重点摘要</span>
             <div class="cr-summary-actions" id="cr-summary-actions">
               <button class="cr-summary-copy" id="cr-summary-replay" type="button" title="从头重听摘要">重听</button>
-              <button class="cr-summary-copy" id="cr-summary-cursor" type="button" title="从摘要中光标/点击位置开始朗读">从光标开始</button>
               <button class="cr-summary-copy" id="cr-summary-copy" type="button" title="复制摘要文本">复制</button>
               <button class="cr-summary-copy" id="cr-summary-toggle" type="button" title="收起或展开摘要正文">收起</button>
             </div>
@@ -912,7 +911,6 @@
         summaryTitle: q('#cr-summary-title'),
         summaryActions: q('#cr-summary-actions'),
         summaryReplayBtn: q('#cr-summary-replay'),
-        summaryCursorBtn: q('#cr-summary-cursor'),
         summaryCopyBtn: q('#cr-summary-copy'),
         summaryToggleBtn: q('#cr-summary-toggle'),
         summaryBody: q('#cr-summary-body'),
@@ -1001,16 +999,6 @@
       if (els.summaryReplayBtn) {
         els.summaryReplayBtn.addEventListener('click', () => {
           callbacks.onSummaryReplay && callbacks.onSummaryReplay();
-        });
-      }
-
-      if (els.summaryCursorBtn) {
-        els.summaryCursorBtn.addEventListener('mousedown', (e) => {
-          if (e && e.preventDefault) e.preventDefault();
-        });
-        els.summaryCursorBtn.addEventListener('click', () => {
-          const idx = this.getSummaryCursorIndex();
-          callbacks.onSummaryPlayFrom && callbacks.onSummaryPlayFrom(idx);
         });
       }
 
@@ -1514,16 +1502,14 @@
         }
         const path =
           e && typeof e.composedPath === 'function' ? e.composedPath() : e && e.target ? [e.target] : [];
-        const cursorBtn = this.els && this.els.summaryCursorBtn;
-        const hitSentenceOrCursorBtn = path.some((node) => {
+        const hitSentence = path.some((node) => {
           if (!node) return false;
-          if (cursorBtn && node === cursorBtn) return true;
           if (node.classList && typeof node.classList.contains === 'function' && node.classList.contains('cr-sum-sent')) {
             return true;
           }
           return Array.isArray(this._summarySpanEls) && this._summarySpanEls.includes(node);
         });
-        if (!hitSentenceOrCursorBtn) {
+        if (!hitSentence) {
           this._markSummaryCursorSentence(-1);
         }
       };

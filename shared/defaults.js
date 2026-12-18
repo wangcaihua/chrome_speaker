@@ -9,6 +9,7 @@
     autoCenter: true,
     continueReading: false,
     showSelectionButton: true,
+    pdfAutoOpen: true,
     skipCode: true,
     skipFormula: true,
     skipTables: true,
@@ -104,7 +105,9 @@
     GET_PLAYBACK_STATUS: 'CR_GET_PLAYBACK_STATUS',
     GET_ACTIVE_PLAYBACK_TAB: 'CR_GET_ACTIVE_PLAYBACK_TAB',
     RESTORE_LAST_SUMMARY: 'CR_RESTORE_LAST_SUMMARY',
-    REMOTE_CONTROL: 'CR_REMOTE_CONTROL'
+    REMOTE_CONTROL: 'CR_REMOTE_CONTROL',
+    OPEN_PDF_VIEWER: 'CR_OPEN_PDF_VIEWER',
+    BYPASS_PDF_AUTO_OPEN: 'CR_BYPASS_PDF_AUTO_OPEN'
   };
 
   const LLM_PROVIDER_PRESETS = [
