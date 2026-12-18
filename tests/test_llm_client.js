@@ -346,3 +346,276 @@ test('llm-client: translateWithOpenAI handles empty text, empty output, pre-abor
     /模型翻译超时/
   );
 });
+
+test('llm-client: retries once on 429/503/network error, falls back on HTTP 400 temperature error, and supports testOpenAiConnection', async () => {
+  let attempts503 = 0;
+  const res503 = await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Retry test text.',
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      attempts503 += 1;
+      if (attempts503 === 1) {
+        return { ok: false, status: 503, json: async () => ({ error: { message: 'busy' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '重试成功。' } }] }) };
+    }
+  });
+  assert.equal(attempts503, 2);
+  assert.equal(res503.summary, '重试成功。');
+
+  let netAttempts = 0;
+  const resNet = await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Network retry text.',
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      netAttempts += 1;
+      if (netAttempts === 1) throw new TypeError('Failed to fetch');
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '网络重试成功。' } }] }) };
+    }
+  });
+  assert.equal(netAttempts, 2);
+  assert.equal(resNet.summary, '网络重试成功。');
+
+  const payloads = [];
+  const resTemp = await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Reasoning model test.',
+    model: 'o3-mini',
+    temperature: 0.3,
+    retryDelayMs: 0,
+    fetchImpl: async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      payloads.push(parsed);
+      if (payloads.length === 1) {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({ error: { message: "Unsupported value: 'temperature' does not support 0.3" } })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '兼容成功。' } }] }) };
+    }
+  });
+  assert.equal(payloads.length, 2);
+  assert.equal(payloads[0].temperature, 0.3);
+  assert.equal('temperature' in payloads[1], false);
+  assert.equal(resTemp.summary, '兼容成功。');
+
+  const conn = await llm.testOpenAiConnection({
+    baseUrl: 'https://api.deepseek.com/v1',
+    apiKey: 'sk-1',
+    model: 'deepseek-chat',
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'ok' } }] }) })
+  });
+  assert.equal(conn.ok, true);
+  assert.equal(conn.model, 'deepseek-chat');
+  assert.equal(typeof conn.latencyMs, 'number');
+
+  await assert.rejects(
+    () => llm.testOpenAiConnection({ baseUrl: 'https://api.openai.com/v1', apiKey: '' }),
+    /API Key/
+  );
+
+  // testOpenAiConnection timeout & pre-aborted signal
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () =>
+      llm.testOpenAiConnection({
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-1',
+        signal: preAborted.signal,
+        fetchImpl: async () => ({ ok: true, json: async () => ({}) })
+      }),
+    (err) => err.name === 'AbortError'
+  );
+
+  await assert.rejects(
+    () =>
+      llm.testOpenAiConnection({
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-1',
+        timeoutMs: 15,
+        fetchImpl: (_u, init) =>
+          new Promise((_res, rej) => {
+            init.signal.addEventListener('abort', () => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              rej(e);
+            });
+          })
+      }),
+    /连接测试超时/
+  );
+
+  // Non-zero retryDelayMs executes backoff sleep cleanly
+  let delayAttempts = 0;
+  const delayRes = await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Delay backoff test.',
+    retryDelayMs: 5,
+    fetchImpl: async () => {
+      delayAttempts += 1;
+      if (delayAttempts === 1) {
+        return { ok: false, status: 429, json: async () => ({ error: { message: 'rate limit' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '退避重试成功。' } }] }) };
+    }
+  });
+  assert.equal(delayAttempts, 2);
+  assert.equal(delayRes.summary, '退避重试成功。');
+});
+
+test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWithOpenAI) emits deltas, detects finish_reason=length, and falls back to JSON', async () => {
+  const encoder = new TextEncoder();
+  const sseChunks = [
+    'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"第一段结论。\\n\\n"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"1. 第一点：内容。"}}]}\n\n',
+    'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+    'data: [DONE]\n\n'
+  ];
+  let idx = 0;
+  const deltas = [];
+  let thinkingCount = 0;
+  const res = await llm.summarizeStreamWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Long article content for streaming test.',
+    onDelta: (piece) => deltas.push(piece),
+    onThinking: () => { thinkingCount += 1; },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      assert.equal(body.stream, true);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/event-stream' : '') },
+        body: {
+          getReader: () => ({
+            read: async () => {
+              if (idx >= sseChunks.length) return { value: undefined, done: true };
+              return { value: encoder.encode(sseChunks[idx++]), done: false };
+            }
+          })
+        }
+      };
+    }
+  });
+  assert.equal(thinkingCount, 1);
+  assert.deepEqual(deltas, ['第一段结论。\n\n', '1. 第一点：内容。']);
+  assert.equal(res.truncated, true);
+  assert.ok(res.summary.includes('第一段结论。'));
+  assert.ok(res.summary.includes('1. 第一点：内容。'));
+
+  // Non-SSE JSON fallback when server ignores stream:true
+  const jsonDeltas = [];
+  const resJson = await llm.translateStreamWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Hello world.',
+    onDelta: (piece) => jsonDeltas.push(piece),
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : '') },
+      json: async () => ({
+        choices: [{ message: { content: '你好世界。' }, finish_reason: 'stop' }]
+      })
+    })
+  });
+  assert.deepEqual(jsonDeltas, ['你好世界。']);
+  assert.equal(resJson.translation, '你好世界。');
+  assert.equal(resJson.truncated, false);
+
+  // Error paths: empty text, missing key, pre-aborted signal, idle timeout
+  await assert.rejects(() => llm.summarizeStreamWithOpenAI({ text: '   ' }), /没有可供总结/);
+  await assert.rejects(() => llm.summarizeStreamWithOpenAI({ text: 'hello', apiKey: '' }), /API Key/);
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => llm.translateStreamWithOpenAI({ apiKey: 'sk-1', text: 'hi', signal: ac.signal, fetchImpl: async () => ({}) }),
+    (err) => err.name === 'AbortError'
+  );
+  await assert.rejects(
+    () =>
+      llm.summarizeStreamWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'hi',
+        timeoutMs: 15,
+        fetchImpl: (_u, init) =>
+          new Promise((_r, rej) => {
+            init.signal.addEventListener('abort', () => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              rej(e);
+            });
+          })
+      }),
+    /模型摘要超时/
+  );
+
+  // Array-form delta.content, malformed JSON SSE line, and final buffer flush without trailing newline
+  const sseEdgeChunks = [
+    ': keepalive comment\n',
+    'data: {malformed-json}\n',
+    'data: {"choices":[{"delta":{"content":[{"type":"text","text":"数组分片。"}]}}]}\n',
+    'data: {"choices":[{"delta":{"content":"末尾无换行。"}}]}'
+  ];
+  let edgeIdx = 0;
+  const edgeRes = await llm.summarizeStreamWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Edge SSE test',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: {
+        getReader: () => ({
+          read: async () =>
+            edgeIdx < sseEdgeChunks.length
+              ? { value: encoder.encode(sseEdgeChunks[edgeIdx++]), done: false }
+              : { value: undefined, done: true }
+        })
+      }
+    })
+  });
+  assert.equal(edgeRes.summary, '数组分片。末尾无换行。');
+
+  // Empty output in SSE streaming and JSON fallback
+  await assert.rejects(
+    () =>
+      llm.summarizeStreamWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'Empty SSE',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/event-stream' },
+          body: {
+            getReader: () => ({
+              read: async () => ({ value: undefined, done: true })
+            })
+          }
+        })
+      }),
+    /未返回有效摘要/
+  );
+
+  // sleepWithAbort cancels immediately when aborted during retry backoff
+  const backoffAc = new AbortController();
+  await assert.rejects(
+    () =>
+      llm.summarizeWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'Abort during backoff',
+        retryDelayMs: 2000,
+        signal: backoffAc.signal,
+        fetchImpl: async () => {
+          setTimeout(() => backoffAc.abort(), 15);
+          return { ok: false, status: 503, json: async () => ({ error: { message: 'busy' } }) };
+        }
+      }),
+    (err) => err.name === 'AbortError'
+  );
+});

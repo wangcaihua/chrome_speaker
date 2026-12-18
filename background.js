@@ -452,19 +452,6 @@
       Promise.resolve(sendPromise).catch(() => {});
     });
 
-    chromeApi.commands.onCommand.addListener((command) => {
-      chromeApi.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        const tab = tabs && tabs[0];
-        if (!tab || typeof tab.id !== 'number') return;
-
-        if (command === 'read-selection') {
-          chromeApi.tabs.sendMessage(tab.id, { type: MSG.START_READ_SELECTION }).catch(() => {});
-        } else if (command === 'toggle-pause') {
-          chromeApi.tabs.sendMessage(tab.id, { type: MSG.TOGGLE_PAUSE }).catch(() => {});
-        }
-      });
-    });
-
     chromeApi.tabs.onRemoved.addListener((tabId) => {
       abortLlmForTab(tabId);
       tabSelectionFrames.delete(tabId);
@@ -521,6 +508,152 @@
           if (!tab || typeof tab.id !== 'number') return;
           activeTabId = tab.id;
           syncSelectionContextMenus(getTabHasSelection(activeTabId));
+        });
+      });
+    }
+
+    const readSyncSettings = () =>
+      new Promise((resolve) => {
+        const syncStore = chromeApi.storage && chromeApi.storage.sync;
+        if (!syncStore || typeof syncStore.get !== 'function') {
+          resolve({ ...DEFAULT_SETTINGS });
+          return;
+        }
+        try {
+          syncStore.get(DEFAULT_SETTINGS, (res) => {
+            if (chromeApi.runtime && chromeApi.runtime.lastError) {
+              resolve({ ...DEFAULT_SETTINGS });
+              return;
+            }
+            resolve({ ...DEFAULT_SETTINGS, ...(res || {}) });
+          });
+        } catch {
+          resolve({ ...DEFAULT_SETTINGS });
+        }
+      });
+
+    const readApiKey = () =>
+      new Promise((resolve) => {
+        const localStore = chromeApi.storage && chromeApi.storage.local;
+        const keyName =
+          (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
+        if (!localStore || typeof localStore.get !== 'function') {
+          resolve('');
+          return;
+        }
+        try {
+          localStore.get({ [keyName]: '' }, (res) => {
+            if (chromeApi.runtime && chromeApi.runtime.lastError) {
+              resolve('');
+              return;
+            }
+            resolve((res && res[keyName]) || '');
+          });
+        } catch {
+          resolve('');
+        }
+      });
+
+    if (
+      chromeApi.runtime &&
+      chromeApi.runtime.onConnect &&
+      typeof chromeApi.runtime.onConnect.addListener === 'function'
+    ) {
+      chromeApi.runtime.onConnect.addListener((port) => {
+        if (!port || port.name !== 'cr-llm-stream') return;
+        const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
+        const senderFrameId =
+          port.sender && typeof port.sender.frameId === 'number' ? port.sender.frameId : 0;
+        const llmKey = getLlmKey(tabId, senderFrameId);
+        let disconnected = false;
+        let activeController = null;
+
+        const safePost = (payload) => {
+          if (disconnected) return;
+          try {
+            port.postMessage(payload);
+          } catch {
+            disconnected = true;
+          }
+        };
+
+        port.onDisconnect.addListener(() => {
+          disconnected = true;
+          if (activeController) {
+            try {
+              activeController.abort();
+            } catch {
+              // ignore
+            }
+          }
+        });
+
+        port.onMessage.addListener((msg) => {
+          if (!msg || disconnected) return;
+          const isTranslate = msg.task === 'translate';
+          abortLlmForKey(llmKey);
+          const controller = new AbortController();
+          activeController = controller;
+          activeLlmControllers.set(llmKey, controller);
+          inFlightLlmCount += 1;
+          syncKeepalive();
+
+          Promise.all([readSyncSettings(), readApiKey()])
+            .then(([syncCfg, storedApiKey]) => {
+              const defaultMaxTokens = isTranslate
+                ? Math.max(
+                    llmClient.DEFAULT_TRANSLATE_MAX_TOKENS || 2048,
+                    Number(syncCfg.llmMaxTokens) || 2048
+                  )
+                : syncCfg.llmMaxTokens;
+              const runner = isTranslate
+                ? llmClient.translateStreamWithOpenAI
+                : llmClient.summarizeStreamWithOpenAI;
+              return runner({
+                baseUrl: syncCfg.llmBaseUrl,
+                apiKey: storedApiKey,
+                model: msg.model || syncCfg.llmModel,
+                text: msg.text,
+                title: msg.title || '',
+                scope: msg.scope || 'selection',
+                systemPrompt:
+                  msg.systemPrompt !== undefined
+                    ? msg.systemPrompt
+                    : isTranslate
+                      ? syncCfg.llmTranslatePrompt
+                      : syncCfg.llmSystemPrompt,
+                temperature:
+                  msg.temperature !== undefined ? msg.temperature : syncCfg.llmTemperature,
+                maxTokens: msg.maxTokens !== undefined ? msg.maxTokens : defaultMaxTokens,
+                onDelta: (delta) => safePost({ type: 'delta', delta }),
+                onThinking: () => safePost({ type: 'thinking' }),
+                fetchImpl,
+                signal: controller.signal
+              });
+            })
+            .then((result) => {
+              safePost({
+                type: 'done',
+                summary: result.summary,
+                translation: result.translation || result.summary,
+                model: result.model,
+                truncated: Boolean(result.truncated)
+              });
+            })
+            .catch((err) => {
+              if (disconnected || (err && err.name === 'AbortError')) return;
+              safePost({
+                type: 'error',
+                error: (err && err.message) || (isTranslate ? '模型翻译失败' : '模型摘要失败')
+              });
+            })
+            .finally(() => {
+              if (activeLlmControllers.get(llmKey) === controller) {
+                activeLlmControllers.delete(llmKey);
+              }
+              inFlightLlmCount = Math.max(0, inFlightLlmCount - 1);
+              syncKeepalive();
+            });
         });
       });
     }
@@ -710,6 +843,32 @@
         return false;
       }
 
+      if (message.type === MSG.TEST_LLM_CONNECTION) {
+        Promise.all([readSyncSettings(), readApiKey()])
+          .then(([syncCfg, storedApiKey]) =>
+            llmClient.testOpenAiConnection({
+              baseUrl: syncCfg.llmBaseUrl,
+              apiKey: storedApiKey,
+              model: syncCfg.llmModel,
+              fetchImpl
+            })
+          )
+          .then((result) => {
+            sendResponse({
+              ok: true,
+              model: result.model,
+              latencyMs: result.latencyMs
+            });
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              error: (err && err.message) || '模型连接测试失败'
+            });
+          });
+        return true;
+      }
+
       if (message.type === MSG.SUMMARIZE_TEXT || message.type === MSG.TRANSLATE_TEXT) {
         const isTranslate = message.type === MSG.TRANSLATE_TEXT;
         const tabId = sender && sender.tab ? sender.tab.id : null;
@@ -721,48 +880,6 @@
         activeLlmControllers.set(llmKey, controller);
         inFlightLlmCount += 1;
         syncKeepalive();
-
-        const readSyncSettings = () =>
-          new Promise((resolve) => {
-            const syncStore = chromeApi.storage && chromeApi.storage.sync;
-            if (!syncStore || typeof syncStore.get !== 'function') {
-              resolve({ ...DEFAULT_SETTINGS });
-              return;
-            }
-            try {
-              syncStore.get(DEFAULT_SETTINGS, (res) => {
-                if (chromeApi.runtime && chromeApi.runtime.lastError) {
-                  resolve({ ...DEFAULT_SETTINGS });
-                  return;
-                }
-                resolve({ ...DEFAULT_SETTINGS, ...(res || {}) });
-              });
-            } catch {
-              resolve({ ...DEFAULT_SETTINGS });
-            }
-          });
-
-        const readApiKey = () =>
-          new Promise((resolve) => {
-            const localStore = chromeApi.storage && chromeApi.storage.local;
-            const keyName =
-              (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
-            if (!localStore || typeof localStore.get !== 'function') {
-              resolve('');
-              return;
-            }
-            try {
-              localStore.get({ [keyName]: '' }, (res) => {
-                if (chromeApi.runtime && chromeApi.runtime.lastError) {
-                  resolve('');
-                  return;
-                }
-                resolve((res && res[keyName]) || '');
-              });
-            } catch {
-              resolve('');
-            }
-          });
 
         Promise.all([readSyncSettings(), readApiKey()])
           .then(([syncCfg, storedApiKey]) => {
@@ -800,7 +917,8 @@
               ok: true,
               summary: result.summary,
               translation: result.translation || result.summary,
-              model: result.model
+              model: result.model,
+              truncated: Boolean(result.truncated)
             });
           })
           .catch((err) => {

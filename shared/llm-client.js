@@ -128,6 +128,143 @@
     }
   }
 
+  const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+  function sleepWithAbort(ms, signal) {
+    if (!ms || ms <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+        return;
+      }
+      const t = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(t);
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function formatHttpError(status, apiMsg) {
+    if (status === 401 || status === 403) {
+      return new Error(`API Key 鉴权失败（HTTP ${status}），请检查密钥与权限`);
+    }
+    if (status === 404) {
+      return new Error('接口或模型不存在（HTTP 404），请检查 Base URL 与 Model');
+    }
+    if (status === 429) {
+      return new Error('模型 API 请求频率或额度超限（HTTP 429），请稍后再试');
+    }
+    return new Error(apiMsg ? `模型接口报错（HTTP ${status}）：${apiMsg}` : `模型接口报错（HTTP ${status}）`);
+  }
+
+  function extractFinishReason(data) {
+    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+    return choice && typeof choice.finish_reason === 'string' ? choice.finish_reason : '';
+  }
+
+  function extractDeltaContent(data) {
+    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+    const delta = choice && choice.delta ? choice.delta : null;
+    if (!delta) return '';
+    if (typeof delta.content === 'string') return delta.content;
+    if (Array.isArray(delta.content)) {
+      return delta.content
+        .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+        .join('');
+    }
+    return '';
+  }
+
+  async function fetchChatCompletionResponse({
+    doFetch,
+    endpoint,
+    headers,
+    payload,
+    signal,
+    maxRetries = 1,
+    retryDelayMs = 600
+  }) {
+    let omitTemperature = false;
+    let attempt = 0;
+
+    while (true) {
+      const reqPayload = omitTemperature
+        ? { ...payload, temperature: undefined }
+        : payload;
+      let res;
+      try {
+        res = await doFetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(reqPayload),
+          signal
+        });
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        if (attempt < maxRetries) {
+          attempt += 1;
+          const jitter = retryDelayMs > 0 ? Math.round(retryDelayMs * (0.85 + Math.random() * 0.3)) : 0;
+          await sleepWithAbort(jitter, signal);
+          continue;
+        }
+        throw err;
+      }
+
+      if (res.ok) {
+        return res;
+      }
+
+      let body = null;
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+
+      const apiMsg = sanitizeApiErrorMessage(
+        body && body.error && body.error.message ? body.error.message : ''
+      );
+
+      // Compatibility fallback: reasoning models (e.g. o1/o3/gpt-5) reject custom temperature with HTTP 400
+      if (
+        res.status === 400 &&
+        !omitTemperature &&
+        reqPayload.temperature !== undefined &&
+        /temperature/i.test(apiMsg)
+      ) {
+        omitTemperature = true;
+        continue;
+      }
+
+      if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
+        attempt += 1;
+        const jitter = retryDelayMs > 0 ? Math.round(retryDelayMs * (0.85 + Math.random() * 0.3)) : 0;
+        await sleepWithAbort(jitter, signal);
+        continue;
+      }
+
+      throw formatHttpError(res.status, apiMsg);
+    }
+  }
+
+  async function postChatCompletionWithResilience(opts) {
+    const res = await fetchChatCompletionResponse(opts);
+    try {
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
+
   async function runOpenAiTextTask({
     task = 'summary',
     baseUrl,
@@ -140,6 +277,8 @@
     temperature = 0.3,
     maxTokens,
     timeoutMs,
+    maxRetries = 1,
+    retryDelayMs = 600,
     fetchImpl,
     signal
   } = {}) {
@@ -216,10 +355,11 @@
         headers.Authorization = `Bearer ${cleanKey}`;
       }
 
-      const res = await doFetch(endpoint, {
-        method: 'POST',
+      const body = await postChatCompletionWithResilience({
+        doFetch,
+        endpoint,
         headers,
-        body: JSON.stringify({
+        payload: {
           model: finalModel,
           messages: [
             { role: 'system', content: finalPrompt },
@@ -227,41 +367,21 @@
           ],
           temperature: safeTemp,
           max_tokens: safeMaxTokens
-        }),
-        signal: controller.signal
+        },
+        signal: controller.signal,
+        maxRetries,
+        retryDelayMs
       });
-
-      let body = null;
-      try {
-        body = await res.json();
-      } catch {
-        body = null;
-      }
-
-      if (!res.ok) {
-        const apiMsg = sanitizeApiErrorMessage(
-          body && body.error && body.error.message ? body.error.message : ''
-        );
-        if (res.status === 401 || res.status === 403) {
-          throw new Error(`API Key 鉴权失败（HTTP ${res.status}），请检查密钥与权限`);
-        }
-        if (res.status === 404) {
-          throw new Error(`接口或模型不存在（HTTP 404），请检查 Base URL 与 Model`);
-        }
-        if (res.status === 429) {
-          throw new Error('模型 API 请求频率或额度超限（HTTP 429），请稍后再试');
-        }
-        throw new Error(apiMsg ? `模型接口报错（HTTP ${res.status}）：${apiMsg}` : `模型接口报错（HTTP ${res.status}）`);
-      }
 
       const rawContent = extractMessageContent(body);
       const output = cleanSummaryForTts(rawContent);
+      const truncated = extractFinishReason(body) === 'length';
       if (!output) {
         throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
       }
       return isTranslate
-        ? { translation: output, summary: output, model: finalModel }
-        : { summary: output, model: finalModel };
+        ? { translation: output, summary: output, model: finalModel, truncated }
+        : { summary: output, model: finalModel, truncated };
     } catch (err) {
       if (timedOut) {
         const label = isTranslate ? '模型翻译超时' : '模型摘要超时';
@@ -269,6 +389,288 @@
       }
       if (err && err.name === 'AbortError') {
         throw err;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  async function streamOpenAiTextTask({
+    task = 'summary',
+    baseUrl,
+    apiKey,
+    model,
+    text,
+    title = '',
+    scope = 'selection',
+    systemPrompt = '',
+    temperature = 0.3,
+    maxTokens,
+    timeoutMs,
+    maxRetries = 1,
+    retryDelayMs = 600,
+    onDelta,
+    onThinking,
+    fetchImpl,
+    signal
+  } = {}) {
+    const isTranslate = task === 'translate';
+    const trimmedText = truncateInputText(text);
+    if (!trimmedText) {
+      throw new Error(isTranslate ? '没有可供翻译的文本内容' : '没有可供总结的文本内容');
+    }
+
+    const endpoint = normalizeChatCompletionsUrl(baseUrl);
+    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!cleanKey && !isLocalEndpoint(endpoint)) {
+      throw new Error('请先在插件弹窗中配置 API Key');
+    }
+
+    const finalModel =
+      typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
+    const defaultPrompt = isTranslate
+      ? DEFAULT_TRANSLATE_SYSTEM_PROMPT
+      : DEFAULT_SUMMARY_SYSTEM_PROMPT;
+    const finalPrompt =
+      typeof systemPrompt === 'string' && systemPrompt.trim()
+        ? systemPrompt.trim()
+        : defaultPrompt;
+
+    const tempNum = Number(temperature);
+    const safeTemp = Number.isFinite(tempNum) ? Math.max(0, Math.min(2, tempNum)) : 0.3;
+    const defaultMaxTok = isTranslate ? DEFAULT_TRANSLATE_MAX_TOKENS : 800;
+    const maxTokNum = Number(maxTokens);
+    const safeMaxTokens =
+      Number.isFinite(maxTokNum) && maxTokNum >= 64
+        ? Math.min(8192, Math.round(maxTokNum))
+        : defaultMaxTok;
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && timeoutMs > 0
+        ? timeoutMs
+        : isTranslate
+          ? DEFAULT_TRANSLATE_TIMEOUT_MS
+          : DEFAULT_SUMMARY_TIMEOUT_MS;
+
+    const scopeLabel = scope === 'page' ? '以下网页全文' : '以下选中内容';
+    const titlePrefix = title && title.trim() ? `标题：${title.trim()}\n\n` : '';
+    const userMessage = isTranslate
+      ? `请将${scopeLabel}完整翻译为自然流畅的简体中文（不做总结、保留段落结构，直接输出适合语音朗读的译文正文）：\n\n${titlePrefix}${trimmedText}`
+      : `请为${scopeLabel}提炼核心重点，无论原文是什么语言，请务必用流畅的简体中文直接输出适合语音朗读的正文：\n\n${titlePrefix}${trimmedText}`;
+
+    const doFetch =
+      fetchImpl ||
+      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
+    if (typeof doFetch !== 'function') {
+      throw new Error('当前环境不支持网络请求');
+    }
+
+    const controller = new AbortController();
+    const onOuterAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        const err = new Error(isTranslate ? '已取消翻译' : '已取消总结');
+        err.name = 'AbortError';
+        throw err;
+      }
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
+    let timedOut = false;
+    let timer = null;
+    const resetIdleTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, effectiveTimeoutMs);
+    };
+    resetIdleTimer();
+
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+
+      const res = await fetchChatCompletionResponse({
+        doFetch,
+        endpoint,
+        headers,
+        payload: {
+          model: finalModel,
+          stream: true,
+          messages: [
+            { role: 'system', content: finalPrompt },
+            { role: 'user', content: userMessage }
+          ],
+          temperature: safeTemp,
+          max_tokens: safeMaxTokens
+        },
+        signal: controller.signal,
+        maxRetries,
+        retryDelayMs
+      });
+
+      const contentType =
+        res.headers && typeof res.headers.get === 'function'
+          ? String(res.headers.get('content-type') || '').toLowerCase()
+          : '';
+      const hasReader = Boolean(res.body && typeof res.body.getReader === 'function');
+
+      // Fallback when server ignores stream:true and replies with plain JSON
+      if (!hasReader || contentType.includes('application/json')) {
+        const body = await res.json();
+        const rawContent = extractMessageContent(body);
+        const output = cleanSummaryForTts(rawContent);
+        const truncated = extractFinishReason(body) === 'length';
+        if (!output) {
+          throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
+        }
+        if (typeof onDelta === 'function') onDelta(output, output);
+        return isTranslate
+          ? { translation: output, summary: output, model: finalModel, truncated }
+          : { summary: output, model: finalModel, truncated };
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let sseBuffer = '';
+      let rawAccumulated = '';
+      let truncated = false;
+      let thinkingNotified = false;
+
+      const processLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(':')) return;
+        if (!trimmed.startsWith('data:')) return;
+        const dataStr = trimmed.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') return;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(dataStr);
+        } catch {
+          return;
+        }
+        if (extractFinishReason(parsed) === 'length') {
+          truncated = true;
+        }
+        const piece = extractDeltaContent(parsed);
+        if (piece) {
+          rawAccumulated += piece;
+          if (typeof onDelta === 'function') {
+            onDelta(piece, rawAccumulated);
+          }
+        } else if (
+          !thinkingNotified &&
+          !rawAccumulated &&
+          typeof onThinking === 'function' &&
+          parsed &&
+          Array.isArray(parsed.choices) &&
+          parsed.choices[0] &&
+          parsed.choices[0].delta &&
+          parsed.choices[0].delta.reasoning_content
+        ) {
+          thinkingNotified = true;
+          onThinking();
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        resetIdleTimer();
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split(/\r?\n/);
+        sseBuffer = lines.pop() || '';
+        for (const line of lines) {
+          processLine(line);
+        }
+      }
+      sseBuffer += decoder.decode();
+      if (sseBuffer.trim()) {
+        for (const line of sseBuffer.split(/\r?\n/)) {
+          processLine(line);
+        }
+      }
+
+      const output = cleanSummaryForTts(rawAccumulated);
+      if (!output) {
+        throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
+      }
+      return isTranslate
+        ? { translation: output, summary: output, model: finalModel, truncated }
+        : { summary: output, model: finalModel, truncated };
+    } catch (err) {
+      if (timedOut) {
+        const label = isTranslate ? '模型翻译超时' : '模型摘要超时';
+        throw new Error(`${label}（>${Math.round(effectiveTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  async function testOpenAiConnection({
+    baseUrl,
+    apiKey,
+    model,
+    timeoutMs = 15000,
+    fetchImpl,
+    signal
+  } = {}) {
+    const endpoint = normalizeChatCompletionsUrl(baseUrl);
+    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!cleanKey && !isLocalEndpoint(endpoint)) {
+      throw new Error('请先在插件弹窗中配置 API Key');
+    }
+    const finalModel = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
+    const doFetch =
+      fetchImpl ||
+      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
+    if (typeof doFetch !== 'function') {
+      throw new Error('当前环境不支持网络请求');
+    }
+
+    const controller = new AbortController();
+    const onOuterAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        const err = new Error('已取消测试');
+        err.name = 'AbortError';
+        throw err;
+      }
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const startedAt = Date.now();
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+      await postChatCompletionWithResilience({
+        doFetch,
+        endpoint,
+        headers,
+        payload: {
+          model: finalModel,
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 8
+        },
+        signal: controller.signal,
+        maxRetries: 0,
+        retryDelayMs: 0
+      });
+      return { ok: true, model: finalModel, latencyMs: Math.max(0, Date.now() - startedAt) };
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`连接测试超时（>${Math.round(timeoutMs / 1000)}s），请检查网络或 Base URL`);
       }
       throw err;
     } finally {
@@ -285,6 +687,14 @@
     return runOpenAiTextTask({ ...opts, task: 'translate' });
   }
 
+  function summarizeStreamWithOpenAI(opts = {}) {
+    return streamOpenAiTextTask({ ...opts, task: 'summary' });
+  }
+
+  function translateStreamWithOpenAI(opts = {}) {
+    return streamOpenAiTextTask({ ...opts, task: 'translate' });
+  }
+
   const exportsObj = {
     DEFAULT_LLM_BASE_URL,
     DEFAULT_LLM_MODEL,
@@ -298,7 +708,10 @@
     cleanSummaryForTts,
     truncateInputText,
     summarizeWithOpenAI,
-    translateWithOpenAI
+    translateWithOpenAI,
+    summarizeStreamWithOpenAI,
+    translateStreamWithOpenAI,
+    testOpenAiConnection
   };
 
   if (typeof module !== 'undefined' && module.exports) {

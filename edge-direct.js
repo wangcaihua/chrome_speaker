@@ -3,13 +3,9 @@
     importScripts('shared/edge-protocol.js');
   }
 
-  const protocol =
-    typeof module !== 'undefined' && module.exports
-      ? require('./shared/edge-protocol.js')
-      : globalScope.ChromeReaderEdgeProtocol;
-
-  const defaultsMod =
-    (globalScope && globalScope.ChromeReaderDefaults) ||
+  const protocol = typeof module !== 'undefined' && module.exports
+    ? require('./shared/edge-protocol.js') : globalScope.ChromeReaderEdgeProtocol;
+  const defaultsMod = (globalScope && globalScope.ChromeReaderDefaults) ||
     (typeof module !== 'undefined' && module.exports ? require('./shared/defaults.js') : null);
 
   const FALLBACK_CURATED_VOICES = [
@@ -28,11 +24,8 @@
 
   function createEdgeError(code, message, opts = {}) {
     const err = new Error(message);
-    err.code = code;
-    err.offline = Boolean(opts.offline);
-    for (const k of ['name', 'closeCode', 'closeReason', 'cause']) {
-      if (opts[k] !== undefined) err[k] = opts[k];
-    }
+    err.code = code; err.offline = Boolean(opts.offline);
+    for (const k of ['name', 'closeCode', 'closeReason', 'cause']) if (opts[k] !== undefined) err[k] = opts[k];
     return err;
   }
 
@@ -42,10 +35,7 @@
     if (signal && signal.aborted) return Promise.reject(createAbortError());
     return new Promise((resolve, reject) => {
       const onAbort = () => { clearTimeout(timer); reject(createAbortError()); };
-      const timer = setTimeout(() => {
-        if (signal) signal.removeEventListener('abort', onAbort);
-        resolve();
-      }, ms);
+      const timer = setTimeout(() => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); }, ms);
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
   }
@@ -59,27 +49,21 @@
 
   class AudioLruCache {
     constructor({ maxItems = 60, maxBytes = 20 * 1024 * 1024 } = {}) {
-      this.maxItems = maxItems;
-      this.maxBytes = maxBytes;
-      this.map = new Map();
-      this.totalBytes = 0;
+      Object.assign(this, { maxItems, maxBytes, map: new Map(), totalBytes: 0 });
     }
     get(key) {
       if (!this.map.has(key)) return undefined;
       const entry = this.map.get(key);
-      this.map.delete(key);
-      this.map.set(key, entry);
+      this.map.delete(key); this.map.set(key, entry);
       return entry.value;
     }
     set(key, value, sizeBytes) {
       if (sizeBytes > this.maxBytes) return;
       if (this.map.has(key)) { this.totalBytes -= this.map.get(key).sizeBytes; this.map.delete(key); }
-      this.map.set(key, { value, sizeBytes });
-      this.totalBytes += sizeBytes;
+      this.map.set(key, { value, sizeBytes }); this.totalBytes += sizeBytes;
       while (this.map.size > this.maxItems || this.totalBytes > this.maxBytes) {
         const oldestKey = this.map.keys().next().value;
-        this.totalBytes -= this.map.get(oldestKey).sizeBytes;
-        this.map.delete(oldestKey);
+        this.totalBytes -= this.map.get(oldestKey).sizeBytes; this.map.delete(oldestKey);
       }
     }
     clear() { this.map.clear(); this.totalBytes = 0; }
@@ -203,10 +187,7 @@
         if (!WebSocketImpl) return reject(createEdgeError('WS_CONNECT_ERROR', 'WebSocket is unavailable', { offline: true }));
         if (signal && signal.aborted) return reject(createAbortError());
 
-        const url =
-          `${protocol.EDGE_WS_URL}&ConnectionId=${protocol.randomHexUpper(16).toLowerCase()}` +
-          `&Sec-MS-GEC=${protocol.generateSecMsGecV2(undefined, clockSkewSeconds)}` +
-          `&Sec-MS-GEC-Version=${protocol.SEC_MS_GEC_VERSION}`;
+        const url = protocol.buildEdgeWsUrl(clockSkewSeconds);
         let ws;
         try {
           ws = new WebSocketImpl(url);
@@ -472,20 +453,39 @@
       return formatSynthResult(entry, leadingWs, includeBase64);
     }
 
+    async function probeConnection({ timeoutMs = 6000 } = {}) {
+      await ensureRulesOnce();
+      const attempt = () => new Promise((resolve) => {
+        const startedAt = Date.now();
+        let settled = false, ws = null;
+        const finish = (res) => {
+          if (settled) return;
+          settled = true; clearTimeout(timer);
+          try { if (ws && ws.readyState < 2) ws.close(1000, 'probe done'); } catch {}
+          resolve(res);
+        };
+        const timer = setTimeout(() => finish({ ok: false, code: 'TIMEOUT', error: 'Edge 握手超时' }), timeoutMs);
+        try { ws = new WebSocketImpl(protocol.buildEdgeWsUrl(clockSkewSeconds)); }
+        catch (err) { return finish({ ok: false, code: 'WS_CTOR_ERROR', error: (err && err.message) || 'WebSocket 创建失败' }); }
+        ws.onopen = () => finish({ ok: true, latencyMs: Math.max(0, Date.now() - startedAt) });
+        ws.onerror = () => setTimeout(() => finish({ ok: false, code: 'WS_CONNECT_ERROR', error: 'Edge 握手失败' }), 30);
+        ws.onclose = (ev) => finish({ ok: false, code: 'WS_CLOSE_ERROR', closeCode: (ev && ev.code) || 0, error: 'Edge 握手失败' });
+      });
+      const first = await attempt();
+      return first.ok ? first : (await calibrateClockSkew()) ? attempt() : first;
+    }
+
     return {
-      getVoices: () => CURATED_VOICES,
-      ensureRules: ensureRulesOnce,
+      getVoices: () => CURATED_VOICES, ensureRules: ensureRulesOnce,
       getCached: (q) => cache.get(buildCacheKey(q).cacheKey) || null,
       clearCache: () => cache.clear(),
       dispose: () => {
         cache.clear();
         for (const ac of activeControllers) ac.abort();
         for (const flight of inFlight.values()) flight.controller.abort();
-        activeControllers.clear();
-        inFlight.clear();
+        activeControllers.clear(); inFlight.clear();
       },
-      synthesizeStream,
-      synthesize
+      synthesizeStream, synthesize, probeConnection
     };
   }
 

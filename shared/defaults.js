@@ -21,7 +21,8 @@
     llmTemperature: 0.3,
     llmMaxTokens: 800,
     llmSystemPrompt: '',
-    llmTranslatePrompt: ''
+    llmTranslatePrompt: '',
+    llmProfiles: {}
   };
 
   const EDGE_DEFAULT_VOICES = [
@@ -97,13 +98,34 @@
     START_TRANSLATE_SELECTION: 'CR_START_TRANSLATE_SELECTION',
     START_TRANSLATE_PAGE: 'CR_START_TRANSLATE_PAGE',
     UPDATE_SELECTION_STATE: 'CR_UPDATE_SELECTION_STATE',
-    CANCEL_LLM: 'CR_CANCEL_LLM'
+    CANCEL_LLM: 'CR_CANCEL_LLM',
+    TEST_LLM_CONNECTION: 'CR_TEST_LLM_CONNECTION'
   };
+
+  const LLM_PROVIDER_PRESETS = [
+    { id: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+    { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+    {
+      id: 'volcengine',
+      label: '火山方舟',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+      model: 'doubao-seed-1-6-flash-250828'
+    },
+    {
+      id: 'dashscope',
+      label: '通义千问',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-plus'
+    },
+    { id: 'ollama', label: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
+    { id: 'custom', label: '其它', baseUrl: '', model: '' }
+  ];
 
   const LLM_MAX_TOKENS_LIMIT = 8192;
 
   const LOCAL_STORAGE_KEYS = {
-    LLM_API_KEY: 'cr_llm_api_key'
+    LLM_API_KEY: 'cr_llm_api_key',
+    LLM_API_KEYS_BY_PROVIDER: 'cr_llm_api_keys'
   };
 
   function normalizeEngine(engine) {
@@ -134,6 +156,7 @@
     SKIP_OPTION_SPECS,
     MSG,
     LLM_MAX_TOKENS_LIMIT,
+    LLM_PROVIDER_PRESETS,
     LOCAL_STORAGE_KEYS,
     normalizeEngine,
     isEdgeEngine,

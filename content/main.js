@@ -202,6 +202,23 @@
     let voicesLoaded = false;
     let fallbackNoticeShown = false;
     let directEdgeOfflineUntil = 0;
+    let directEdgeConsecutiveFailures = 0;
+    let activeLlmPort = null;
+    let isLlmStreaming = false;
+    let awaitingStreamMore = false;
+
+    function disconnectActiveLlmPort() {
+      isLlmStreaming = false;
+      awaitingStreamMore = false;
+      if (activeLlmPort) {
+        try {
+          activeLlmPort.disconnect();
+        } catch {
+          // ignore
+        }
+        activeLlmPort = null;
+      }
+    }
 
     const edgePlayer = new EdgeAudioPlayer();
     const liveSegmentsCache = new WeakMap();
@@ -283,14 +300,23 @@
     function safeSendMessage(payload, cb) {
       try {
         chromeApi.runtime.sendMessage(payload, (resp) => {
-          if (chromeApi.runtime.lastError) {
-            cb && cb(null);
+          const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+          if (lastErr) {
+            const rawMsg = (lastErr && lastErr.message) || '';
+            const friendlyMsg = /Extension context invalidated/i.test(rawMsg)
+              ? '扩展已更新或重载，请刷新当前页面后重试'
+              : rawMsg || '扩展后台连接已断开，请重试或刷新页面';
+            cb && cb({ ok: false, transportError: true, error: friendlyMsg });
             return;
           }
           cb && cb(resp);
         });
-      } catch {
-        cb && cb(null);
+      } catch (err) {
+        const rawMsg = (err && err.message) || '';
+        const friendlyMsg = /Extension context invalidated/i.test(rawMsg)
+          ? '扩展已更新或重载，请刷新当前页面后重试'
+          : rawMsg || '扩展后台连接异常，请刷新页面后重试';
+        cb && cb({ ok: false, transportError: true, error: friendlyMsg });
       }
     }
 
@@ -382,6 +408,7 @@
 
       if (diff.ttsEngine !== undefined) {
         directEdgeOfflineUntil = 0;
+        directEdgeConsecutiveFailures = 0;
       }
 
       if (
@@ -636,6 +663,7 @@
         }
 
         reqSeq = ++summaryRequestSeq;
+        disconnectActiveLlmPort();
         edgePlayer.stop();
         safeSendMessage({ type: MSG.STOP_SPEAK });
         highlighter.clear();
@@ -672,6 +700,227 @@
         }
       } finally {
         isStarting = false;
+      }
+
+      // Progressive SSE streaming path via MV3 Port when runtime.connect is available
+      if (chromeApi.runtime && typeof chromeApi.runtime.connect === 'function') {
+        const cleanStreamSnippet = (raw) =>
+          String(raw || '')
+            .replace(/```[\s\S]*?```/g, ' ')
+            .replace(/```[\s\S]*$/g, ' ')
+            .replace(/`([^`]+)`/g, '$1')
+            .replace(/^#{1,6}\s+/gm, '')
+            .replace(/\*\*([^*]+)\*\*/g, '$1')
+            .replace(/__([^_]+)__/g, '$1')
+            .replace(/^\s*[-*•]\s+/gm, '')
+            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+            .replace(/https?:\/\/\S+/gi, ' ')
+            .replace(/[ \t]+/g, ' ')
+            .replace(/\n{2,}/g, '\n')
+            .trim();
+
+        await new Promise((resolve) => {
+          let settled = false;
+          const finishPort = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+
+          let port;
+          try {
+            port = chromeApi.runtime.connect({ name: 'cr-llm-stream' });
+          } catch {
+            finishPort();
+            return;
+          }
+
+          activeLlmPort = port;
+          isLlmStreaming = true;
+          awaitingStreamMore = false;
+          let rawStreamText = '';
+          let emittedCount = 0;
+          let cardOpened = false;
+
+          const flushReadySentences = (isFinal, modelName = '') => {
+            if (reqSeq !== summaryRequestSeq) return;
+            const cleaned = cleanStreamSnippet(rawStreamText);
+            if (!cleaned) return;
+            const allSentences = splitSummaryToSentences(cleaned);
+            if (allSentences.length === 0) return;
+
+            const endsWithStrongStop = /[。！？；!?\n]$/.test(cleaned);
+            const ready = isFinal || endsWithStrongStop ? allSentences : allSentences.slice(0, -1);
+            const pendingSentence = !isFinal && !endsWithStrongStop ? allSentences[allSentences.length - 1] : null;
+
+            if (ready.length > emittedCount) {
+              const newlyReady = ready.slice(emittedCount);
+              if (!cardOpened) {
+                cardOpened = true;
+                state = {
+                  status: 'playing',
+                  mode: 'summary',
+                  finished: false,
+                  sentences: newlyReady.slice(),
+                  segments: [],
+                  skippedStats: null,
+                  initialSelectionCount: newlyReady.length,
+                  noMoreFollowing: true,
+                  currentIndex: 0,
+                  utteranceId: null
+                };
+                fallbackNoticeShown = false;
+                const titleText = modelName
+                  ? `AI ${scopeLabel} · ${modelName}`
+                  : `AI ${scopeLabel} · 生成中...`;
+                if (typeof ui.showSummaryContent === 'function') {
+                  ui.showSummaryContent({
+                    title: titleText,
+                    sentences: newlyReady,
+                    activeIndex: 0
+                  });
+                }
+                emittedCount = ready.length;
+                speakCurrentSentence({ forceScroll: false });
+              } else {
+                const prevLen = state.sentences.length;
+                state.sentences.push(...newlyReady);
+                state.initialSelectionCount = state.sentences.length;
+                if (typeof ui.appendSummarySentences === 'function') {
+                  ui.appendSummarySentences(newlyReady, prevLen);
+                }
+                ui.updatePlaybackState({
+                  isPlaying: state.status === 'playing',
+                  currentIndex: state.currentIndex,
+                  total: state.sentences.length,
+                  skippedStats: state.skippedStats
+                });
+                emittedCount = ready.length;
+                if (awaitingStreamMore) {
+                  awaitingStreamMore = false;
+                  if (state.status === 'playing') {
+                    speakCurrentSentence({ forceScroll: false });
+                  }
+                }
+              }
+            } else if (!cardOpened && pendingSentence) {
+              // Show live typewriter preview right away before first sentence finishes
+              if (typeof ui.showSummaryContent === 'function' && !previewCardShown) {
+                previewCardShown = true;
+                ui.showSummaryContent({
+                  title: `AI ${scopeLabel} · 生成中...`,
+                  sentences: [],
+                  activeIndex: 0
+                });
+              }
+            }
+
+            if (typeof ui.updateSummaryStreamingPreview === 'function') {
+              ui.updateSummaryStreamingPreview(pendingSentence ? pendingSentence.text : '');
+            }
+          };
+
+          let previewCardShown = false;
+
+          port.onMessage.addListener((msg) => {
+            if (!msg || reqSeq !== summaryRequestSeq) return;
+            if (msg.type === 'thinking') {
+              if (!cardOpened && !previewCardShown && typeof ui.showSummaryLoading === 'function') {
+                ui.showSummaryLoading(`AI 正在深度思考${scopeLabel}...`);
+              }
+            } else if (msg.type === 'delta' && typeof msg.delta === 'string') {
+              rawStreamText += msg.delta;
+              flushReadySentences(false);
+            } else if (msg.type === 'done') {
+              isLlmStreaming = false;
+              if (activeLlmPort === port) activeLlmPort = null;
+              try {
+                port.disconnect();
+              } catch {
+                // ignore
+              }
+              const finalText = msg.translation || msg.summary || rawStreamText;
+              if (finalText) rawStreamText = finalText;
+              flushReadySentences(true, msg.model || '');
+              if (typeof ui.updateSummaryStreamingPreview === 'function') {
+                ui.updateSummaryStreamingPreview('');
+              }
+
+              if (!cardOpened) {
+                state.status = 'idle';
+                if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+                ui.hidePlayer();
+                ui.showToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
+                finishPort();
+                return;
+              }
+              const modelSuffix = msg.model ? ` · ${msg.model}` : '';
+              if (typeof ui.updateSummaryTitle === 'function') {
+                ui.updateSummaryTitle(`AI ${scopeLabel}${modelSuffix}`);
+              }
+              if (msg.truncated) {
+                ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
+              }
+              if (awaitingStreamMore) {
+                awaitingStreamMore = false;
+                finishReading();
+              }
+              finishPort();
+            } else if (msg.type === 'error') {
+              isLlmStreaming = false;
+              awaitingStreamMore = false;
+              if (activeLlmPort === port) activeLlmPort = null;
+              try {
+                port.disconnect();
+              } catch {
+                // ignore
+              }
+              if (!cardOpened) {
+                state.status = 'idle';
+                if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+                ui.hidePlayer();
+              } else {
+                finishReading();
+              }
+              ui.showToast(
+                msg.error || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
+                4000
+              );
+              finishPort();
+            }
+          });
+
+          port.onDisconnect.addListener(() => {
+            const wasStreaming = isLlmStreaming;
+            isLlmStreaming = false;
+            if (activeLlmPort === port) activeLlmPort = null;
+            if (wasStreaming && reqSeq === summaryRequestSeq && !settled) {
+              if (!cardOpened) {
+                state.status = 'idle';
+                if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+                ui.hidePlayer();
+                ui.showToast('扩展后台连接已断开，请刷新页面后重试', 3600);
+              } else if (awaitingStreamMore) {
+                awaitingStreamMore = false;
+                finishReading();
+              }
+            }
+            finishPort();
+          });
+
+          try {
+            port.postMessage({
+              task: isTranslate ? 'translate' : 'summary',
+              text: sourceText,
+              title: pageTitle,
+              scope
+            });
+          } catch {
+            disconnectActiveLlmPort();
+            finishPort();
+          }
+        });
+        return;
       }
 
       const resp = await new Promise((resolve) => {
@@ -730,6 +979,9 @@
           sentences: summarySentences,
           activeIndex: 0
         });
+      }
+      if (resp.truncated) {
+        ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
       }
       speakCurrentSentence({ forceScroll: false });
     }
@@ -881,11 +1133,13 @@
 
     function advanceToNextSentence() {
       state.currentIndex += 1;
-      if (state.currentIndex >= state.sentences.length && settings.continueReading) {
+      if (state.currentIndex >= state.sentences.length && settings.continueReading && state.mode !== 'summary') {
         tryAppendFollowingContent();
       }
       if (state.currentIndex < state.sentences.length) {
         speakCurrentSentence({ forceScroll: false });
+      } else if (state.mode === 'summary' && isLlmStreaming) {
+        awaitingStreamMore = true;
       } else {
         finishReading();
       }
@@ -917,10 +1171,12 @@
       edgePlayer.speak(speakText, edgeOpts, {
         onWord: (charIndex, length) => {
           if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+          directEdgeConsecutiveFailures = 0;
           highlightWordAt(sentence, charIndex, length);
         },
         onEnd: () => {
           if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+          directEdgeConsecutiveFailures = 0;
           advanceToNextSentence();
         },
         onError: (err) => {
@@ -931,7 +1187,10 @@
             err && err.closeCode ? `${baseErrTag} closeCode=${err.closeCode}` : baseErrTag;
 
           if (!(err && err.offline === false)) {
-            directEdgeOfflineUntil = now() + edgeOfflineCooldownMs;
+            directEdgeConsecutiveFailures += 1;
+            const backoffMult =
+              directEdgeConsecutiveFailures <= 1 ? 1 : directEdgeConsecutiveFailures === 2 ? 4 : 20;
+            directEdgeOfflineUntil = now() + edgeOfflineCooldownMs * backoffMult;
           }
 
           if (typeof console !== 'undefined' && typeof console.debug === 'function') {
@@ -1072,6 +1331,7 @@
 
     function resetPlaybackState() {
       summaryRequestSeq += 1;
+      disconnectActiveLlmPort();
       state.status = 'idle';
       state.mode = 'read';
       state.finished = false;
@@ -1338,29 +1598,6 @@
       (e) => {
         if (e.key === 'Escape' && state.status !== 'idle') {
           stopReading();
-          return;
-        }
-
-        // Control + S: start reading when text is selected (ignore inside real visible form inputs)
-        if (
-          e.ctrlKey &&
-          !e.metaKey &&
-          !e.altKey &&
-          !e.shiftKey &&
-          (e.key === 's' || e.key === 'S' || e.code === 'KeyS')
-        ) {
-          if (isVisibleFormInput(doc.activeElement)) return;
-
-          const sel = win.getSelection();
-          const hasNative = Boolean(sel && !sel.isCollapsed && sel.toString().trim());
-          const hasCustom = Boolean(findCustomSelectionRect());
-
-          if (hasNative || hasCustom || isRichDocSite()) {
-            e.preventDefault();
-            e.stopPropagation();
-            edgePlayer.unlock(settings.volume);
-            startReadingCurrentSelection({ allowClipboardFallback: true });
-          }
         }
       },
       true

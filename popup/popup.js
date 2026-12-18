@@ -23,6 +23,8 @@
     } = defaults;
     const apiKeyStorageKey =
       (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
+    const apiKeysMapKey =
+      (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEYS_BY_PROVIDER) || 'cr_llm_api_keys';
     const llmMaxTokensLimit = (defaults && defaults.LLM_MAX_TOKENS_LIMIT) || 8192;
 
     const els = {
@@ -34,6 +36,7 @@
       actionError: doc.getElementById('action-error'),
       engineSelect: doc.getElementById('engine-select'),
       edgeStatus: doc.getElementById('edge-status'),
+      edgeTestBtn: doc.getElementById('btn-test-edge'),
       privacyHint: doc.getElementById('privacy-hint'),
       voiceSelect: doc.getElementById('voice-select'),
       rateRange: doc.getElementById('rate-range'),
@@ -44,6 +47,9 @@
       llmBaseUrl: doc.getElementById('llm-base-url'),
       llmApiKey: doc.getElementById('llm-api-key'),
       llmModel: doc.getElementById('llm-model'),
+      llmPresets: doc.getElementById('llm-presets'),
+      llmTestBtn: doc.getElementById('btn-test-llm'),
+      llmTestStatus: doc.getElementById('llm-test-status'),
       llmTemp: doc.getElementById('llm-temp'),
       llmMaxTokens: doc.getElementById('llm-max-tokens'),
       llmPrompt: doc.getElementById('llm-prompt'),
@@ -88,29 +94,6 @@
       currentSettings = { ...currentSettings, ...patch };
       try {
         const res = chromeApi.storage.sync.set(patch);
-        if (res && typeof res.then === 'function') {
-          return res.then(
-            () => {
-              clearActionError();
-            },
-            (err) => {
-              handleStorageError(err);
-            }
-          );
-        }
-        clearActionError();
-        return Promise.resolve();
-      } catch (err) {
-        handleStorageError(err);
-        return Promise.resolve();
-      }
-    }
-
-    function saveLocalApiKey(val) {
-      const localStore = chromeApi.storage && chromeApi.storage.local;
-      if (!localStore || typeof localStore.set !== 'function') return Promise.resolve();
-      try {
-        const res = localStore.set({ [apiKeyStorageKey]: val });
         if (res && typeof res.then === 'function') {
           return res.then(
             () => {
@@ -246,8 +229,10 @@
       if (!isEdgeEngine(currentSettings.ttsEngine)) {
         els.edgeStatus.textContent = '纯离线模式';
         els.edgeStatus.className = 'status-badge';
+        if (els.edgeTestBtn) els.edgeTestBtn.style.display = 'none';
         return;
       }
+      if (els.edgeTestBtn) els.edgeTestBtn.style.display = '';
       if (nav && nav.onLine === false) {
         els.edgeStatus.textContent = '● 网络离线（将回退系统语音）';
         els.edgeStatus.className = 'status-badge offline';
@@ -268,6 +253,44 @@
           }
         }
       );
+    }
+
+    async function probeEdgeConnection() {
+      if (!isEdgeEngine(currentSettings.ttsEngine)) return;
+      const edgeDirectApi =
+        deps.edgeDirect || (typeof globalScope !== 'undefined' && globalScope.ChromeReaderEdgeDirect);
+      if (!edgeDirectApi || typeof edgeDirectApi.createDirectEdgeClient !== 'function') {
+        checkEdgeHealth();
+        return;
+      }
+      if (els.edgeTestBtn) els.edgeTestBtn.disabled = true;
+      els.edgeStatus.textContent = '探测握手...';
+      els.edgeStatus.className = 'status-badge';
+      const client = edgeDirectApi.createDirectEdgeClient({ chromeApi });
+      try {
+        const res = await client.probeConnection({ timeoutMs: 6000 });
+        if (!isEdgeEngine(currentSettings.ttsEngine)) return;
+        if (res && res.ok) {
+          const ms = typeof res.latencyMs === 'number' ? ` (${res.latencyMs}ms)` : '';
+          els.edgeStatus.textContent = `● 直连已连通${ms}`;
+          els.edgeStatus.className = 'status-badge online';
+        } else {
+          els.edgeStatus.textContent = '● 握手失败（将回退系统语音）';
+          els.edgeStatus.className = 'status-badge offline';
+        }
+      } catch {
+        els.edgeStatus.textContent = '● 握手失败（将回退系统语音）';
+        els.edgeStatus.className = 'status-badge offline';
+      } finally {
+        if (typeof client.dispose === 'function') client.dispose();
+        if (els.edgeTestBtn) els.edgeTestBtn.disabled = false;
+      }
+    }
+
+    if (els.edgeTestBtn) {
+      els.edgeTestBtn.addEventListener('click', () => {
+        probeEdgeConnection();
+      });
     }
 
     function loadVoices() {
@@ -453,8 +476,86 @@
       });
     };
 
-    bindTextSetting(els.llmBaseUrl, 'llmBaseUrl');
-    bindTextSetting(els.llmModel, 'llmModel');
+    const llmProviderPresets =
+      Array.isArray(defaults && defaults.LLM_PROVIDER_PRESETS) && defaults.LLM_PROVIDER_PRESETS.length > 0
+        ? defaults.LLM_PROVIDER_PRESETS
+        : [];
+    let llmProfiles = {};
+    let localApiKeysByProvider = {};
+    let activeProviderId = 'openai';
+
+    function normalizeBaseUrl(url) {
+      return String(url || '').trim().replace(/\/+$/, '');
+    }
+
+    function detectProviderId(baseUrl) {
+      const normalized = normalizeBaseUrl(baseUrl);
+      const matched = llmProviderPresets.find(
+        (p) => p.baseUrl && normalizeBaseUrl(p.baseUrl) === normalized
+      );
+      return matched ? matched.id : 'custom';
+    }
+
+    function saveLocalApiKeyState(activeKey) {
+      localApiKeysByProvider = { ...localApiKeysByProvider, [activeProviderId]: activeKey };
+      const localStore = chromeApi.storage && chromeApi.storage.local;
+      if (!localStore || typeof localStore.set !== 'function') return Promise.resolve();
+      try {
+        const res = localStore.set({
+          [apiKeyStorageKey]: activeKey,
+          [apiKeysMapKey]: localApiKeysByProvider
+        });
+        if (res && typeof res.then === 'function') {
+          return res.catch((err) => handleStorageError(err));
+        }
+      } catch (err) {
+        handleStorageError(err);
+      }
+      return Promise.resolve();
+    }
+
+    function buildProfilePatch(extraPatch) {
+      const nextBaseUrl =
+        extraPatch.llmBaseUrl !== undefined
+          ? extraPatch.llmBaseUrl
+          : els.llmBaseUrl
+            ? els.llmBaseUrl.value.trim()
+            : currentSettings.llmBaseUrl || '';
+      const nextModel =
+        extraPatch.llmModel !== undefined
+          ? extraPatch.llmModel
+          : els.llmModel
+            ? els.llmModel.value.trim()
+            : currentSettings.llmModel || '';
+      llmProfiles = {
+        ...llmProfiles,
+        [activeProviderId]: { baseUrl: nextBaseUrl, model: nextModel }
+      };
+      return { ...extraPatch, llmProfiles };
+    }
+
+    if (els.llmBaseUrl) {
+      els.llmBaseUrl.addEventListener('input', () => {
+        const val = els.llmBaseUrl.value.trim();
+        savePatchDebounced('llmBaseUrl', buildProfilePatch({ llmBaseUrl: val }));
+      });
+      els.llmBaseUrl.addEventListener('change', () => {
+        const val = els.llmBaseUrl.value.trim();
+        savePatchImmediate('llmBaseUrl', buildProfilePatch({ llmBaseUrl: val }));
+      });
+    }
+
+    if (els.llmModel) {
+      els.llmModel.addEventListener('input', () => {
+        const val = els.llmModel.value.trim();
+        savePatchDebounced('llmModel', buildProfilePatch({ llmModel: val }));
+      });
+      els.llmModel.addEventListener('change', () => {
+        const val = els.llmModel.value.trim();
+        savePatchImmediate('llmModel', buildProfilePatch({ llmModel: val }));
+      });
+    }
+
     bindTextSetting(els.llmPrompt, 'llmSystemPrompt', (v) => v);
     bindTextSetting(els.llmTranslatePrompt, 'llmTranslatePrompt', (v) => v);
     bindTextSetting(
@@ -479,7 +580,7 @@
     if (els.llmApiKey) {
       els.llmApiKey.addEventListener('input', () => {
         const val = els.llmApiKey.value.trim();
-        scheduleDebouncedSave('llmApiKey', () => saveLocalApiKey(val));
+        scheduleDebouncedSave('llmApiKey', () => saveLocalApiKeyState(val));
       });
       els.llmApiKey.addEventListener('change', () => {
         const existing = debounceTimers.get('llmApiKey');
@@ -487,7 +588,111 @@
           clearTimeout(existing.timer);
           debounceTimers.delete('llmApiKey');
         }
-        saveLocalApiKey(els.llmApiKey.value.trim());
+        saveLocalApiKeyState(els.llmApiKey.value.trim());
+      });
+    }
+
+    function captureCurrentProfile() {
+      const curBaseUrl = els.llmBaseUrl ? els.llmBaseUrl.value.trim() : currentSettings.llmBaseUrl || '';
+      const curModel = els.llmModel ? els.llmModel.value.trim() : currentSettings.llmModel || '';
+      const curApiKey = els.llmApiKey ? els.llmApiKey.value.trim() : '';
+      llmProfiles = {
+        ...llmProfiles,
+        [activeProviderId]: { baseUrl: curBaseUrl, model: curModel }
+      };
+      localApiKeysByProvider = {
+        ...localApiKeysByProvider,
+        [activeProviderId]: curApiKey
+      };
+    }
+
+    function switchProvider(targetId, presetDefaults) {
+      captureCurrentProfile();
+      activeProviderId = targetId;
+      const saved = llmProfiles[targetId];
+      const nextBaseUrl =
+        saved && typeof saved.baseUrl === 'string' && saved.baseUrl.trim()
+          ? saved.baseUrl
+          : (presetDefaults && presetDefaults.baseUrl) || '';
+      const nextModel =
+        saved && typeof saved.model === 'string' && saved.model.trim()
+          ? saved.model
+          : (presetDefaults && presetDefaults.model) || '';
+      const nextApiKey =
+        typeof localApiKeysByProvider[targetId] === 'string'
+          ? localApiKeysByProvider[targetId]
+          : '';
+
+      if (els.llmBaseUrl) els.llmBaseUrl.value = nextBaseUrl;
+      if (els.llmModel) els.llmModel.value = nextModel;
+      if (els.llmApiKey) els.llmApiKey.value = nextApiKey;
+
+      llmProfiles = {
+        ...llmProfiles,
+        [targetId]: { baseUrl: nextBaseUrl, model: nextModel }
+      };
+      savePatchImmediate('llmBaseUrl', {
+        llmBaseUrl: nextBaseUrl,
+        llmModel: nextModel,
+        llmProfiles
+      });
+      saveLocalApiKeyState(nextApiKey);
+      renderLlmPresets(nextBaseUrl);
+      if (els.llmTestStatus) {
+        els.llmTestStatus.textContent = '';
+        els.llmTestStatus.className = 'test-status';
+      }
+    }
+
+    function renderLlmPresets() {
+      if (!els.llmPresets || llmProviderPresets.length === 0) return;
+      els.llmPresets.textContent = '';
+      for (const preset of llmProviderPresets) {
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        const isActive = activeProviderId === preset.id;
+        btn.className = `preset-btn${isActive ? ' active' : ''}`;
+        btn.textContent = preset.label;
+        btn.addEventListener('click', () => {
+          if (activeProviderId === preset.id) return;
+          switchProvider(preset.id, preset);
+        });
+        els.llmPresets.appendChild(btn);
+      }
+    }
+
+    async function testLlmConnection() {
+      if (!els.llmTestBtn || !els.llmTestStatus) return;
+      els.llmTestBtn.disabled = true;
+      els.llmTestStatus.className = 'test-status';
+      els.llmTestStatus.textContent = '测试中...';
+      try {
+        await flushPendingSaves();
+        const resp = await new Promise((resolve) => {
+          chromeApi.runtime.sendMessage({ type: MSG.TEST_LLM_CONNECTION }, (r) => {
+            if (chromeApi.runtime && chromeApi.runtime.lastError) {
+              resolve({ ok: false, error: chromeApi.runtime.lastError.message || '后台无响应' });
+              return;
+            }
+            resolve(r);
+          });
+        });
+        if (resp && resp.ok) {
+          els.llmTestStatus.className = 'test-status ok';
+          const ms = typeof resp.latencyMs === 'number' ? ` (${resp.latencyMs}ms)` : '';
+          els.llmTestStatus.textContent = `● 连接成功${ms}`;
+        } else {
+          els.llmTestStatus.className = 'test-status error';
+          els.llmTestStatus.textContent = (resp && resp.error) || '连接失败，请检查配置';
+        }
+      } finally {
+        els.llmTestBtn.disabled = false;
+      }
+    }
+
+    if (els.llmTestBtn) {
+      els.llmTestBtn.addEventListener('click', () => {
+        testLlmConnection();
       });
     }
 
@@ -501,15 +706,33 @@
     chromeApi.storage.sync.get(DEFAULT_SETTINGS, (stored) => {
       currentSettings = { ...DEFAULT_SETTINGS, ...(stored || {}) };
       currentSettings.ttsEngine = normalizeEngine(currentSettings.ttsEngine);
+      llmProfiles =
+        currentSettings.llmProfiles && typeof currentSettings.llmProfiles === 'object'
+          ? { ...currentSettings.llmProfiles }
+          : {};
+      activeProviderId = detectProviderId(currentSettings.llmBaseUrl);
+      if (!llmProfiles[activeProviderId]) {
+        llmProfiles[activeProviderId] = {
+          baseUrl: currentSettings.llmBaseUrl || '',
+          model: currentSettings.llmModel || ''
+        };
+      }
       syncUI(currentSettings);
+      renderLlmPresets();
       loadVoices();
     });
 
     const localStore = chromeApi.storage && chromeApi.storage.local;
     if (els.llmApiKey && localStore && typeof localStore.get === 'function') {
-      localStore.get({ [apiKeyStorageKey]: '' }, (res) => {
+      localStore.get({ [apiKeyStorageKey]: '', [apiKeysMapKey]: {} }, (res) => {
+        if (res && res[apiKeysMapKey] && typeof res[apiKeysMapKey] === 'object') {
+          localApiKeysByProvider = { ...res[apiKeysMapKey] };
+        }
         if (res && typeof res[apiKeyStorageKey] === 'string') {
           els.llmApiKey.value = res[apiKeyStorageKey];
+          if (localApiKeysByProvider[activeProviderId] === undefined && res[apiKeyStorageKey]) {
+            localApiKeysByProvider[activeProviderId] = res[apiKeyStorageKey];
+          }
         }
       });
     }
@@ -519,8 +742,11 @@
       renderThemes,
       renderVoiceOptions,
       checkEdgeHealth,
+      probeEdgeConnection,
       loadVoices,
-      flushPendingSaves
+      flushPendingSaves,
+      renderLlmPresets,
+      testLlmConnection
     };
   }
 

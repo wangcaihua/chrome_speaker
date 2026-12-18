@@ -59,20 +59,5 @@
       "all_frames": true,
       "run_at": "document_idle"
     }
-  ],
-  "commands": {
-    "read-selection": {
-      "suggested_key": {
-        "default": "Alt+R",
-        "mac": "MacCtrl+S"
-      },
-      "description": "朗读当前选中的文本"
-    },
-    "toggle-pause": {
-      "suggested_key": {
-        "default": "Alt+P"
-      },
-      "description": "暂停或继续朗读"
-    }
-  }
+  ]
 }

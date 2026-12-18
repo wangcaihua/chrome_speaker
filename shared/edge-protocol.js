@@ -449,6 +449,14 @@
     return parts;
   }
 
+  function buildEdgeWsUrl(clockSkewSeconds = 0) {
+    return (
+      `${EDGE_WS_URL}&ConnectionId=${randomHexUpper(16).toLowerCase()}` +
+      `&Sec-MS-GEC=${generateSecMsGecV2(undefined, clockSkewSeconds)}` +
+      `&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`
+    );
+  }
+
   const exportsObj = {
     TRUSTED_CLIENT_TOKEN,
     EDGE_VERSION,
@@ -459,6 +467,7 @@
     EDGE_CLOCK_URL,
     DNR_RULE_ID,
     VOICE_NAME_RE,
+    buildEdgeWsUrl,
     sha256Digest,
     cs64Digest,
     generateSecMsGecV2,

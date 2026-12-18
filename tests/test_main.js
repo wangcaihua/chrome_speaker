@@ -145,6 +145,9 @@ function createHarness(overrides = {}) {
     showToast: [],
     showSummaryLoading: [],
     showSummaryContent: [],
+    appendSummarySentences: [],
+    updateSummaryTitle: [],
+    updateSummaryStreamingPreview: [],
     updateSummaryActiveSentence: [],
     hideSummaryCard: 0,
     dispose: 0
@@ -186,6 +189,15 @@ function createHarness(overrides = {}) {
     }
     showSummaryContent(payload) {
       uiCalls.showSummaryContent.push(payload);
+    }
+    appendSummarySentences(sentences, startIndex) {
+      uiCalls.appendSummarySentences.push({ sentences, startIndex });
+    }
+    updateSummaryTitle(title) {
+      uiCalls.updateSummaryTitle.push(title);
+    }
+    updateSummaryStreamingPreview(text) {
+      uiCalls.updateSummaryStreamingPreview.push(text);
     }
     updateSummaryActiveSentence(idx) {
       uiCalls.updateSummaryActiveSentence.push(idx);
@@ -895,7 +907,7 @@ test('full interaction coverage: continueReading append/truncate, TTS events, sh
   h.mockWindow.dispatch('mousedown', { target: { id: 'page' } });
   assert.equal(h.uiCalls.hideSelectionButton, prevHide + 1);
 
-  // Control+S starts reading, Escape stops reading
+  // Control+S is NOT intercepted (shortcuts removed), while Escape still stops reading
   h.advanceTime(500);
   let prevented = false;
   h.mockWindow.dispatch('keydown', {
@@ -907,7 +919,9 @@ test('full interaction coverage: continueReading append/truncate, TTS events, sh
     stopPropagation: () => {}
   });
   await Promise.resolve();
-  assert.equal(prevented, true);
+  assert.equal(prevented, false);
+
+  await h.controller.startReadingCurrentSelection();
   assert.equal(h.controller.getState().status, 'playing');
 
   h.mockWindow.dispatch('keydown', { key: 'Escape' });
@@ -2006,4 +2020,156 @@ test('P1-5: splitter integration, all 4 AI runtime messages, and summary UI call
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(h.controller.getState().sentences.length, 2);
   assert.equal(h.controller.getState().sentences[0].text, '第一句译文。');
+});
+
+test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on first sentence, resumes after awaitingStreamMore, and shows truncation toast', async () => {
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct' },
+    extractFullPageText: () => ({ text: 'English source paragraph.', title: 'Streaming Test' })
+  });
+
+  let portMsgCb = null;
+  let portDisconnected = false;
+  h.mockChrome.runtime.connect = ({ name }) => {
+    assert.equal(name, 'cr-llm-stream');
+    return {
+      onMessage: { addListener: (fn) => { portMsgCb = fn; } },
+      onDisconnect: { addListener: () => {} },
+      postMessage: () => {},
+      disconnect: () => { portDisconnected = true; }
+    };
+  };
+
+  const runPromise = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.controller.getState().status, 'loading');
+
+  // Thinking event updates loading status before first token
+  portMsgCb({ type: 'thinking' });
+  assert.match(h.uiCalls.showSummaryLoading.at(-1), /深度思考/);
+
+  // Partial delta before first sentence ends triggers live typewriter preview immediately
+  portMsgCb({ type: 'delta', delta: '第一句' });
+  assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '第一句');
+
+  // Finishing first sentence graduates to sentence 0 and starts speaking immediately!
+  portMsgCb({ type: 'delta', delta: '译文。' });
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.controller.getState().sentences.length, 1);
+  assert.equal(h.edgeCalls.speak.length, 1);
+  assert.equal(h.edgeCalls.speak[0].text, '第一句译文。');
+  assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '');
+
+  // Sentence 0 finishes while LLM is still streaming -> enters awaitingStreamMore (does NOT finishReading)
+  h.edgeCalls.speak[0].cbs.onEnd();
+  assert.equal(h.controller.getState().finished, false);
+
+  // Second sentence arrives -> automatically resumes speaking sentence 1!
+  portMsgCb({ type: 'delta', delta: '\n第二句译文。' });
+  assert.equal(h.controller.getState().sentences.length, 2);
+  assert.equal(h.edgeCalls.speak.length, 2);
+  assert.equal(h.edgeCalls.speak[1].text, '第二句译文。');
+
+  // Stream completes with truncated: true -> shows truncation toast
+  portMsgCb({ type: 'done', translation: '第一句译文。\n第二句译文。', model: 'deepseek-chat', truncated: true });
+  await runPromise;
+  assert.equal(portDisconnected, true);
+  assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('Max Tokens')));
+
+  // Stream error before first sentence hides player & shows toast
+  let errMsgCb = null;
+  let discCb = null;
+  h.mockChrome.runtime.connect = () => ({
+    onMessage: { addListener: (fn) => { errMsgCb = fn; } },
+    onDisconnect: { addListener: (fn) => { discCb = fn; } },
+    postMessage: () => {},
+    disconnect: () => {}
+  });
+  const errRun = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  errMsgCb({ type: 'error', error: '模型接口报错（HTTP 500）' });
+  await errRun;
+  assert.equal(h.controller.getState().status, 'idle');
+  assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('HTTP 500')));
+
+  // Unexpected port disconnect before first sentence resets idle and shows reconnect toast
+  const discRun = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  discCb();
+  await discRun;
+  assert.equal(h.controller.getState().status, 'idle');
+  assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('连接已断开')));
+
+  // Verify appendSummarySentences & updateSummaryTitle were invoked
+  assert.equal(h.uiCalls.appendSummarySentences.length, 1);
+  assert.equal(h.uiCalls.updateSummaryTitle.at(-1), 'AI 全文译读 · deepseek-chat');
+
+  // Empty done (!cardOpened) -> resets idle & shows empty toast
+  const emptyDoneRun = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  errMsgCb({ type: 'done', translation: '', summary: '' });
+  await emptyDoneRun;
+  assert.equal(h.controller.getState().status, 'idle');
+  assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('未返回有效译文')));
+
+  // Mid-stream stopReading() disconnects active port cleanly
+  let midStreamDisc = false;
+  h.mockChrome.runtime.connect = () => ({
+    onMessage: { addListener: (fn) => { errMsgCb = fn; } },
+    onDisconnect: { addListener: (fn) => { discCb = fn; } },
+    postMessage: () => {},
+    disconnect: () => { midStreamDisc = true; }
+  });
+  const stopRun = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  errMsgCb({ type: 'delta', delta: '流式第一句。' });
+  h.controller.stopReading();
+  assert.equal(midStreamDisc, true);
+  assert.equal(h.controller.getState().status, 'idle');
+  discCb();
+  await stopRun;
+
+  // done arriving while awaitingStreamMore finishes reading cleanly
+  const waitDoneRun = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  errMsgCb({ type: 'delta', delta: '唯一一句。' });
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().finished, false);
+  errMsgCb({ type: 'done', translation: '唯一一句。', model: 'deepseek-chat', truncated: false });
+  await waitDoneRun;
+  assert.equal(h.controller.getState().finished, true);
+
+  // Mid-stream error after cardOpened finishes reading & shows toast
+  const midErrRun = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  errMsgCb({ type: 'delta', delta: '半途一句。' });
+  errMsgCb({ type: 'error', error: '中途断流' });
+  await midErrRun;
+  assert.equal(h.controller.getState().finished, true);
+  assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('中途断流')));
+
+  // Mid-stream disconnect while cardOpened && awaitingStreamMore finishes reading
+  const midDiscRun = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  errMsgCb({ type: 'delta', delta: '断连前一句。' });
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  discCb();
+  await midDiscRun;
+  assert.equal(h.controller.getState().finished, true);
+
+  // Non-streaming fallback with resp.truncated === true shows Max Tokens toast
+  delete h.mockChrome.runtime.connect;
+  const hNonStream = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct' },
+    extractFullPageText: () => ({ text: 'Fallback text.', title: 'Fallback' }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+        cb({ ok: true, summary: '非流式摘要。', model: 'gpt-4o-mini', truncated: true });
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+  await hNonStream.controller.startSummaryReading({ scope: 'page' });
+  assert.ok(hNonStream.uiCalls.showToast.some((t) => String(t.text).includes('Max Tokens')));
 });

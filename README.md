@@ -1,27 +1,29 @@
 # Chrome Reader（Chrome Speaker）
 
-一款**纯前端、零外部依赖**的 Chrome Manifest V3 智能网页朗读插件，内置**微软 Edge Neural 流式中文语音**（晓晓、云希等 16 款自然人声）与系统原生离线语音双引擎，专为长文、技术博客、论文以及飞书文档/Notion 等富文本阅读场景优化。
+一款**纯前端、零外部依赖**的 Chrome Manifest V3 智能网页朗读与 AI 听读插件，内置**微软 Edge Neural 流式中文语音**（晓晓、云希等 16 款自然人声）、系统离线语音兜底，以及基于 OpenAI 兼容接口的 **「AI 说重点」** 与 **「AI 译读」** 功能，专为长文、技术博客、外文论文及飞书文档 / Notion 等富文本阅读场景优化。
 
 ---
 
 ## 核心特性
 
-- **多种触发方式**：选中任意文本后按 **`Control + S`**（macOS / 通用）或点击浮出的「朗读」按钮，也支持右键菜单与工具栏弹窗启动。
+- **多种无冲突触发方式**（不劫持系统/浏览器全局快捷键）：
+  - **划词浮钮**：选中网页或飞书文档文本后自动浮出「朗读」「说重点」（≥20 字）「译读」（自动识别外文）；
+  - **右键菜单**：在任意网页或飞书文档右键菜单「Chrome Reader - 智能网页朗读」子菜单中一键触发；
+  - **工具栏弹窗**：点击扩展图标一键发起「朗读选中」「全文说重点」「选中说重点」「全文译读」「选中译读」；
+  - 朗读或加载期间按 **`Esc`** 可随时停止并关闭悬浮控台。
 - **零依赖 · 插件内置 Edge Neural 流式语音（默认推荐）**：
   - 在 Chrome 扩展内通过 `declarativeNetRequest` + 纯 JS `Sec-MS-GEC v2` + 原生 `WebSocket` 直连微软 Edge Neural TTS，**无需安装 Python 或任何本地服务，装完插件开箱即用**。
-  - 内置 16 款精选 Neural 音色（晓晓、云希、云健、晓伊、晓辰、晓涵、云夏、台湾/粤语及多款英文自然人声）。
-  - **真流式边下边播（MSE）** + **提前 2 句预加载** + **本地 LRU 缓存**，长句首音极快、句间零停顿衔接。
-  - 内置**后台免 CORS 自动校时**与 **30 秒熔断保护**，网络离线或异常时自动无缝回退至系统纯离线语音（`chrome.tts`）。
-- **无侵入双层高亮**：基于 Chrome 原生 CSS Custom Highlight API（`::highlight`），**不修改原网页 DOM**，提供句子级底色 + 词级强调色双层同步高亮，并提供 4 套配色主题。
-- **视口自动居中**：朗读推进时平滑滚动网页或内部滚动容器，将当前朗读文字保持在浏览器显示区正中；检测到用户主动滚轮查看上下文时自动暂停居中 6 秒，绝不抢滚动条，点击「居中」可随时回到朗读处。
-- **智能跳过难读内容**：双层过滤（DOM 语义 + 文本正则），默认静默跳过并在控台统计：
-  - 代码块与复杂行内代码（保留 `React`、`Transformer` 等短术语）
-  - 数学公式（KaTeX / MathJax / MathML / 原始 LaTeX，同时保护 `\$100` 等价格不被误跳）
-  - 表格（`<table>` / `[role="table"]` / `[role="grid"]`）
-  - 图片与图表说明（`<figcaption>` / `<caption>` / 常见图注类名）
-  - 网址 URL、UUID、长哈希串及文献引用标注（`[1, 2]`）
-- **连读全文**：控台一键开启「连读」，读完选中内容后自动向后抓取正文（过滤导航/侧边栏/页脚及虚拟滚动新加载段落），无缝读到全文结束。
-- **深度适配富文本编辑器**：兼容飞书文档、Notion、语雀等（支持跨 Tab / 同 Tab 多 iframe 互斥、零宽字符剥离、DOM 重渲染自动重绑与剪贴板隐私保护）。
+  - **真流式边下边播（MSE）** + **提前 2 句预加载** + **本地 LRU 缓存**，自动去除文本中的下划线避免误读。
+  - 内置**后台免 CORS 自动校时**与**指数退避熔断保护**（30s → 2min → 10min），离线或异常时自动无缝回退至系统离线语音（`chrome.tts`）。
+- **AI「说重点」与「译读」（需配置大模型 API Key）**：
+  - **使用前提**：普通网页朗读（微软 Edge Neural / 系统语音）**无需 API Key，开箱即用**；如需使用 **「AI 说重点（Summary）」** 或 **「AI 译读」** 功能，**必须先在插件弹窗中配置 OpenAI 兼容的大模型 API Key**（如 OpenAI、DeepSeek、火山方舟、通义千问等；若使用本机 Ollama 则可留空免 Key）。
+  - **说重点**：对全文或所选文本提炼结构化简体中文音频简报（无论原文何种语言），自动分点排版并语音播报；
+  - **译读**：不做总结，忠实流畅地将外文全文或选段完整翻译为简体中文后直接朗读；
+  - **悬浮阅读卡片**：默认右下角、支持拖拽移动与顶部向上拉伸、默认黄金比例高度（`0.618` 视口高度）、逐句自动居中高亮、支持 **重听**、**从光标开始**、**复制**、**收起/展开**，读完后停留由用户手动关闭；
+  - **安全与稳定**：API Key 仅保存在本机 `chrome.storage.local`（绝不同步云端）、远程接口强制 `https://`（本地 Ollama 允许 `http://`）、内置 `429/5xx` 自动重试与推理模型 `temperature` 兼容降级、支持取消中止与弹窗内一键 **厂商预设 + 测试连接**。
+- **无侵入双层高亮与视口居中**：基于 Chrome 原生 CSS Custom Highlight API（`::highlight`），不破坏原网页 DOM；滚轮浏览时自动暂停居中 6 秒，绝不抢滚动条。
+- **智能跳过难读内容 & 连读全文**：自动跳过代码块、数学公式、表格、图注、URL/UUID/哈希串与文献引用标注；支持读完选区后自动连读后续正文直到全文结束。
+- **深度适配富文本编辑器**：兼容飞书文档、Notion、语雀等（跨 Tab / 多 iframe 互斥、零宽字符剥离、虚拟列表重定位与剪贴板隐私保护）。
 
 ---
 
@@ -41,13 +43,16 @@ cd chrome_speaker
 3. 点击 **加载已解压的扩展程序（Load unpacked）**，选择本项目根目录
 4. （可选）如需在本地 `file://` 页面试用，点击扩展「详细信息」开启 **允许访问文件网址**
 
-### 3. 开始使用（开箱即用）
+### 3. 开始使用
 
-1. 点开工具栏 **Chrome Reader** 图标，默认已选中 **「微软 Edge Neural · 插件内置直连（推荐）」**，顶部显示 **`● 插件内置直连就绪`**（弹窗修改为全局默认值）。
-2. 在任意网页、飞书文档或内置演示页 `demo/test-page.html` 中选中一段文字：
-   - 按 **`Control + S`** 或点击浮出的 **「朗读」** 按钮开始朗读；
-   - 按 **`Alt + P`** 暂停/继续，按 **`Esc`** 停止并关闭控台；
-   - 在底部悬浮控台可随时临时切换当前页音色/语速（不覆盖弹窗全局默认）、开启 **「连读」**、点击 **「居中」** 或调整 **「过滤」** 开关。
+1. **普通朗读（零配置开箱即用）**：
+   - 在任意网页、飞书文档或 `demo/test-page.html` 中选中文本，点击浮出的 **「朗读」** 按钮即可开始。
+   - 在右下角悬浮控台可随时切换当前页音色/语速、开启 **「连读」**、点击 **「居中」** 或调整 **「过滤」** 开关。
+2. **启用「AI 说重点（Summary）」与「AI 译读」（需配置大模型 API Key）**：
+   - > **注意**：普通朗读不需要 API Key；**仅在使用「说重点」和「译读」时需要配置大模型 API Key**（Key 仅保存在本机 `chrome.storage.local`，不会上传或同步到云端）。
+   - 点开工具栏 **Chrome Reader** 图标，在 **「AI 说重点 / 译读」** 卡片中点击一键预设（**OpenAI** / **DeepSeek** / **火山方舟** / **通义千问** / **Ollama** / **其它**）自动填充或自由填写 `API Base URL` 与 `Model`（各厂商配置与 Key 均独立保存，来回切换互不覆盖）；
+   - 填入对应 `API Key`（本地 Ollama 可留空），点击 **「测试连接」** 确认绿灯连通即可使用；
+   - 在「高级参数」折叠区中可自定义 `Temperature`、`Max Tokens`（最高 8192）以及「说重点」/「译读」专属提示词。
 
 ---
 
@@ -57,40 +62,49 @@ cd chrome_speaker
 chrome_speaker/
 ├── manifest.json                   # Chrome Manifest V3 配置（Chrome 116+）
 ├── rules.json                      # 静态 declarativeNetRequest 请求头规则
-├── background.js                   # Service Worker：跨 Tab/iframe 会话互斥、DNR 规则、后台校时与系统 TTS
+├── package.json                    # 零依赖脚本入口（test / test:coverage / pack）
+├── scripts/pack.sh                 # 白名单打包脚本（仅打包扩展运行时文件至 dist/）
+├── background.js                   # Service Worker：跨 Tab/iframe 互斥、LLM 代理与中止、SW 保活、校时与系统 TTS
 ├── edge-direct.js                  # 纯 JS Edge Neural TTS 直连客户端（流式/LRU 缓存/并发控制/重试）
 ├── shared/
-│   ├── defaults.js                 # 默认配置、16 款精选音色、高亮主题与消息常量
-│   └── edge-protocol.js            # Sec-MS-GEC v2 DRM、SSML 分片、二进制帧解析与词边界对齐
+│   ├── defaults.js                 # 默认配置、16 款精选音色、LLM 厂商预设与消息常量
+│   ├── edge-protocol.js            # Sec-MS-GEC v2 DRM、SSML 分片、二进制帧解析与词边界对齐
+│   └── llm-client.js               # OpenAI 兼容摘要/译读/连通性测试客户端（重试、降级与脱敏）
 ├── content/
 │   ├── skip-rules.js               # DOM 与文本双层智能跳过规则
-│   ├── splitter.js                 # 中英文智能分句器（兼容缩写/小数/长句断句）
-│   ├── extractor.js                # 选区提取、零宽字符处理、虚拟列表重定位与连读续取
+│   ├── splitter.js                 # 中英文智能分句器（兼容序号列表/缩写/小数/长句断句）
+│   ├── extractor.js                # 选区提取、全文提取、零宽字符处理与连读续取
 │   ├── highlighter.js              # CSS Custom Highlight 双层高亮与视口居中滚动
 │   ├── edge-player.js              # MSE 流式播放器、Web Audio 兜底与预取管理
-│   ├── ui.js                       # Shadow DOM 惰性挂载悬浮按钮与迷你控台
-│   └── main.js                     # 主控制器、富文本选区适配与自动降级熔断器
-├── popup/                          # 工具栏弹窗设置页（全局默认设置）
+│   ├── ui.js                       # Shadow DOM 悬浮胶囊、迷你控台与 AI 摘要/译读卡片
+│   └── main.js                     # 主控制器、富文本选区适配与指数退避降级熔断
+├── popup/                          # 工具栏弹窗设置页（厂商预设、连通性测试与全局默认设置）
 ├── demo/test-page.html             # 本地功能演示与测试页
 └── tests/                          # 单元测试与跨模块 E2E 测试套件
 ```
 
 ---
 
-## 本地测试与质量校验
+## 本地测试与打包分发
 
-项目自带完整的单元测试与跨模块 E2E 测试（基于 Node.js 20+ 内置 `node:test`，无需 `npm install`）：
+基于 Node.js 20+ 内置 `node:test`，**无需 `npm install`**：
 
 ```bash
-node --test --experimental-test-coverage tests/test_*.js
+# 运行全部单元测试与跨模块 E2E 测试
+npm test
+
+# 运行测试并输出覆盖率报告
+npm run test:coverage
+
+# 生成仅包含扩展运行时文件的干净发布包（dist/chrome-reader.zip，自动排除 tests/demo/.env）
+npm run pack
 ```
 
 ---
 
 ## 权限、隐私与常见问题
 
-- **为何 `manifest.json` 需要 `host_permissions: ["<all_urls>"]`**：插件在网页上下文通过 `declarativeNetRequest` 改写直连微软 Edge TTS 的 WebSocket 请求头；按 Chromium DNR 规范，修改由网页发起的请求头时扩展需同时拥有目标接口与页面发起源（initiator）的主机权限，规则本身已精确限定为仅匹配 `speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1`。
-- **云端 Edge TTS 隐私提示**：使用微软 Edge Neural 语音引擎时，仅会将当前选中/待朗读的文本发送至微软语音服务进行音频合成；如需朗读涉密或敏感内容，可在弹窗中切换为**纯离线系统语音（`chrome.tts`）**。
-- **国内网络能否直连**：`speech.platform.bing.com` 为微软官方服务，国内通常无需 VPN 即可直接连通；若遇公司内网拦截或断网，会自动熔断并无缝回退至系统纯离线语音。
-- **本地 `file://` 页面无法朗读**：浏览器默认禁止扩展注入本地文件页面，请在 `chrome://extensions/` 点击本扩展的「详细信息」，勾选开启 **「允许访问文件网址」** 后刷新页面。
-- **更新代码后扩展未生效**：在 `chrome://extensions/` 点击卡片上的**刷新**图标，然后 **`Cmd + R` 刷新已打开的网页或飞书文档标签页**即可。
+- **为何 `manifest.json` 需要 `host_permissions: ["<all_urls>"]`**：插件在网页上下文通过 `declarativeNetRequest` 改写直连微软 Edge TTS 的 WebSocket 请求头；按 Chromium DNR 规范，修改网页发起的请求头时扩展需同时拥有目标接口与页面发起源的主机权限，规则本身已精确限定为仅匹配 `speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1`。
+- **云端语音与 LLM 隐私说明**：使用微软 Edge Neural 引擎时仅发送待朗读文本，涉密内容可切换为**纯离线系统语音（`chrome.tts`）**；AI「说重点 / 译读」的 API Key 仅存在本机 `chrome.storage.local`，且远程 API 强制 `https://` 加密传输（支持本机 `http://127.0.0.1:11434/v1` Ollama 完全离线）。
+- **飞书文档右键菜单**：若飞书页面拦截了普通右键，可按住 **`Shift + 右键`** 呼出浏览器原生右键菜单，或直接使用划词浮钮与工具栏弹窗按钮。
+- **更新代码后扩展未生效**：在 `chrome://extensions/` 点击卡片上的**刷新**图标，然后刷新已打开的网页标签页即可。

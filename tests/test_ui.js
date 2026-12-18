@@ -1166,3 +1166,42 @@ test('P1-6: edge-case branches (fallback specs without defaults, unmounted guard
     env.cleanup();
   }
 });
+
+test('Streaming UI: appendSummarySentences appends same/new paragraphs and updateSummaryTitle updates title', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showPlayer();
+    ui.showSummaryContent({
+      title: 'AI 全文译读 · 生成中...',
+      sentences: [{ text: '第一句。', paraIndex: 0 }],
+      activeIndex: 0
+    });
+    ui.appendSummarySentences(
+      [
+        { text: '同段第二句。', paraIndex: 0 },
+        { text: '新段第三句。', paraIndex: 1 }
+      ],
+      1
+    );
+    ui.updateSummaryTitle('AI 全文译读 · deepseek-chat');
+    assert.equal(ui.els.summaryTitle.textContent, 'AI 全文译读 · deepseek-chat');
+    assert.equal(ui._summarySpanEls.length, 3);
+    assert.equal(ui._summarySpanEls[2].textContent, '新段第三句。');
+    assert.equal(ui._summaryPlainText, '第一句。 同段第二句。\n\n新段第三句。');
+
+    // Typewriter pending preview creates, updates, and clears cleanly
+    ui.updateSummaryStreamingPreview('正在流式输出第四句');
+    assert.ok(ui._summaryPendingEl);
+    assert.equal(ui._summaryPendingEl.textContent, '正在流式输出第四句');
+    ui.updateSummaryStreamingPreview('正在流式输出第四句...');
+    assert.equal(ui._summaryPendingEl.textContent, '正在流式输出第四句...');
+    ui.updateSummaryStreamingPreview('');
+    assert.equal(ui._summaryPendingEl, null);
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});

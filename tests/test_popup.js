@@ -143,6 +143,10 @@ function createPopupEnv(options = {}) {
                   ]
                 }
           );
+        } else if (msg.type === defaults.MSG.TEST_LLM_CONNECTION) {
+          const resp =
+            typeof options.testLlmResp === 'function' ? options.testLlmResp(msg) : options.testLlmResp;
+          cb(resp !== undefined ? resp : { ok: true, model: 'gpt-4o-mini', latencyMs: 50 });
         } else if (msg.type === defaults.MSG.EDGE_GET_VOICES) {
           const resp =
             typeof options.edgeVoicesResp === 'function'
@@ -593,7 +597,8 @@ test('Popup AI summary buttons and OpenAI-compatible config (API key stored in s
   // Updating API key writes ONLY to storage.local (never storage.sync)
   env.elements['llm-api-key'].value = '  sk-new-key  ';
   env.elements['llm-api-key'].dispatch('change');
-  assert.deepEqual(localSetCalls.at(-1), { cr_llm_api_key: 'sk-new-key' });
+  assert.equal(localSetCalls.at(-1).cr_llm_api_key, 'sk-new-key');
+  assert.equal(localSetCalls.at(-1).cr_llm_api_keys.openai, 'sk-new-key');
   assert.equal(
     env.storageSetCalls.some((c) => Object.prototype.hasOwnProperty.call(c, 'cr_llm_api_key')),
     false
@@ -602,11 +607,13 @@ test('Popup AI summary buttons and OpenAI-compatible config (API key stored in s
   // Updating Base URL / Model / Temp / MaxTokens / Prompt writes to storage.sync
   env.elements['llm-base-url'].value = 'https://api.deepseek.com/v1';
   env.elements['llm-base-url'].dispatch('change');
-  assert.deepEqual(env.storageSetCalls.at(-1), { llmBaseUrl: 'https://api.deepseek.com/v1' });
+  assert.equal(env.storageSetCalls.at(-1).llmBaseUrl, 'https://api.deepseek.com/v1');
+  assert.equal(env.storageSetCalls.at(-1).llmProfiles.openai.baseUrl, 'https://api.deepseek.com/v1');
 
   env.elements['llm-model'].value = 'deepseek-chat';
   env.elements['llm-model'].dispatch('change');
-  assert.deepEqual(env.storageSetCalls.at(-1), { llmModel: 'deepseek-chat' });
+  assert.equal(env.storageSetCalls.at(-1).llmModel, 'deepseek-chat');
+  assert.equal(env.storageSetCalls.at(-1).llmProfiles.openai.model, 'deepseek-chat');
 
   env.elements['llm-temp'].value = '0.5';
   env.elements['llm-temp'].dispatch('change');
@@ -779,8 +786,8 @@ test('P3-2 & P2-8: LLM text fields & API key debounce on input, flush on pagehid
   assert.equal(localSetCalls.length, 0);
 
   await new Promise((r) => setTimeout(r, 75));
-  assert.deepEqual(env.storageSetCalls.at(-1), { llmBaseUrl: 'https://api.example.com/v1' });
-  assert.deepEqual(localSetCalls.at(-1), { cr_llm_api_key: 'sk-debounced' });
+  assert.equal(env.storageSetCalls.at(-1).llmBaseUrl, 'https://api.example.com/v1');
+  assert.equal(localSetCalls.at(-1).cr_llm_api_key, 'sk-debounced');
 
   // 2. pagehide immediately flushes pending saves without waiting for debounce
   env.elements['llm-prompt'].value = '自定义摘要提示词';
@@ -795,7 +802,7 @@ test('P3-2 & P2-8: LLM text fields & API key debounce on input, flush on pagehid
   env.windowMock.dispatch('pagehide');
   assert.equal(env.storageSetCalls.length, syncCountBefore + 2);
   assert.equal(localSetCalls.length, localCountBefore + 1);
-  assert.deepEqual(localSetCalls.at(-1), { cr_llm_api_key: 'sk-pagehide' });
+  assert.equal(localSetCalls.at(-1).cr_llm_api_key, 'sk-pagehide');
 
   // No duplicate writes after debounce timer would have fired
   await new Promise((r) => setTimeout(r, 75));
@@ -908,4 +915,120 @@ test('popup reuses defaults.normalizeEngine and defaults.isEdgeEngine when prese
   });
   assert.ok(normalizeCalled > 0, 'should call defaults.normalizeEngine');
   assert.ok(isEdgeCalled > 0, 'should call defaults.isEdgeEngine');
+});
+
+test('Popup LLM provider presets auto-fill baseUrl/model and test connection button displays status', async () => {
+  let testResp = { ok: true, model: 'deepseek-chat', latencyMs: 85 };
+  const env = createPopupEnv({
+    testLlmResp: () => testResp
+  });
+  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
+    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
+    el.id = id;
+    env.elements[id] = el;
+  }
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  assert.equal(env.elements['llm-presets'].children.length, defaults.LLM_PROVIDER_PRESETS.length);
+  env.elements['llm-presets'].children[1].dispatch('click');
+  assert.equal(env.elements['llm-base-url'].value, 'https://api.deepseek.com/v1');
+  assert.equal(env.elements['llm-model'].value, 'deepseek-chat');
+
+  env.elements['btn-test-llm'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.elements['llm-test-status'].className, 'test-status ok');
+  assert.match(env.elements['llm-test-status'].textContent, /连接成功.*85ms/);
+
+  testResp = { ok: false, error: 'API Key 鉴权失败（HTTP 401）' };
+  env.elements['btn-test-llm'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.elements['llm-test-status'].className, 'test-status error');
+  assert.match(env.elements['llm-test-status'].textContent, /401/);
+
+  // Switching providers preserves user's manually entered model, URL, and API key
+  env.elements['llm-model'].value = 'deepseek-reasoner';
+  env.elements['llm-model'].dispatch('change');
+  env.elements['llm-api-key'].value = 'sk-my-deepseek-key';
+  env.elements['llm-api-key'].dispatch('change');
+
+  // Switch to OpenAI (index 0)
+  env.elements['llm-presets'].children[0].dispatch('click');
+  assert.equal(env.elements['llm-base-url'].value, 'https://api.openai.com/v1');
+  assert.equal(env.elements['llm-api-key'].value, '');
+
+  // Switch back to DeepSeek (index 1) -> restores exact custom model & API key
+  env.elements['llm-presets'].children[1].dispatch('click');
+  assert.equal(env.elements['llm-base-url'].value, 'https://api.deepseek.com/v1');
+  assert.equal(env.elements['llm-model'].value, 'deepseek-reasoner');
+  assert.equal(env.elements['llm-api-key'].value, 'sk-my-deepseek-key');
+
+  // Custom non-preset URL gets a "自定义" pill and is preserved across switches
+  const envCustom = createPopupEnv({
+    storedSettings: {
+      llmBaseUrl: 'https://my-proxy.example.com/v1',
+      llmModel: 'ep-my-custom-endpoint'
+    }
+  });
+  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
+    const el = envCustom.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
+    el.id = id;
+    envCustom.elements[id] = el;
+  }
+  envCustom.chromeMock.storage.local = {
+    get: (_d, cb) => cb({ cr_llm_api_key: 'sk-custom-key', cr_llm_api_keys: {} }),
+    set: () => Promise.resolve()
+  };
+  popup.initPopup({
+    document: envCustom.documentMock,
+    window: envCustom.windowMock,
+    chrome: envCustom.chromeMock,
+    defaults
+  });
+  const customPillIdx = envCustom.elements['llm-presets'].children.length - 1;
+  assert.equal(envCustom.elements['llm-presets'].children[customPillIdx].textContent, '其它');
+  envCustom.elements['llm-presets'].children[1].dispatch('click');
+  assert.equal(envCustom.elements['llm-base-url'].value, 'https://api.deepseek.com/v1');
+  assert.equal(envCustom.elements['llm-api-key'].value, '');
+  envCustom.elements['llm-presets'].children[customPillIdx].dispatch('click');
+  assert.equal(envCustom.elements['llm-base-url'].value, 'https://my-proxy.example.com/v1');
+  assert.equal(envCustom.elements['llm-model'].value, 'ep-my-custom-endpoint');
+  assert.equal(envCustom.elements['llm-api-key'].value, 'sk-custom-key');
+});
+
+test('Popup #btn-test-edge runs real Edge WebSocket probe and updates status badge', async () => {
+  let probeResult = { ok: true, latencyMs: 120 };
+  const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
+  const testBtn = env.documentMock.createElement('button');
+  testBtn.id = 'btn-test-edge';
+  env.elements['btn-test-edge'] = testBtn;
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults,
+    edgeDirect: {
+      createDirectEdgeClient: () => ({
+        probeConnection: async () => probeResult,
+        dispose: () => {}
+      })
+    }
+  });
+
+  testBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(env.elements['edge-status'].textContent, /直连已连通.*120ms/);
+  assert.equal(env.elements['edge-status'].className, 'status-badge online');
+
+  probeResult = { ok: false, code: 'TIMEOUT' };
+  testBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(env.elements['edge-status'].textContent, /握手失败/);
+  assert.equal(env.elements['edge-status'].className, 'status-badge offline');
 });

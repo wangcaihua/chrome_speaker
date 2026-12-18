@@ -231,6 +231,18 @@
       box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55);
       color: #f8fafc;
     }
+    .cr-sum-pending {
+      color: #cbd5e1;
+      opacity: 0.92;
+    }
+    .cr-sum-pending::after {
+      content: ' ▍';
+      color: #60a5fa;
+      animation: cr-blink 1s steps(1) infinite;
+    }
+    @keyframes cr-blink {
+      50% { opacity: 0; }
+    }
     .cr-sum-sent.active {
       background: rgba(139, 92, 246, 0.42);
       color: #ffffff;
@@ -978,11 +990,13 @@
         )
         .join('\n\n');
       this._summarySpanEls = [];
+      this._summaryParaEls = new Map();
+      this._summaryPendingEl = null;
       this._lastClickedSummaryIdx = -1;
       this.els.summaryTitle.textContent = title;
       const body = this.els.summaryBody;
       while (body.firstChild) body.removeChild(body.firstChild);
-      for (const items of paraMap.values()) {
+      for (const [pIdx, items] of paraMap.entries()) {
         const paraEl = document.createElement('div');
         paraEl.className = 'cr-sum-para';
         items.forEach(({ sentence, idx }, localIdx) => {
@@ -1002,6 +1016,7 @@
           paraEl.appendChild(span);
           this._summarySpanEls[idx] = span;
         });
+        this._summaryParaEls.set(pIdx, paraEl);
         body.appendChild(paraEl);
       }
       if (this.els.summaryActions) this.els.summaryActions.style.display = '';
@@ -1019,6 +1034,81 @@
       this._clampPlayerTopToViewport();
       if (body && typeof body.scrollTop === 'number') body.scrollTop = 0;
       this._scrollSummaryToActive(activeIndex);
+    }
+
+    appendSummarySentences(newSentences = [], startIndex = 0) {
+      if (!this.host || !this.els.summaryBody || !Array.isArray(newSentences) || newSentences.length === 0) {
+        return;
+      }
+      if (!this._summaryParaEls) this._summaryParaEls = new Map();
+      const body = this.els.summaryBody;
+      if (this._summaryPendingEl && this._summaryPendingEl.parentNode) {
+        this._summaryPendingEl.parentNode.removeChild(this._summaryPendingEl);
+        this._summaryPendingEl = null;
+      }
+      newSentences.forEach((sentence, offset) => {
+        const idx = startIndex + offset;
+        const pIdx = sentence && typeof sentence.paraIndex === 'number' ? sentence.paraIndex : 0;
+        let paraEl = this._summaryParaEls.get(pIdx);
+        const isNewPara = !paraEl;
+        if (!paraEl) {
+          paraEl = document.createElement('div');
+          paraEl.className = 'cr-sum-para';
+          this._summaryParaEls.set(pIdx, paraEl);
+          body.appendChild(paraEl);
+        } else if (paraEl.lastChild && typeof paraEl.lastChild.textContent === 'string' && !paraEl.lastChild.textContent.endsWith(' ')) {
+          paraEl.lastChild.textContent = `${paraEl.lastChild.textContent} `;
+        }
+        const span = document.createElement('span');
+        span.className = 'cr-sum-sent';
+        if (typeof span.setAttribute === 'function') {
+          span.setAttribute('data-sum-idx', String(idx));
+        }
+        const txt = typeof sentence === 'string' ? sentence : sentence.text;
+        span.textContent = txt;
+        span.addEventListener('mousedown', () => {
+          this._markSummaryCursorSentence(idx);
+        });
+        span.addEventListener('click', () => {
+          this._markSummaryCursorSentence(idx);
+        });
+        paraEl.appendChild(span);
+        this._summarySpanEls[idx] = span;
+        this._summaryPlainText = this._summaryPlainText
+          ? `${this._summaryPlainText}${isNewPara ? '\n\n' : ' '}${txt}`
+          : txt;
+      });
+    }
+
+    updateSummaryTitle(title) {
+      if (this.host && this.els.summaryTitle && typeof title === 'string') {
+        this.els.summaryTitle.textContent = title;
+      }
+    }
+
+    updateSummaryStreamingPreview(pendingText = '') {
+      if (!this.host || !this.els.summaryBody) return;
+      const body = this.els.summaryBody;
+      const text = typeof pendingText === 'string' ? pendingText.trim() : '';
+      if (!text) {
+        if (this._summaryPendingEl && this._summaryPendingEl.parentNode) {
+          this._summaryPendingEl.parentNode.removeChild(this._summaryPendingEl);
+        }
+        this._summaryPendingEl = null;
+        return;
+      }
+      if (!this._summaryPendingEl) {
+        const el = document.createElement('div');
+        el.className = 'cr-sum-para cr-sum-pending';
+        this._summaryPendingEl = el;
+        body.appendChild(el);
+      } else if (this._summaryPendingEl.parentNode !== body) {
+        body.appendChild(this._summaryPendingEl);
+      }
+      this._summaryPendingEl.textContent = text;
+      if (typeof body.scrollTop === 'number' && typeof body.scrollHeight === 'number') {
+        body.scrollTop = body.scrollHeight;
+      }
     }
 
     getSummaryCursorIndex() {
@@ -1113,6 +1203,8 @@
       this._cleanupActivePointerInteractions();
       this._summaryPlainText = '';
       this._summarySpanEls = [];
+      this._summaryParaEls = new Map();
+      this._summaryPendingEl = null;
       this._lastClickedSummaryIdx = -1;
       if (!this.host || !this.els.summaryCard) return;
       this.els.summaryCard.classList.remove('visible');

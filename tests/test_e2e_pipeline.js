@@ -1909,7 +1909,7 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
 
     tab.selectRange(p1.childNodes[0], 0, p2.childNodes[0], p2.childNodes[0].nodeValue.length);
 
-    // Trigger reading via Control+S shortcut
+    // Trigger reading via runtime message (shortcuts removed to avoid OS Ctrl+S conflicts)
     const keyEv = tab.win.dispatchEvent('keydown', {
       ctrlKey: true,
       metaKey: false,
@@ -1918,8 +1918,8 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
       key: 's',
       code: 'KeyS'
     });
-    assert.equal(keyEv.defaultPrevented, true, 'Control+S should preventDefault when text is selected');
-    assert.equal(keyEv.propagationStopped, true, 'Control+S should stopPropagation');
+    assert.equal(Boolean(keyEv.defaultPrevented), false, 'Control+S must not be intercepted');
+    tab.controller.startReadingCurrentSelection();
 
     // Wait for MSE streaming playback + turn.end caching to complete
     await waitFor(

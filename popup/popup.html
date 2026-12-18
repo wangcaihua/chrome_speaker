@@ -30,7 +30,10 @@
       <div class="field">
         <div class="label-row">
           <label for="engine-select">语音引擎</label>
-          <span id="edge-status" class="status-badge">检测中...</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span id="edge-status" class="status-badge">检测中...</span>
+            <button id="btn-test-edge" class="secondary-btn" type="button" style="padding:2px 7px;">测通</button>
+          </div>
         </div>
         <select id="engine-select">
           <option value="edge-direct">微软 Edge Neural · 插件内置直连（推荐）</option>
@@ -70,9 +73,10 @@
 
     <section class="card">
       <div class="label-row">
-        <div class="section-title">AI 说重点（OpenAI 兼容）</div>
+        <div class="section-title">AI 说重点 / 译读（OpenAI 兼容）</div>
         <span class="status-badge">Key 仅存本机</span>
       </div>
+      <div class="preset-group" id="llm-presets"></div>
       <div class="field">
         <label for="llm-base-url">API Base URL</label>
         <input id="llm-base-url" class="text-input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" />
@@ -84,6 +88,10 @@
       <div class="field">
         <label for="llm-model">模型名称（Model）</label>
         <input id="llm-model" class="text-input" type="text" placeholder="gpt-4o-mini / deepseek-chat" autocomplete="off" />
+      </div>
+      <div class="llm-test-row">
+        <button id="btn-test-llm" class="secondary-btn" type="button">测试连接</button>
+        <span id="llm-test-status" class="test-status"></span>
       </div>
       <details class="advanced-box">
         <summary>高级参数（Temperature / Max Tokens / 提示词）</summary>
@@ -153,11 +161,13 @@
     </section>
 
     <footer class="footer">
-      <span>快捷键：<code>Control+S</code> 朗读选中 · <code>Alt+P</code> 暂停/继续</span>
+      <span>划词浮钮、右键菜单或上方按钮启动 · 按 <code>Esc</code> 关闭控台</span>
     </footer>
   </div>
 
   <script src="../shared/defaults.js"></script>
+  <script src="../shared/edge-protocol.js"></script>
+  <script src="../edge-direct.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -349,17 +349,43 @@ test('Lifecycle, events, commands, contextMenus, tabs, and fallback without sess
     payload: { type: defaults.MSG.START_TRANSLATE_PAGE }
   });
 
-  // commands.onCommand
-  ctx.listeners.onCommand[0]('read-selection');
-  assert.deepEqual(ctx.sentTabMessages.at(-1), {
-    tabId: 42,
-    payload: { type: defaults.MSG.START_READ_SELECTION }
+  // Global commands are intentionally removed (zero OS shortcut conflicts)
+  assert.equal(ctx.listeners.onCommand.length, 0);
+
+  // MSG.TEST_LLM_CONNECTION reads stored sync settings + local API key
+  const testConnCtx = createMockChrome();
+  testConnCtx.chromeMock.storage.sync = {
+    get: (defs, cb) => cb({ ...defs, llmBaseUrl: 'https://api.deepseek.com/v1', llmModel: 'deepseek-chat' })
+  };
+  testConnCtx.chromeMock.storage.local = {
+    get: (_defs, cb) => cb({ cr_llm_api_key: 'sk-test-conn' })
+  };
+  let testConnUrl = '';
+  background.createBackgroundController({
+    chrome: testConnCtx.chromeMock,
+    fetch: async (url, init) => {
+      testConnUrl = url;
+      assert.equal(init.headers.Authorization, 'Bearer sk-test-conn');
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'OK' } }] }) };
+    }
   });
-  ctx.listeners.onCommand[0]('toggle-pause');
-  assert.deepEqual(ctx.sentTabMessages.at(-1), {
-    tabId: 42,
-    payload: { type: defaults.MSG.TOGGLE_PAUSE }
+  const testConnResp = await sendRuntimeMessage(testConnCtx.listeners, {
+    type: defaults.MSG.TEST_LLM_CONNECTION
   });
+  assert.equal(testConnResp.ok, true);
+  assert.equal(testConnResp.model, 'deepseek-chat');
+  assert.equal(testConnUrl, 'https://api.deepseek.com/v1/chat/completions');
+
+  // MSG.TEST_LLM_CONNECTION error branch
+  const testConnErrCtx = createMockChrome();
+  testConnErrCtx.chromeMock.storage.sync = { get: (defs, cb) => cb({ ...defs }) };
+  testConnErrCtx.chromeMock.storage.local = { get: (_defs, cb) => cb({ cr_llm_api_key: '' }) };
+  background.createBackgroundController({ chrome: testConnErrCtx.chromeMock });
+  const testConnErrResp = await sendRuntimeMessage(testConnErrCtx.listeners, {
+    type: defaults.MSG.TEST_LLM_CONNECTION
+  });
+  assert.equal(testConnErrResp.ok, false);
+  assert.match(testConnErrResp.error, /API Key/);
 
   // GET_VOICES & unknown/empty message
   const voicesResp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.GET_VOICES });
@@ -1306,4 +1332,93 @@ test('tabs.onRemoved and tabs.onUpdated await cold-start hydrateSession before s
     assert.equal(ctx.ttsCalls.stop, 1);
     assert.equal(ctx.sessionData.cr_active_session.tabId, null);
   }
+});
+
+test('MV3 Port cr-llm-stream streams SSE deltas, reports truncated=true, and aborts on port disconnect', async () => {
+  const connectListeners = [];
+  const ctx = createMockChrome();
+  ctx.chromeMock.runtime.onConnect = {
+    addListener: (fn) => connectListeners.push(fn)
+  };
+  ctx.chromeMock.storage.sync = {
+    get: (defs, cb) => cb({ ...defs, llmBaseUrl: 'https://api.deepseek.com/v1', llmModel: 'deepseek-chat' })
+  };
+  ctx.chromeMock.storage.local = {
+    get: (_defs, cb) => cb({ cr_llm_api_key: 'sk-port-key' })
+  };
+
+  const encoder = new TextEncoder();
+  let abortSeen = false;
+  let mode = 'stream';
+  background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    fetch: async (_url, init) => {
+      if (mode === 'hang') {
+        return new Promise((_res, rej) => {
+          init.signal.addEventListener('abort', () => {
+            abortSeen = true;
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            rej(e);
+          });
+        });
+      }
+      const chunks = [
+        'data: {"choices":[{"delta":{"content":"第一句。"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"第二句。"},"finish_reason":"length"}]}\n\n',
+        'data: [DONE]\n\n'
+      ];
+      let i = 0;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/event-stream' },
+        body: {
+          getReader: () => ({
+            read: async () =>
+              i < chunks.length
+                ? { value: encoder.encode(chunks[i++]), done: false }
+                : { value: undefined, done: true }
+          })
+        }
+      };
+    }
+  });
+
+  assert.equal(connectListeners.length, 1);
+  const createPort = () => {
+    const msgListeners = [];
+    const discListeners = [];
+    const posted = [];
+    return {
+      name: 'cr-llm-stream',
+      sender: { tab: { id: 88 }, frameId: 0 },
+      posted,
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+      postMessage: (m) => posted.push(m),
+      emitMsg: (m) => msgListeners.forEach((fn) => fn(m)),
+      emitDisconnect: () => discListeners.forEach((fn) => fn())
+    };
+  };
+
+  const p1 = createPort();
+  connectListeners[0](p1);
+  p1.emitMsg({ task: 'summary', text: '测试流式摘要内容', scope: 'selection' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(p1.posted.some((m) => m.type === 'delta' && m.delta === '第一句。'));
+  const doneMsg = p1.posted.find((m) => m.type === 'done');
+  assert.ok(doneMsg);
+  assert.equal(doneMsg.truncated, true);
+  assert.equal(doneMsg.model, 'deepseek-chat');
+
+  // Port disconnect aborts in-flight fetch
+  mode = 'hang';
+  const p2 = createPort();
+  connectListeners[0](p2);
+  p2.emitMsg({ task: 'translate', text: 'Long English text', scope: 'page' });
+  await new Promise((r) => setTimeout(r, 10));
+  p2.emitDisconnect();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(abortSeen, true);
 });

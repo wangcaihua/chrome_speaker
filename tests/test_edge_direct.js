@@ -1182,4 +1182,73 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       console.debug = origDebug;
     }
   });
+
+  it('probeConnection verifies real WebSocket handshake, retries after clock sync, and handles timeout', async () => {
+    // 1. Immediate open -> ok with latencyMs
+    class FastOpenWS {
+      constructor() {
+        this.readyState = 0;
+        setTimeout(() => {
+          this.readyState = 1;
+          if (this.onopen) this.onopen();
+        }, 2);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    const clientOk = edgeDirect.createDirectEdgeClient({ WebSocketImpl: FastOpenWS });
+    const resOk = await clientOk.probeConnection({ timeoutMs: 500 });
+    assert.equal(resOk.ok, true);
+    assert.equal(typeof resOk.latencyMs, 'number');
+
+    // 2. First attempt closes with 1006 -> clock sync -> second attempt opens
+    let attempts = 0;
+    class RetryOpenWS {
+      constructor() {
+        this.readyState = 0;
+        attempts += 1;
+        setTimeout(() => {
+          if (attempts === 1) {
+            this.readyState = 3;
+            if (this.onclose) this.onclose({ code: 1006 });
+          } else {
+            this.readyState = 1;
+            if (this.onopen) this.onopen();
+          }
+        }, 2);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    const clientRetry = edgeDirect.createDirectEdgeClient({
+      WebSocketImpl: RetryOpenWS,
+      fetchFn: async () => ({
+        headers: { get: () => new Date().toUTCString() }
+      })
+    });
+    const resRetry = await clientRetry.probeConnection({ timeoutMs: 500 });
+    assert.equal(resRetry.ok, true);
+    assert.equal(attempts, 2);
+
+    // 3. Timeout
+    class HangWS {
+      constructor() {
+        this.readyState = 0;
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    const clientTimeout = edgeDirect.createDirectEdgeClient({
+      WebSocketImpl: HangWS,
+      fetchFn: async () => {
+        throw new Error('offline');
+      }
+    });
+    const resTimeout = await clientTimeout.probeConnection({ timeoutMs: 25 });
+    assert.equal(resTimeout.ok, false);
+    assert.equal(resTimeout.code, 'TIMEOUT');
+  });
 });
