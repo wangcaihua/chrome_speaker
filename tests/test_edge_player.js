@@ -21,7 +21,8 @@ function createMockEnv(opts = {}) {
     audioCtxUnavailable = false,
     throwOnAudioCtxCtor = false,
     throwOnMediaSourceCtor = false,
-    directClientUnavailable = false
+    directClientUnavailable = false,
+    enableRuntimeConnect = false
   } = opts;
 
   const createdBlobUrls = [];
@@ -35,6 +36,7 @@ function createMockEnv(opts = {}) {
   const decodeCalls = [];
   const detachedBuffers = new WeakSet();
   const sentMessages = [];
+  const connectedPorts = [];
   const streams = [];
   const synthesizeCalls = [];
   const warnings = [];
@@ -351,6 +353,44 @@ function createMockEnv(opts = {}) {
     }
   };
 
+  if (enableRuntimeConnect) {
+    mockChrome.runtime.connect = ({ name } = {}) => {
+      const msgListeners = [];
+      const discListeners = [];
+      const posted = [];
+      const port = {
+        name,
+        posted,
+        disconnected: false,
+        onMessage: {
+          addListener(fn) {
+            msgListeners.push(fn);
+          }
+        },
+        onDisconnect: {
+          addListener(fn) {
+            discListeners.push(fn);
+          }
+        },
+        postMessage(msg) {
+          posted.push(msg);
+        },
+        disconnect() {
+          this.disconnected = true;
+        },
+        emitMessage(msg) {
+          for (const fn of [...msgListeners]) fn(msg);
+        },
+        emitDisconnect() {
+          this.disconnected = true;
+          for (const fn of [...discListeners]) fn();
+        }
+      };
+      connectedPorts.push(port);
+      return port;
+    };
+  }
+
   const mockURL = {
     createObjectURL() {
       blobUrlSeq += 1;
@@ -443,6 +483,7 @@ function createMockEnv(opts = {}) {
     decodeCalls,
     detachedBuffers,
     sentMessages,
+    connectedPorts,
     streams,
     synthesizeCalls,
     getDirectClientDisposeCalls: () => directClientDisposeCalls,
@@ -1904,5 +1945,900 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     assert.equal(player.mseSupported, false, '2nd consecutive transient failure must disable mseSupported');
     env.streams[3].emitMessage({ type: 'done' });
     await sleep(10);
+  });
+});
+
+describe('EdgeAudioPlayer - P1-4 local playback errors (offline: false)', () => {
+  let env;
+
+  beforeEach(() => {
+    env = createMockEnv();
+  });
+
+  afterEach(() => {
+    if (env) {
+      env.restore();
+      env = null;
+    }
+  });
+
+  it('P1-4: decodeAudioData failure in non-CSP mode falls back to HTMLAudioElement and plays', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.unlock(0.75);
+    env.createdAudioCtxs[0]._decodePromiseHook = async () => {
+      throw new Error('EncodingError: unable to decode');
+    };
+
+    let ended = false;
+    let errFired = null;
+    await player._playDecodedBytes(
+      player.activeToken,
+      new Uint8Array([1, 2, 3, 4]),
+      [],
+      0.75,
+      null,
+      () => (ended = true),
+      (e) => (errFired = e)
+    );
+
+    assert.equal(errFired, null);
+    assert.equal(env.createdAudios.length, 1, 'Should fall back to HTMLAudioElement when decodeAudioData fails');
+    assert.equal(env.createdAudios[0].playCalls, 1);
+    env.createdAudios[0].triggerEnded();
+    assert.equal(ended, true);
+  });
+
+  it('P1-4: decodeAudioData failure + HTMLAudioElement fallback failure throws Error with offline: false and code AUDIO_DECODE_ERROR', async () => {
+    const OrigAudio = globalThis.Audio;
+    globalThis.Audio = class extends OrigAudio {
+      constructor(src) {
+        super(src);
+        this._playBehavior = () => {
+          const err = new Error('Media format not supported');
+          err.name = 'NotSupportedError';
+          return Promise.reject(err);
+        };
+      }
+    };
+
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.unlock(0.8);
+    env.createdAudioCtxs[0]._decodePromiseHook = async () => {
+      throw new Error('Unable to decode audio data');
+    };
+
+    let caught = null;
+    try {
+      await player._playDecodedBytes(player.activeToken, new Uint8Array([1, 2, 3]), [], 0.8, null, null);
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught instanceof Error, 'Must throw an Error instance');
+    assert.equal(caught.offline, false, 'Decode failure must carry offline: false');
+    assert.equal(caught.code, 'AUDIO_DECODE_ERROR', 'Decode failure must carry code AUDIO_DECODE_ERROR');
+  });
+
+  it('P1-4: HTMLAudioElement audio.play() NotAllowedError throws Error with offline: false and code AUTOPLAY_BLOCKED', async () => {
+    env.restore();
+    env = createMockEnv({ audioCtxUnavailable: true });
+
+    const OrigAudio = globalThis.Audio;
+    globalThis.Audio = class extends OrigAudio {
+      constructor(src) {
+        super(src);
+        this._playBehavior = () => {
+          const err = new Error('play() failed because the user did not interact with the document first');
+          err.name = 'NotAllowedError';
+          return Promise.reject(err);
+        };
+      }
+    };
+
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    let caught = null;
+    try {
+      await player._playDecodedBytes(player.activeToken, new Uint8Array([1, 2, 3]), [], 0.8, null, null);
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught instanceof Error, 'Must throw an Error instance');
+    assert.equal(caught.offline, false, 'Autoplay block must carry offline: false');
+    assert.equal(caught.code, 'AUTOPLAY_BLOCKED', 'Autoplay block must carry code AUTOPLAY_BLOCKED');
+  });
+
+  it('P1-4: HTMLAudioElement onerror passes Error with offline: false and code AUDIO_DECODE_ERROR', async () => {
+    env.restore();
+    env = createMockEnv({ audioCtxUnavailable: true });
+
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    let errFired = null;
+    await player._playDecodedBytes(
+      player.activeToken,
+      new Uint8Array([1, 2, 3]),
+      [],
+      0.8,
+      null,
+      null,
+      (e) => (errFired = e)
+    );
+    env.createdAudios[0].triggerError(new Error('Corrupt stream'));
+
+    assert.ok(errFired instanceof Error, 'onError must receive Error instance');
+    assert.equal(errFired.offline, false);
+    assert.equal(errFired.code, 'AUDIO_DECODE_ERROR');
+  });
+
+  it('P1-4: decodeAudioData failure in CSP proxy mode does not fall back to HTMLAudioElement and throws AUDIO_DECODE_ERROR', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.useBackgroundProxy = true;
+    player.unlock(0.8);
+    env.createdAudioCtxs[0]._decodePromiseHook = async () => {
+      throw new Error('decode failed');
+    };
+
+    let caught = null;
+    try {
+      await player._playDecodedBytes(player.activeToken, new Uint8Array([1, 2, 3]), [], 0.8, null, null);
+    } catch (e) {
+      caught = e;
+    }
+    assert.equal(env.createdAudios.length, 0, 'CSP proxy mode must not fall back to HTMLAudioElement on decode failure');
+    assert.ok(caught instanceof Error);
+    assert.equal(caught.offline, false);
+    assert.equal(caught.code, 'AUDIO_DECODE_ERROR');
+  });
+});
+
+describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () => {
+  let env;
+
+  beforeEach(() => {
+    env = createMockEnv({ enableRuntimeConnect: true });
+  });
+
+  afterEach(() => {
+    if (env) {
+      env.restore();
+      env = null;
+    }
+  });
+
+  it('P0-3: CSP_BLOCKED transparently switches to cr-edge-tts Port, remembers useBackgroundProxy, and plays via Web Audio', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    const words = [];
+    let ended = false;
+    let errFired = null;
+    await player.speak(
+      'hello csp',
+      { engine: 'edge-direct', voice: 'zh-CN-XiaoxiaoNeural', rate: 1.1, pitch: 1.0, volume: 0.9 },
+      {
+        onWord: (idx, len) => words.push([idx, len]),
+        onEnd: () => (ended = true),
+        onError: (e) => (errFired = e)
+      }
+    );
+
+    assert.equal(env.streams.length, 1);
+    const cspErr = new Error('Blocked by Content-Security-Policy');
+    cspErr.code = 'CSP_BLOCKED';
+    cspErr.offline = false;
+    env.streams[0].fail(cspErr);
+    await sleep(10);
+
+    assert.equal(errFired, null, 'CSP_BLOCKED should switch to proxy instead of calling onError');
+    assert.equal(player.useBackgroundProxy, true, 'Player must remember useBackgroundProxy = true');
+    assert.equal(env.connectedPorts.length, 1);
+    const proxyPort = env.connectedPorts[0];
+    assert.equal(proxyPort.name, 'cr-edge-tts');
+    assert.equal(proxyPort.posted.length, 1);
+    const req = proxyPort.posted[0];
+    assert.equal(req.type, 'synthesize');
+    assert.ok(req.requestId, 'Proxy request must include requestId');
+    assert.equal(req.text, 'hello csp');
+    assert.equal(req.voice, 'zh-CN-XiaoxiaoNeural');
+    assert.equal(req.rate, 1.1);
+    assert.equal(req.pitch, 1.0);
+
+    // Stream back boundary (charOffset/charLength format) and audio base64 chunks
+    proxyPort.emitMessage({
+      type: 'boundary',
+      requestId: req.requestId,
+      boundary: { offsetMs: 0, durationMs: 100, charOffset: 0, charLength: 5, text: 'hello' }
+    });
+    proxyPort.emitMessage({
+      type: 'audio',
+      requestId: req.requestId,
+      base64: toBase64(new Uint8Array([1, 2, 3]))
+    });
+    proxyPort.emitMessage({
+      type: 'audio',
+      requestId: req.requestId,
+      base64: toBase64(new Uint8Array([4, 5]))
+    });
+    proxyPort.emitMessage({ type: 'done', requestId: req.requestId });
+    await sleep(10);
+
+    assert.equal(proxyPort.disconnected, true, 'Proxy port must be disconnected after done');
+    assert.equal(env.decodeCalls.length, 1, 'Should play via AudioContext.decodeAudioData');
+    assert.deepEqual(Array.from(new Uint8Array(env.decodeCalls[0])), [1, 2, 3, 4, 5]);
+    assert.equal(env.createdSources.length, 1);
+
+    env.flushRaf();
+    assert.deepEqual(words, [[0, 5]]);
+    env.createdSources[0].triggerEnded();
+    assert.equal(ended, true);
+
+    // Subsequent sentence goes directly to SW proxy without calling directClient or creating MediaSource
+    const mediaSourcesBefore = env.createdMediaSources.length;
+    await player.speak(
+      'second sentence',
+      { engine: 'edge-direct', voice: 'zh-CN-XiaoxiaoNeural', rate: 1, pitch: 1, volume: 0.9 },
+      {}
+    );
+    assert.equal(env.streams.length, 1, 'Subsequent speak must NOT call directClient.synthesizeStream again');
+    assert.equal(
+      env.createdMediaSources.length,
+      mediaSourcesBefore,
+      'useBackgroundProxy=true must skip MediaSource/blob: creation'
+    );
+    assert.equal(env.connectedPorts.length, 2);
+    assert.equal(env.connectedPorts[1].posted[0].text, 'second sentence');
+  });
+
+  it('P0-3: stop() and dispose() reliably disconnect active cr-edge-tts proxy Port without firing onError', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.useBackgroundProxy = true;
+
+    let errFired = null;
+    await player.speak('cancel me', { voice: 'v1', rate: 1, pitch: 1 }, { onError: (e) => (errFired = e) });
+    assert.equal(env.connectedPorts.length, 1);
+    const port1 = env.connectedPorts[0];
+    assert.equal(port1.disconnected, false);
+
+    player.stop();
+    assert.equal(port1.disconnected, true, 'stop() must disconnect proxy port');
+    assert.equal(errFired, null);
+
+    await player.speak('dispose me', { voice: 'v1', rate: 1, pitch: 1 }, { onError: (e) => (errFired = e) });
+    const port2 = env.connectedPorts[1];
+    player.dispose();
+    assert.equal(port2.disconnected, true, 'dispose() must disconnect proxy port');
+    assert.equal(errFired, null);
+  });
+
+  it('P0-3: proxy error message propagates code, message, and offline flag to onError; unexpected disconnect fires offline error', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.useBackgroundProxy = true;
+
+    let err1 = null;
+    await player.speak('err test', { voice: 'v1' }, { onError: (e) => (err1 = e) });
+    const port1 = env.connectedPorts[0];
+    const req1 = port1.posted[0];
+    port1.emitMessage({
+      type: 'error',
+      requestId: req1.requestId,
+      code: 'EDGE_QUOTA',
+      message: 'Rate limited',
+      offline: false
+    });
+    assert.ok(err1);
+    assert.equal(err1.code, 'EDGE_QUOTA');
+    assert.equal(err1.message, 'Rate limited');
+    assert.equal(err1.offline, false);
+    assert.equal(port1.disconnected, true);
+
+    let err2 = null;
+    await player.speak('disconnect test', { voice: 'v1' }, { onError: (e) => (err2 = e) });
+    const port2 = env.connectedPorts[1];
+    port2.emitDisconnect();
+    assert.ok(err2);
+    assert.equal(err2.offline, true);
+  });
+
+  it('P0-3: useBackgroundProxy falls back to HTMLAudioElement only when AudioContext is unavailable', async () => {
+    env.restore();
+    env = createMockEnv({ enableRuntimeConnect: true, audioCtxUnavailable: true });
+
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.useBackgroundProxy = true;
+
+    let ended = false;
+    await player.speak('no audioctx', { voice: 'v1', volume: 0.7 }, { onEnd: () => (ended = true) });
+    const port = env.connectedPorts[0];
+    const req = port.posted[0];
+    port.emitMessage({
+      type: 'audio',
+      requestId: req.requestId,
+      base64: toBase64(new Uint8Array([9, 8, 7]))
+    });
+    port.emitMessage({ type: 'done', requestId: req.requestId });
+    await sleep(10);
+
+    assert.equal(env.createdAudios.length, 1, 'Should degrade to HTMLAudioElement when AudioContext is unavailable');
+    env.createdAudios[0].triggerEnded();
+    assert.equal(ended, true);
+  });
+
+  it('P0-3: prefetch switches to SW proxy on CSP_BLOCKED, reuses proxy for subsequent prefetches, and disconnects Port on abort', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    env.setSynthesizeHandler(async () => {
+      const err = new Error('CSP blocked');
+      err.code = 'CSP_BLOCKED';
+      err.offline = false;
+      throw err;
+    });
+
+    const p1 = player._fetchSynthesis('prefetch csp', { voice: 'v1', rate: 1, pitch: 1 }, { prefetch: true });
+    await sleep(10);
+
+    assert.equal(player.useBackgroundProxy, true);
+    assert.equal(env.connectedPorts.length, 1);
+    const port1 = env.connectedPorts[0];
+    const req1 = port1.posted[0];
+    assert.equal(req1.type, 'synthesize');
+    assert.equal(req1.text, 'prefetch csp');
+
+    port1.emitMessage({
+      type: 'audio',
+      requestId: req1.requestId,
+      base64: toBase64(new Uint8Array([7, 8, 9]))
+    });
+    port1.emitMessage({ type: 'done', requestId: req1.requestId });
+
+    const res1 = await p1;
+    assert.deepEqual(Array.from(res1.audioBytes), [7, 8, 9]);
+    assert.equal(port1.disconnected, true);
+
+    // Subsequent prefetch goes directly to SW proxy and disconnects port when clearPrefetchCache() aborts it
+    const synthCallsBefore = env.synthesizeCalls.length;
+    player.prefetch('prefetch abort me', { voice: 'v1', rate: 1, pitch: 1 });
+    assert.equal(env.synthesizeCalls.length, synthCallsBefore, 'Should not call directClient.synthesize when useBackgroundProxy=true');
+    assert.equal(env.connectedPorts.length, 2);
+    const port2 = env.connectedPorts[1];
+    assert.equal(port2.disconnected, false);
+
+    player.clearPrefetchCache();
+    assert.equal(port2.disconnected, true, 'Aborting prefetch signal must disconnect proxy port');
+  });
+
+  it('P0-3: CSP_BLOCKED without chrome.runtime.connect propagates CSP_BLOCKED error without setting useBackgroundProxy', async () => {
+    env.restore();
+    env = createMockEnv({ enableRuntimeConnect: false });
+
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    let errFired = null;
+    await player.speak('no runtime connect', { voice: 'v1' }, { onError: (e) => (errFired = e) });
+    const cspErr = new Error('Blocked by CSP');
+    cspErr.code = 'CSP_BLOCKED';
+    cspErr.offline = false;
+    env.streams[0].fail(cspErr);
+    await sleep(10);
+
+    assert.equal(player.useBackgroundProxy, false);
+    assert.ok(errFired);
+    assert.equal(errFired.code, 'CSP_BLOCKED');
+    assert.equal(errFired.offline, false);
+  });
+
+  it('P0-3: _synthesizeViaBackgroundProxy handles pre-aborted signal, boundaries, proxy errors, unexpected disconnect, and mismatched requestId', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.useBackgroundProxy = true;
+
+    // 1. Pre-aborted signal rejects with AbortError without opening a port
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      player._synthesizeViaBackgroundProxy({ text: 'aborted', signal: preAborted.signal }),
+      (err) => err && err.name === 'AbortError'
+    );
+    assert.equal(env.connectedPorts.length, 0);
+
+    // 2. Boundary + mismatched requestId ignored + done
+    const pOk = player._synthesizeViaBackgroundProxy({ text: 'with boundary', voice: 'v1' });
+    const port1 = env.connectedPorts[0];
+    const req1 = port1.posted[0];
+    port1.emitMessage({ type: 'audio', requestId: 'other-req', base64: toBase64(new Uint8Array([99])) });
+    port1.emitMessage({
+      type: 'boundary',
+      requestId: req1.requestId,
+      boundary: { offsetMs: 10, durationMs: 20, charIndex: 0, length: 4, text: 'with' }
+    });
+    port1.emitMessage({ type: 'audio', requestId: req1.requestId, base64: toBase64(new Uint8Array([1, 2])) });
+    port1.emitMessage({ type: 'done', requestId: req1.requestId });
+    const resOk = await pOk;
+    assert.deepEqual(Array.from(resOk.audioBytes), [1, 2]);
+    assert.equal(resOk.boundaries.length, 1);
+    assert.equal(resOk.boundaries[0].charIndex, 0);
+
+    // 3. Proxy error propagates code & offline
+    const pErr = player._synthesizeViaBackgroundProxy({ text: 'proxy err', voice: 'v1' });
+    const port2 = env.connectedPorts[1];
+    const req2 = port2.posted[0];
+    port2.emitMessage({
+      type: 'error',
+      requestId: req2.requestId,
+      code: 'EDGE_FAIL',
+      message: 'Backend failed',
+      offline: false
+    });
+    await assert.rejects(pErr, (err) => err.code === 'EDGE_FAIL' && err.offline === false);
+
+    // 4. Unexpected disconnect rejects with offline: true
+    const pDisc = player._synthesizeViaBackgroundProxy({ text: 'proxy disc', voice: 'v1' });
+    const port3 = env.connectedPorts[2];
+    port3.emitDisconnect();
+    await assert.rejects(pDisc, (err) => err.offline === true);
+  });
+
+  it('P0-3: direct stream error event with CSP_BLOCKED switches to proxy and forwards unexpected proxy disconnect', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    let errFired = null;
+    await player.speak('csp event', { voice: 'v1' }, { onError: (e) => (errFired = e) });
+    env.streams[0].emitMessage({ type: 'error', code: 'CSP_BLOCKED', offline: false, error: 'CSP' });
+
+    assert.equal(player.useBackgroundProxy, true);
+    assert.equal(env.connectedPorts.length, 1);
+    assert.equal(errFired, null);
+
+    // Unexpected disconnect of fallback proxy port notifies onError with offline: true
+    env.connectedPorts[0].emitDisconnect();
+    assert.ok(errFired);
+    assert.equal(errFired.offline, true);
+  });
+});
+
+describe('EdgeAudioPlayer - P1-1 proxy prefetch cache, exception safety & async CSP fallback', () => {
+  let env;
+
+  beforeEach(() => {
+    env = createMockEnv({ enableRuntimeConnect: true });
+  });
+
+  afterEach(() => {
+    if (env) {
+      env.restore();
+      env = null;
+    }
+  });
+
+  it('P1-1: proxy prefetch writes proxyAudioCache so subsequent speak() hits cache with zero extra Port, enforces LRU eviction, and clears on clearPrefetchCache/dispose', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer({ maxProxyCacheEntries: 2 });
+    player.useBackgroundProxy = true;
+
+    const opts = { engine: 'edge-direct', voice: 'zh-CN-XiaoxiaoNeural', rate: 1, pitch: 1, volume: 0.85 };
+    player.prefetch('proxy cached sentence', opts);
+    assert.equal(env.connectedPorts.length, 1);
+    const port1 = env.connectedPorts[0];
+    const req1 = port1.posted[0];
+    port1.emitMessage({
+      type: 'boundary',
+      requestId: req1.requestId,
+      boundary: { offsetMs: 0, durationMs: 120, charOffset: 0, charLength: 5, text: 'proxy' }
+    });
+    port1.emitMessage({
+      type: 'audio',
+      requestId: req1.requestId,
+      base64: toBase64(new Uint8Array([11, 22, 33]))
+    });
+    port1.emitMessage({ type: 'done', requestId: req1.requestId });
+    await sleep(10);
+
+    // In-flight prefetchCache is cleared after settle, but proxyAudioCache retains the result
+    assert.equal(player.prefetchCache.size, 0);
+    assert.equal(player.proxyAudioCache.size, 1);
+
+    // Subsequent prefetch of the same sentence must reuse cache without opening a new Port
+    player.prefetch('proxy cached sentence', opts);
+    assert.equal(env.connectedPorts.length, 1, 'Repeated prefetch of cached proxy sentence must not open a new Port');
+
+    // Subsequent speak() must hit proxyAudioCache with zero extra Port
+    const words = [];
+    let ended = false;
+    let errFired = null;
+    await player.speak('proxy cached sentence', opts, {
+      onWord: (idx, len) => words.push([idx, len]),
+      onEnd: () => (ended = true),
+      onError: (e) => (errFired = e)
+    });
+
+    assert.equal(errFired, null);
+    assert.equal(env.connectedPorts.length, 1, 'speak() after proxy prefetch must hit proxyAudioCache with zero extra Port');
+    assert.equal(env.streams.length, 0);
+    assert.equal(env.decodeCalls.length, 1);
+    assert.deepEqual(Array.from(new Uint8Array(env.decodeCalls[0])), [11, 22, 33]);
+    env.flushRaf();
+    assert.deepEqual(words, [[0, 5]]);
+    env.createdSources[0].triggerEnded();
+    assert.equal(ended, true);
+
+    // LRU eviction beyond maxProxyCacheEntries (2): add s2, touch s1, add s3 -> s2 evicted
+    const finishProxy = async (text, bytes) => {
+      const p = player._synthesizeViaBackgroundProxy({ text, voice: opts.voice, rate: opts.rate, pitch: opts.pitch });
+      const port = env.connectedPorts[env.connectedPorts.length - 1];
+      const req = port.posted[0];
+      port.emitMessage({ type: 'audio', requestId: req.requestId, base64: toBase64(new Uint8Array(bytes)) });
+      port.emitMessage({ type: 'done', requestId: req.requestId });
+      await p;
+    };
+
+    await finishProxy('s2', [2, 2]);
+    assert.equal(player.proxyAudioCache.size, 2);
+    // Touch first entry via speak() to refresh its LRU position
+    await player.speak('proxy cached sentence', opts, {});
+    await finishProxy('s3', [3, 3]);
+    assert.equal(player.proxyAudioCache.size, 2);
+    assert.equal(player.proxyAudioCache.has(player._cacheKey('s2', opts)), false, 'Least recently used entry must be evicted');
+    assert.equal(player.proxyAudioCache.has(player._cacheKey('proxy cached sentence', opts)), true);
+    assert.equal(player.proxyAudioCache.has(player._cacheKey('s3', opts)), true);
+
+    // clearPrefetchCache() clears proxyAudioCache
+    player.clearPrefetchCache();
+    assert.equal(player.proxyAudioCache.size, 0);
+
+    // dispose() also clears proxyAudioCache
+    await finishProxy('s4', [4, 4]);
+    assert.equal(player.proxyAudioCache.size, 1);
+    player.dispose();
+    assert.equal(player.proxyAudioCache.size, 0);
+  });
+
+  it('P1-1: switchToProxy() catches chrome.runtime.connect and postMessage errors without hanging and emits onError', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    // Case 1: chrome.runtime.connect throws synchronously
+    env.mockChrome.runtime.connect = () => {
+      throw new Error('Extension context invalidated');
+    };
+
+    let err1 = null;
+    await player.speak('connect throws', { voice: 'v1' }, { onError: (e) => (err1 = e) });
+    const cspErr = new Error('Blocked by CSP');
+    cspErr.code = 'CSP_BLOCKED';
+    cspErr.offline = false;
+    env.streams[0].fail(cspErr);
+    await sleep(10);
+
+    assert.equal(player.useBackgroundProxy, false, 'useBackgroundProxy must remain false when switchToProxy fails');
+    assert.ok(err1, 'onError must be called when switchToProxy fails');
+    assert.equal(err1.code, 'CSP_BLOCKED');
+
+    // Case 2: proxyPort.postMessage throws synchronously
+    let createdBrokenPort = null;
+    env.mockChrome.runtime.connect = () => {
+      createdBrokenPort = {
+        disconnected: false,
+        onMessage: { addListener() {} },
+        onDisconnect: { addListener() {} },
+        postMessage() {
+          throw new Error('Attempting to use a disconnected port object');
+        },
+        disconnect() {
+          this.disconnected = true;
+        }
+      };
+      return createdBrokenPort;
+    };
+
+    let err2 = null;
+    await player.speak('postMessage throws', { voice: 'v1' }, { onError: (e) => (err2 = e) });
+    env.streams[1].emitMessage({ type: 'error', code: 'CSP_BLOCKED', offline: false, error: 'CSP' });
+    await sleep(10);
+
+    assert.equal(createdBrokenPort.disconnected, true, 'Broken proxyPort must be disconnected on postMessage failure');
+    assert.equal(player.useBackgroundProxy, false, 'useBackgroundProxy must be rolled back when postMessage throws');
+    assert.ok(err2, 'onError must be called when proxy postMessage throws');
+    assert.equal(err2.code, 'CSP_BLOCKED');
+  });
+
+  it('P1-1: _speakStreaming and _synthesizeViaBackgroundProxy catch port.postMessage throws, clean up port & abort listener, and report error', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+    player.useBackgroundProxy = true;
+
+    let brokenStreamPort = null;
+    env.mockChrome.runtime.connect = () => {
+      brokenStreamPort = {
+        disconnected: false,
+        onMessage: { addListener() {} },
+        onDisconnect: { addListener() {} },
+        postMessage() {
+          throw new Error('Port closed before postMessage');
+        },
+        disconnect() {
+          this.disconnected = true;
+        }
+      };
+      return brokenStreamPort;
+    };
+
+    // 1. _speakStreaming postMessage throw
+    let streamErr = null;
+    await player.speak('stream post throws', { voice: 'v1' }, { onError: (e) => (streamErr = e) });
+    assert.ok(streamErr, '_speakStreaming must call onError when port.postMessage throws');
+    assert.match(streamErr.message, /Port closed before postMessage/);
+    assert.equal(brokenStreamPort.disconnected, true, '_speakStreaming must disconnect port on postMessage failure');
+    assert.equal(player.currentPort, null);
+
+    // 2. _synthesizeViaBackgroundProxy postMessage throw cleans up abort listener & disconnects port
+    let removedAbortListener = false;
+    const fakeSignal = {
+      aborted: false,
+      addEventListener(type, fn) {
+        this._fn = fn;
+      },
+      removeEventListener(type, fn) {
+        if (type === 'abort' && fn === this._fn) {
+          removedAbortListener = true;
+        }
+      }
+    };
+
+    await assert.rejects(
+      player._synthesizeViaBackgroundProxy({ text: 'synth post throws', voice: 'v1', signal: fakeSignal }),
+      /Port closed before postMessage/
+    );
+    assert.equal(brokenStreamPort.disconnected, true, 'proxyPort must be disconnected when postMessage throws');
+    assert.equal(removedAbortListener, true, 'signal abort listener must be removed when postMessage throws');
+  });
+
+  it('P1-1: async securitypolicyviolation (connect-src to bing.com) triggers switchToProxy on subsequent zero-audio direct error and cleans up listener', async () => {
+    const docListeners = new Map();
+    const origDocument = globalThis.document;
+    globalThis.document = {
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (docListeners.has(type)) docListeners.get(type).delete(fn);
+      },
+      dispatch(type, ev) {
+        for (const fn of [...(docListeners.get(type) || [])]) fn(ev);
+      }
+    };
+
+    try {
+      const EdgeAudioPlayer = loadPlayerClass();
+      const player = new EdgeAudioPlayer();
+
+      let ended = false;
+      let errFired = null;
+      await player.speak('async csp page', { voice: 'v1', rate: 1, pitch: 1 }, {
+        onEnd: () => (ended = true),
+        onError: (e) => (errFired = e)
+      });
+
+      assert.equal(docListeners.get('securitypolicyviolation').size, 1, 'Must attach securitypolicyviolation listener');
+
+      // Unrelated CSP violation should be ignored
+      globalThis.document.dispatch('securitypolicyviolation', {
+        violatedDirective: 'img-src',
+        blockedURI: 'https://example.com/a.png'
+      });
+      assert.equal(docListeners.get('securitypolicyviolation').size, 1);
+
+      // Matching connect-src violation for speech.platform.bing.com
+      globalThis.document.dispatch('securitypolicyviolation', {
+        violatedDirective: 'connect-src',
+        blockedURI: 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+      });
+      assert.equal(docListeners.get('securitypolicyviolation').size, 0, 'Listener must be cleaned up once matched');
+
+      // Direct stream then fails with generic network error (no CSP_BLOCKED code)
+      env.streams[0].fail(new Error('WebSocket connection failed'));
+      await sleep(10);
+
+      assert.equal(errFired, null);
+      assert.equal(player.useBackgroundProxy, true);
+      assert.equal(env.connectedPorts.length, 1);
+
+      const proxyPort = env.connectedPorts[0];
+      const req = proxyPort.posted[0];
+      proxyPort.emitMessage({ type: 'audio', requestId: req.requestId, base64: toBase64(new Uint8Array([5, 6])) });
+      proxyPort.emitMessage({ type: 'done', requestId: req.requestId });
+      await sleep(10);
+
+      env.createdSources[0].triggerEnded();
+      assert.equal(ended, true);
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+
+  it('P1-1: first zero-audio WS_CONNECT_ERROR/WS_CLOSED switches to SW proxy; proxy failure emits onError without loop; mid-stream WS_CLOSED after audio does NOT switch', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer();
+
+    // 1. Zero-audio WS_CONNECT_ERROR switches to SW proxy and succeeds (persists useBackgroundProxy after audio/done)
+    let ended = false;
+    let err1 = null;
+    await player.speak('ws connect err', { voice: 'v1' }, {
+      onEnd: () => (ended = true),
+      onError: (e) => (err1 = e)
+    });
+    const wsErr = new Error('WebSocket error');
+    wsErr.code = 'WS_CONNECT_ERROR';
+    wsErr.offline = true;
+    env.streams[0].fail(wsErr);
+    await sleep(10);
+
+    assert.equal(err1, null);
+    assert.equal(player.useBackgroundProxy, false, 'Speculative proxy fallback must not persist useBackgroundProxy before audio/done');
+    assert.equal(env.connectedPorts.length, 1);
+    const proxyPort1 = env.connectedPorts[0];
+    const req1 = proxyPort1.posted[0];
+    proxyPort1.emitMessage({ type: 'audio', requestId: req1.requestId, base64: toBase64(new Uint8Array([1, 2])) });
+    assert.equal(player.useBackgroundProxy, true, 'useBackgroundProxy must persist once speculative proxy yields audio');
+    proxyPort1.emitMessage({ type: 'done', requestId: req1.requestId });
+    await sleep(10);
+    env.createdSources[0].triggerEnded();
+    assert.equal(ended, true);
+
+    // 2. Zero-audio WS_CLOSED switches to SW proxy; if SW proxy also fails, emits onError cleanly without infinite loop and keeps useBackgroundProxy=false
+    const player2 = new EdgeAudioPlayer();
+    let err2 = null;
+    await player2.speak('ws closed then proxy fail', { voice: 'v1' }, { onError: (e) => (err2 = e) });
+    env.streams[1].emitMessage({ type: 'error', code: 'WS_CLOSED', offline: true, error: 'WS closed before audio' });
+    await sleep(10);
+
+    assert.equal(player2.useBackgroundProxy, false, 'Speculative WS_CLOSED fallback must not prematurely lock useBackgroundProxy');
+    assert.equal(env.connectedPorts.length, 2);
+    const proxyPort2 = env.connectedPorts[1];
+    const req2 = proxyPort2.posted[0];
+    proxyPort2.emitMessage({
+      type: 'error',
+      requestId: req2.requestId,
+      code: 'WS_CONNECT_ERROR',
+      message: 'Proxy also offline',
+      offline: true
+    });
+    assert.equal(player2.useBackgroundProxy, false, 'When proxy also fails (real offline), useBackgroundProxy must stay false');
+    assert.ok(err2, 'SW proxy failure must propagate to onError without looping');
+    assert.equal(err2.message, 'Proxy also offline');
+    assert.equal(env.connectedPorts.length, 2, 'Must not open a second proxy port in a loop');
+
+    // 3. Mid-stream WS_CLOSED AFTER audio has already been received must NOT switch to SW proxy
+    const player3 = new EdgeAudioPlayer();
+    let err3 = null;
+    await player3.speak('mid stream close', { voice: 'v1' }, { onError: (e) => (err3 = e) });
+    env.streams[2].emitMessage({ type: 'audio', bytes: new Uint8Array([9, 9]) });
+    env.streams[2].emitMessage({ type: 'error', code: 'WS_CLOSED', offline: true, error: 'Mid-stream drop' });
+    await sleep(10);
+
+    assert.equal(player3.useBackgroundProxy, false, 'Mid-stream error after audio must NOT switch to SW proxy');
+    assert.equal(env.connectedPorts.length, 2, 'Must not open proxy port when audio was already received');
+    assert.ok(err3);
+    assert.equal(err3.code, 'WS_CLOSED');
+  });
+
+  it('P2-1: speculative proxy fallback on real offline (error or disconnect) keeps useBackgroundProxy=false; audio/done persists true; confirmed CSP_BLOCKED persists immediately; postMessage throw does not emit proxy_fallback', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+
+    // 1. Real offline: direct WS_CONNECT_ERROR -> speculative SW proxy returns error -> useBackgroundProxy stays false, next speak() still uses direct stream
+    const playerOffline = new EdgeAudioPlayer();
+    let errOffline = null;
+    await playerOffline.speak('offline sentence 1', { voice: 'v1' }, { onError: (e) => (errOffline = e) });
+    const offlineErr = new Error('Network offline');
+    offlineErr.code = 'WS_CONNECT_ERROR';
+    offlineErr.offline = true;
+    env.streams[0].fail(offlineErr);
+    await sleep(10);
+
+    assert.equal(playerOffline.useBackgroundProxy, false, 'Speculative switch must not set useBackgroundProxy immediately');
+    assert.equal(env.connectedPorts.length, 1);
+    const proxyOffline = env.connectedPorts[0];
+    const reqOffline = proxyOffline.posted[0];
+    proxyOffline.emitMessage({
+      type: 'error',
+      requestId: reqOffline.requestId,
+      code: 'WS_CONNECT_ERROR',
+      message: 'Offline in SW',
+      offline: true
+    });
+    assert.equal(playerOffline.useBackgroundProxy, false, 'useBackgroundProxy must remain false when proxy also errors');
+    assert.ok(errOffline);
+
+    // Also verify proxy onDisconnect during speculative fallback keeps useBackgroundProxy=false
+    let errDisc = null;
+    const streamsBeforeRecovery = env.streams.length;
+    await playerOffline.speak('offline sentence 2', { voice: 'v1' }, { onError: (e) => (errDisc = e) });
+    assert.equal(env.streams.length, streamsBeforeRecovery + 1, 'After network recovery, player must still try direct stream first');
+    env.streams[streamsBeforeRecovery].emitMessage({
+      type: 'error',
+      code: 'WS_CONNECT_ERROR',
+      offline: true,
+      error: 'Still offline'
+    });
+    await sleep(10);
+    assert.equal(playerOffline.useBackgroundProxy, false);
+    const proxyDisc = env.connectedPorts[1];
+    proxyDisc.emitDisconnect();
+    assert.equal(playerOffline.useBackgroundProxy, false, 'useBackgroundProxy must remain false when speculative proxy disconnects');
+    assert.ok(errDisc);
+    assert.equal(errDisc.offline, true);
+
+    // 2. Speculative fallback that yields 'done' (even without audio) persists useBackgroundProxy = true
+    const playerDone = new EdgeAudioPlayer();
+    let doneEnded = false;
+    await playerDone.speak('speculative done', { voice: 'v1' }, { onEnd: () => (doneEnded = true) });
+    const streamIdxDone = env.streams.length - 1;
+    env.streams[streamIdxDone].emitMessage({
+      type: 'error',
+      code: 'WS_CLOSED',
+      offline: true,
+      error: 'Closed early'
+    });
+    await sleep(10);
+    assert.equal(playerDone.useBackgroundProxy, false, 'Still false before proxy emits audio/done');
+    const proxyDone = env.connectedPorts[env.connectedPorts.length - 1];
+    const reqDone = proxyDone.posted[0];
+    proxyDone.emitMessage({ type: 'done', requestId: reqDone.requestId });
+    assert.equal(playerDone.useBackgroundProxy, true, 'Persists useBackgroundProxy=true when speculative proxy emits done');
+    assert.equal(doneEnded, true);
+
+    // 3. Confirmed CSP_BLOCKED persists useBackgroundProxy = true immediately before proxy responds
+    const playerCsp = new EdgeAudioPlayer();
+    await playerCsp.speak('confirmed csp', { voice: 'v1' }, {});
+    const streamIdxCsp = env.streams.length - 1;
+    env.streams[streamIdxCsp].emitMessage({
+      type: 'error',
+      code: 'CSP_BLOCKED',
+      offline: false,
+      error: 'CSP blocked'
+    });
+    assert.equal(playerCsp.useBackgroundProxy, true, 'Confirmed CSP_BLOCKED must immediately persist useBackgroundProxy=true');
+
+    // 4. Synchronous postMessage throw inside switchToProxy must NOT emit proxy_fallback before throwing
+    const playerThrow = new EdgeAudioPlayer();
+    env.mockChrome.runtime.connect = () => ({
+      onMessage: { addListener() {} },
+      onDisconnect: { addListener() {} },
+      postMessage() {
+        throw new Error('Port already disconnected');
+      },
+      disconnect() {}
+    });
+    const directPort = playerThrow._createDirectStreamPort(playerThrow._getDirectClient());
+    const receivedEvents = [];
+    directPort.onMessage.addListener((ev) => receivedEvents.push(ev));
+    directPort.postMessage({ text: 'throw order', voice: 'v1', rate: 1, pitch: 1 });
+    const streamIdxThrow = env.streams.length - 1;
+    env.streams[streamIdxThrow].emitMessage({
+      type: 'error',
+      code: 'CSP_BLOCKED',
+      offline: false,
+      error: 'CSP'
+    });
+    assert.equal(
+      receivedEvents.some((ev) => ev && ev.type === 'proxy_fallback'),
+      false,
+      'Must not emit proxy_fallback when nextProxy.postMessage throws synchronously'
+    );
+    assert.equal(
+      receivedEvents.some((ev) => ev && ev.type === 'error' && ev.code === 'CSP_BLOCKED'),
+      true,
+      'Original error must still be emitted when switchToProxy fails'
+    );
   });
 });

@@ -1,5 +1,7 @@
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 
 function createMockRange(rect, startContainer, opts = {}) {
   const { clientRects = [rect], boundingRect = rect } = opts;
@@ -31,7 +33,21 @@ function setupMockBrowser() {
     }
   };
 
-  const docEl = { tagName: 'HTML', appendChild: (el) => head.appendChild(el) };
+  const docAttrs = new Map();
+  const docEl = {
+    tagName: 'HTML',
+    dataset: {},
+    setAttribute(name, val) {
+      docAttrs.set(name, String(val));
+    },
+    getAttribute(name) {
+      return docAttrs.has(name) ? docAttrs.get(name) : null;
+    },
+    removeAttribute(name) {
+      docAttrs.delete(name);
+    },
+    appendChild: (el) => head.appendChild(el)
+  };
   const body = { tagName: 'BODY', parentElement: docEl };
 
   globalThis.CSS = { highlights: highlightsMap };
@@ -76,6 +92,9 @@ function setupMockBrowser() {
     scrollCalls,
     highlightsMap,
     styleElements,
+    head,
+    docEl,
+    docAttrs,
     body,
     getComputedStyleCalls: () => computedStyleCalls,
     resetComputedStyleCalls: () => {
@@ -121,18 +140,107 @@ describe('highlighter module (P1-14, P1-8, dual highlight, 6s scroll pause)', ()
     assert.equal(typeof ReaderHighlighter, 'function');
   });
 
-  it('applies highlight themes and updates existing style element', () => {
+  it('P1-11: applyTheme/setTheme switches data-cr-theme without injecting any <style> element (CSP-safe)', () => {
     const h = new ReaderHighlighter();
     assert.equal(h.supportsCustomHighlight(), true);
 
     h.applyTheme('mint');
-    const styleEl = document.getElementById('chrome-reader-highlight-theme');
-    assert.ok(styleEl);
-    assert.ok(styleEl.textContent.includes('#0f8'));
+    assert.equal(env.docEl.getAttribute('data-cr-theme'), 'mint');
+    assert.equal(env.docEl.dataset.crTheme, 'mint');
+    assert.equal(document.getElementById('chrome-reader-highlight-theme'), null);
+    assert.equal(env.head.children.length, 0);
 
-    // Fallback to amber for unknown theme and reuse existing style element
+    h.setTheme('sky');
+    assert.equal(env.docEl.getAttribute('data-cr-theme'), 'sky');
+
+    h.applyTheme('lavender');
+    assert.equal(env.docEl.getAttribute('data-cr-theme'), 'lavender');
+
+    h.applyTheme('rose');
+    assert.equal(env.docEl.getAttribute('data-cr-theme'), 'rose');
+
+    // Fallback to amber for unknown theme
     h.applyTheme('nonexistent');
-    assert.ok(styleEl.textContent.includes('#ff0'));
+    assert.equal(env.docEl.getAttribute('data-cr-theme'), 'amber');
+    assert.equal(env.head.children.length, 0);
+
+    // Compatible with minimal mock documentElement lacking dataset
+    const attrsOnly = new Map();
+    globalThis.document.documentElement = {
+      setAttribute: (k, v) => attrsOnly.set(k, String(v)),
+      removeAttribute: (k) => attrsOnly.delete(k)
+    };
+    h.applyTheme('mint');
+    assert.equal(attrsOnly.get('data-cr-theme'), 'mint');
+  });
+
+  it('P1-11: detectDarkBackground sets data-cr-dark based on ancestor luminance and clear() cleans up', () => {
+    const h = new ReaderHighlighter();
+
+    // Dark ancestor element
+    const darkSection = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'rgb(18, 24, 38)' }
+    };
+    const darkText = { nodeType: 3, parentElement: darkSection };
+    assert.equal(h.detectDarkBackground(darkText), true);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '1');
+    assert.equal(env.docEl.dataset.crDark, '1');
+
+    // Transparent child falls back to dark body
+    const transparentChild = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'rgba(0, 0, 0, 0)' }
+    };
+    env.body._computedStyle = { backgroundColor: 'rgba(20, 20, 20, 0.95)' };
+    assert.equal(h.detectDarkBackground(transparentChild), true);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '1');
+
+    // Light ancestor overrides dark body
+    const lightCard = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'rgb(250, 250, 250)' }
+    };
+    assert.equal(h.detectDarkBackground(lightCard), false);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '0');
+
+    // All transparent defaults to light (0)
+    env.body._computedStyle = { backgroundColor: 'transparent' };
+    env.docEl._computedStyle = { backgroundColor: 'rgba(0, 0, 0, 0)' };
+    assert.equal(h.detectDarkBackground(null), false);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '0');
+
+    // highlightSentence triggers dark detection and clear() removes data-cr-dark
+    const darkRange = createMockRange({ top: 700, height: 20, width: 100 }, darkText);
+    h.highlightSentence([darkRange], { scroll: false });
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '1');
+    h.clear();
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), null);
+    assert.equal('crDark' in env.docEl.dataset, false);
+  });
+
+  it('P1-11: static highlight.css defines light and dark theme rules for all themes', () => {
+    const cssPath = path.join(__dirname, '..', 'content', 'highlight.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+
+    for (const theme of ['amber', 'sky', 'mint', 'lavender', 'rose']) {
+      assert.ok(
+        css.includes(`html[data-cr-theme="${theme}"]`),
+        `highlight.css should define light rule for ${theme}`
+      );
+      assert.ok(
+        css.includes(`html[data-cr-dark="1"][data-cr-theme="${theme}"]`),
+        `highlight.css should define dark rule for ${theme}`
+      );
+    }
+    assert.ok(css.includes('--cr-sentence-bg'));
+    assert.ok(css.includes('--cr-word-bg'));
+    assert.ok(css.includes('--cr-word-color'));
+    assert.ok(css.includes('::highlight(chrome-reader-sentence)'));
+    assert.ok(css.includes('::highlight(chrome-reader-word)'));
   });
 
   it('highlights sentence and word in dual layers and clears them cleanly', () => {
@@ -314,5 +422,83 @@ describe('highlighter module (P1-14, P1-8, dual highlight, 6s scroll pause)', ()
     });
     h.scrollRangesToCenter([emptyRange], { force: true });
     assert.equal(env.scrollCalls.length, 1);
+  });
+
+  it('P1-3: _parseOpaqueRgb supports percentage alpha and rejects < 0.5 translucent overlays to prevent polarity inversion', () => {
+    const h = new ReaderHighlighter();
+
+    // Percentage alpha parsing
+    assert.deepEqual(h._parseOpaqueRgb('rgb(15 23 42 / 90%)'), { r: 15, g: 23, b: 42 });
+    assert.deepEqual(h._parseOpaqueRgb('rgb(15 23 42 / 50%)'), { r: 15, g: 23, b: 42 });
+    assert.equal(h._parseOpaqueRgb('rgba(255, 255, 255, 8%)'), null);
+    assert.equal(h._parseOpaqueRgb('rgb(255 255 255 / 49%)'), null);
+    assert.equal(h._parseOpaqueRgb('rgba(255, 255, 255, 0.1)'), null);
+    assert.equal(h._parseOpaqueRgb('rgba(0, 0, 0, 0.1)'), null);
+    assert.equal(h._parseOpaqueRgb('oklch(0.2 0.03 260)'), null);
+
+    // Dark page with Tailwind bg-white/10 card must NOT invert to light
+    env.body._computedStyle = { backgroundColor: 'rgb(15 23 42 / 95%)' };
+    const darkCard = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'rgba(255, 255, 255, 0.1)' }
+    };
+    const darkCardText = { nodeType: 3, parentElement: darkCard };
+    assert.equal(h.detectDarkBackground(darkCardText), true);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '1');
+
+    // Light page with Tailwind bg-black/10 card must NOT invert to dark
+    env.body._computedStyle = { backgroundColor: 'rgb(255, 255, 255)' };
+    const lightCard = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'rgba(0, 0, 0, 0.1)' }
+    };
+    const lightCardText = { nodeType: 3, parentElement: lightCard };
+    assert.equal(h.detectDarkBackground(lightCardText), false);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '0');
+  });
+
+  it('P1-3: detectDarkBackground falls back to foreground color and documentElement colorScheme when background is unparseable (oklch/gradient)', () => {
+    const h = new ReaderHighlighter();
+
+    // Unparseable oklch / color(srgb ...) background -> fallback to light foreground text => dark mode
+    env.body._computedStyle = { backgroundColor: 'oklch(0.18 0.02 260)' };
+    env.docEl._computedStyle = { backgroundColor: 'transparent', colorScheme: 'normal' };
+    const oklchSection = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'color(srgb 0.1 0.1 0.12)', color: 'rgb(240, 244, 248)' }
+    };
+    const oklchText = { nodeType: 3, parentElement: oklchSection };
+    assert.equal(h.detectDarkBackground(oklchText), true);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '1');
+
+    // Unparseable background with dark foreground text -> light mode
+    const darkTextSection = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'transparent', color: 'rgb(24, 24, 27)' }
+    };
+    assert.equal(h.detectDarkBackground(darkTextSection), false);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '0');
+
+    // Unparseable background AND unparseable foreground -> fallback to html color-scheme: dark
+    const noColorSection = {
+      nodeType: 1,
+      parentElement: env.body,
+      _computedStyle: { backgroundColor: 'transparent', color: 'oklch(0.9 0 0)' }
+    };
+    env.docEl._computedStyle = { backgroundColor: 'transparent', colorScheme: 'dark' };
+    assert.equal(h.detectDarkBackground(noColorSection), true);
+    assert.equal(env.docEl.getAttribute('data-cr-dark'), '1');
+
+    // color-scheme: light dark uses matchMedia('(prefers-color-scheme: dark)')
+    env.docEl._computedStyle = { backgroundColor: 'transparent', colorScheme: 'light dark' };
+    globalThis.window.matchMedia = (q) => ({ matches: q === '(prefers-color-scheme: dark)' });
+    assert.equal(h.detectDarkBackground(noColorSection), true);
+
+    globalThis.window.matchMedia = () => ({ matches: false });
+    assert.equal(h.detectDarkBackground(noColorSection), false);
   });
 });

@@ -619,3 +619,425 @@ test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWith
     (err) => err.name === 'AbortError'
   );
 });
+
+test('llm-client (P1-3): streamOpenAiTextTask enforces totalTimeoutMs even with keep-alive heartbeats and cancels reader', async () => {
+  const encoder = new TextEncoder();
+
+  for (const [fnName, expectedPattern] of [
+    ['summarizeStreamWithOpenAI', /摘要.*超时/],
+    ['translateStreamWithOpenAI', /翻译.*超时/]
+  ]) {
+    let cancelCalls = 0;
+    let aborted = false;
+    let keepAliveSent = 0;
+    await assert.rejects(
+      () =>
+        llm[fnName]({
+          apiKey: 'sk-1',
+          text: 'Keep-alive total timeout test',
+          timeoutMs: 200,
+          totalTimeoutMs: 45,
+          fetchImpl: async (_url, init) => {
+            init.signal.addEventListener('abort', () => {
+              aborted = true;
+            });
+            return {
+              ok: true,
+              status: 200,
+              headers: { get: () => 'text/event-stream' },
+              body: {
+                getReader: () => ({
+                  read: () =>
+                    new Promise((resolve, reject) => {
+                      if (init.signal.aborted) {
+                        const e = new Error('aborted');
+                        e.name = 'AbortError';
+                        reject(e);
+                        return;
+                      }
+                      if (keepAliveSent >= 12) {
+                        resolve({ value: undefined, done: true });
+                        return;
+                      }
+                      const t = setTimeout(() => {
+                        init.signal.removeEventListener('abort', onAbort);
+                        keepAliveSent += 1;
+                        resolve({ value: encoder.encode(': keep-alive\n\n'), done: false });
+                      }, 10);
+                      const onAbort = () => {
+                        clearTimeout(t);
+                        const e = new Error('aborted');
+                        e.name = 'AbortError';
+                        reject(e);
+                      };
+                      init.signal.addEventListener('abort', onAbort, { once: true });
+                    }),
+                  cancel: async () => {
+                    cancelCalls += 1;
+                  }
+                })
+              }
+            };
+          }
+        }),
+      expectedPattern
+    );
+    assert.equal(aborted, true, `${fnName} must abort signal on totalTimeoutMs`);
+    assert.equal(cancelCalls, 1, `${fnName} must cancel reader on totalTimeoutMs`);
+  }
+});
+
+test('llm-client (P1-3): streamOpenAiTextTask aborts on sseBuffer overflow beyond maxBufferChars and cancels reader', async () => {
+  const encoder = new TextEncoder();
+  let aborted = false;
+  let cancelCalls = 0;
+  let chunkCount = 0;
+
+  await assert.rejects(
+    () =>
+      llm.summarizeStreamWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'Buffer overflow test',
+        maxBufferChars: 64,
+        fetchImpl: async (_url, init) => {
+          init.signal.addEventListener('abort', () => {
+            aborted = true;
+          });
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'text/event-stream' },
+            body: {
+              getReader: () => ({
+                read: async () => {
+                  if (chunkCount >= 5) return { value: undefined, done: true };
+                  chunkCount += 1;
+                  // Send chunks without any newline so sseBuffer grows past 64 chars
+                  return { value: encoder.encode('A'.repeat(40)), done: false };
+                },
+                cancel: async () => {
+                  cancelCalls += 1;
+                }
+              })
+            }
+          };
+        }
+      }),
+    /缓冲区超限|超出.*上限/
+  );
+  assert.equal(chunkCount, 2);
+  assert.equal(aborted, true, 'must abort controller on sseBuffer overflow');
+  assert.equal(cancelCalls, 1, 'must cancel reader on sseBuffer overflow');
+});
+
+test('llm-client (P1-3): streamOpenAiTextTask detects SSE error frames, redacts secrets, and cleans up reader safely', async () => {
+  const encoder = new TextEncoder();
+
+  // Case 1: Object error with sk- secret in HTTP 200 SSE stream + reader.cancel() rejects (must be swallowed)
+  let cancelCalls = 0;
+  let aborted = false;
+  const errChunks = [
+    'data: {"choices":[{"delta":{"content":"部分内容"}}]}\n\n',
+    'data: {"error":{"message":"Invalid key sk-proj-SECRET1234567890_LEAK in stream"}}\n\n'
+  ];
+  let idx = 0;
+  await assert.rejects(
+    () =>
+      llm.summarizeStreamWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'SSE error frame test',
+        fetchImpl: async (_url, init) => {
+          init.signal.addEventListener('abort', () => {
+            aborted = true;
+          });
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'text/event-stream' },
+            body: {
+              getReader: () => ({
+                read: async () =>
+                  idx < errChunks.length
+                    ? { value: encoder.encode(errChunks[idx++]), done: false }
+                    : { value: undefined, done: true },
+                cancel: async () => {
+                  cancelCalls += 1;
+                  throw new Error('cancel failure should be swallowed');
+                }
+              })
+            }
+          };
+        }
+      }),
+    (err) => {
+      assert.ok(!err.message.includes('SECRET1234567890_LEAK'), 'must redact sk- secret in SSE error');
+      assert.ok(err.message.includes('sk-***'), 'must show redacted sk-***');
+      return true;
+    }
+  );
+  assert.equal(aborted, true);
+  assert.equal(cancelCalls, 1);
+
+  // Case 2: String error and empty error object in SSE stream
+  for (const line of [
+    'data: {"error":"upstream overloaded"}\n\n',
+    'data: {"error":{}}\n\n'
+  ]) {
+    let sent = false;
+    await assert.rejects(
+      () =>
+        llm.summarizeStreamWithOpenAI({
+          apiKey: 'sk-1',
+          text: 'SSE error variants',
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'text/event-stream' },
+            body: {
+              getReader: () => ({
+                read: async () => {
+                  if (!sent) {
+                    sent = true;
+                    return { value: encoder.encode(line), done: false };
+                  }
+                  return { value: undefined, done: true };
+                }
+              })
+            }
+          })
+        }),
+      /错误|报错/
+    );
+  }
+
+  // Case 3: Normal stream completion does NOT call reader.cancel()
+  let normalCancelCalls = 0;
+  let doneSent = false;
+  const okRes = await llm.summarizeStreamWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Normal completion reader check',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (!doneSent) {
+              doneSent = true;
+              return {
+                value: encoder.encode('data: {"choices":[{"delta":{"content":"正常结束。"}}]}\n\n'),
+                done: false
+              };
+            }
+            return { value: undefined, done: true };
+          },
+          cancel: async () => {
+            normalCancelCalls += 1;
+          }
+        })
+      }
+    })
+  });
+  assert.equal(okRes.summary, '正常结束。');
+  assert.equal(normalCancelCalls, 0, 'must not call reader.cancel() when stream completed normally');
+});
+
+test('llm-client (P1-7): normalizeChatCompletionsUrl rejects credential URLs and SSRF/link-local/unspecified hosts while allowing localhost Ollama', () => {
+  // Reject URLs containing username or password
+  for (const credUrl of [
+    'https://user:pass@api.openai.com/v1',
+    'https://user@api.openai.com/v1',
+    'https://:pass@api.openai.com/v1',
+    'http://user:pass@127.0.0.1:11434/v1'
+  ]) {
+    assert.throws(
+      () => llm.normalizeChatCompletionsUrl(credUrl),
+      /用户名|密码|凭据/,
+      `expected credential URL to be rejected: ${credUrl}`
+    );
+  }
+
+  // Reject cloud metadata, link-local, and unspecified addresses
+  for (const blockedUrl of [
+    'https://169.254.169.254/latest/meta-data/',
+    'http://169.254.169.254/v1',
+    'https://169.254.0.1/v1',
+    'https://0.0.0.0/v1',
+    'http://0.0.0.0:11434/v1',
+    'https://[::]/v1',
+    'http://[::]:11434/v1',
+    'https://[fe80::1]/v1',
+    'https://[::ffff:169.254.169.254]/v1',
+    'https://[::ffff:0.0.0.0]/v1',
+    'https://metadata.google.internal/v1'
+  ]) {
+    assert.throws(
+      () => llm.normalizeChatCompletionsUrl(blockedUrl),
+      /元数据|链路本地|未指定|不允许|禁止/,
+      `expected SSRF/blocked URL to be rejected: ${blockedUrl}`
+    );
+  }
+
+  // Legal local Ollama endpoints remain allowed
+  assert.equal(
+    llm.normalizeChatCompletionsUrl('http://localhost:11434/v1'),
+    'http://localhost:11434/v1/chat/completions'
+  );
+  assert.equal(
+    llm.normalizeChatCompletionsUrl('http://127.0.0.1:11434/v1'),
+    'http://127.0.0.1:11434/v1/chat/completions'
+  );
+  assert.equal(
+    llm.normalizeChatCompletionsUrl('http://[::1]:11434/v1'),
+    'http://[::1]:11434/v1/chat/completions'
+  );
+});
+
+test('llm-client (P1-5): selection scope omits page title and short summary appends concise constraint in non-streaming and streaming tasks', async () => {
+  const captured = [];
+  const jsonFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    captured.push(body.messages[1].content);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: '精炼结果。' } }] })
+    };
+  };
+
+  // 1. Non-streaming summary: selection + short text -> no title, has short-text constraint
+  await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    title: '整页干扰标题',
+    text: '这是一段很短的选中文本，大约三十个字左右。',
+    fetchImpl: jsonFetch
+  });
+  const selShortMsg = captured.at(-1);
+  assert.ok(!selShortMsg.includes('标题：'), 'selection summary must not include title prefix');
+  assert.ok(!selShortMsg.includes('整页干扰标题'), 'selection summary must not include page title');
+  assert.match(selShortMsg, /原文较短/, 'short summary must include concise constraint');
+
+  // 2. Non-streaming summary: selection + long text (>=300 chars) -> no title, no short-text constraint
+  await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    title: '整页干扰标题',
+    text: '这是一段较长的选中文本内容。'.repeat(30),
+    fetchImpl: jsonFetch
+  });
+  const selLongMsg = captured.at(-1);
+  assert.ok(!selLongMsg.includes('标题：'), 'long selection summary must not include title prefix');
+  assert.ok(!selLongMsg.includes('原文较短'), 'long summary must not include short-text constraint');
+
+  // 3. Non-streaming summary: page + short text -> includes title and short-text constraint
+  await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    title: '整页真实标题',
+    text: '短页面正文内容。',
+    fetchImpl: jsonFetch
+  });
+  const pageShortMsg = captured.at(-1);
+  assert.ok(pageShortMsg.includes('标题：整页真实标题\n\n'), 'page summary must include title');
+  assert.match(pageShortMsg, /原文较短/, 'short page summary must include concise constraint');
+
+  // 4. Non-streaming summary: page + long text -> includes title, no short-text constraint
+  await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    title: '整页真实标题',
+    text: '长页面正文内容测试。'.repeat(40),
+    fetchImpl: jsonFetch
+  });
+  const pageLongMsg = captured.at(-1);
+  assert.ok(pageLongMsg.includes('标题：整页真实标题\n\n'), 'long page summary must include title');
+  assert.ok(!pageLongMsg.includes('原文较短'), 'long page summary must not include short-text constraint');
+
+  // 5. Non-streaming translate: selection omits title and never appends short-text constraint; page includes title
+  await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    title: 'English Page Title',
+    text: 'Short selected sentence.',
+    fetchImpl: jsonFetch
+  });
+  const transSelMsg = captured.at(-1);
+  assert.ok(!transSelMsg.includes('标题：'), 'selection translate must not include title');
+  assert.ok(!transSelMsg.includes('English Page Title'), 'selection translate must not include page title');
+  assert.ok(!transSelMsg.includes('原文较短'), 'translate must not include summary short-text constraint');
+
+  await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    title: 'English Page Title',
+    text: 'Short page sentence.',
+    fetchImpl: jsonFetch
+  });
+  const transPageMsg = captured.at(-1);
+  assert.ok(transPageMsg.includes('标题：English Page Title\n\n'), 'page translate must include title');
+  assert.ok(!transPageMsg.includes('原文较短'), 'page translate must not include summary short-text constraint');
+
+  // 6. Streaming summary & translate follow the exact same prompt rules
+  const encoder = new TextEncoder();
+  const makeSseFetch = () => async (_url, init) => {
+    const body = JSON.parse(init.body);
+    captured.push(body.messages[1].content);
+    let sent = false;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (!sent) {
+              sent = true;
+              return {
+                value: encoder.encode('data: {"choices":[{"delta":{"content":"流式结果。"}}]}\n\n'),
+                done: false
+              };
+            }
+            return { value: undefined, done: true };
+          }
+        })
+      }
+    };
+  };
+
+  await llm.summarizeStreamWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    title: '流式整页标题',
+    text: '短选区流式摘要测试。',
+    fetchImpl: makeSseFetch()
+  });
+  const streamSelShort = captured.at(-1);
+  assert.ok(!streamSelShort.includes('标题：'), 'streaming selection summary must omit title');
+  assert.ok(!streamSelShort.includes('流式整页标题'), 'streaming selection summary must omit page title');
+  assert.match(streamSelShort, /原文较短/, 'streaming short summary must include concise constraint');
+
+  await llm.summarizeStreamWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    title: '流式整页标题',
+    text: '长文章流式摘要内容。'.repeat(40),
+    fetchImpl: makeSseFetch()
+  });
+  const streamPageLong = captured.at(-1);
+  assert.ok(streamPageLong.includes('标题：流式整页标题\n\n'), 'streaming page summary must include title');
+  assert.ok(!streamPageLong.includes('原文较短'), 'streaming long summary must not include short-text constraint');
+
+  await llm.translateStreamWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    title: 'Stream Page Title',
+    text: 'Short stream translate.',
+    fetchImpl: makeSseFetch()
+  });
+  const streamTransSel = captured.at(-1);
+  assert.ok(!streamTransSel.includes('标题：'), 'streaming selection translate must omit title');
+  assert.ok(!streamTransSel.includes('Stream Page Title'), 'streaming selection translate must omit page title');
+  assert.ok(!streamTransSel.includes('原文较短'), 'streaming translate must not include summary short-text constraint');
+});

@@ -16,6 +16,7 @@
     skipUrls: true,
     skipCitations: true,
     highlightTheme: 'amber',
+    uiTheme: 'dark',
     llmBaseUrl: 'https://api.openai.com/v1',
     llmModel: 'gpt-4o-mini',
     llmTemperature: 0.3,

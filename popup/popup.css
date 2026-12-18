@@ -37,73 +37,6 @@ body {
   color: #94a3b8;
 }
 
-.primary-btn {
-  padding: 7px 6px;
-  border: none;
-  border-radius: 8px;
-  background: #3b82f6;
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.15s ease;
-}
-
-.primary-btn:hover {
-  background: #2563eb;
-}
-
-.quick-actions {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
-}
-
-.quick-actions.two-col {
-  grid-template-columns: 1fr 1fr;
-}
-
-.summary-btn.translate {
-  background: rgba(13, 148, 136, 0.28);
-  border-color: rgba(45, 212, 191, 0.45);
-  color: #ccfbf1;
-}
-
-.summary-btn.translate:hover {
-  background: rgba(13, 148, 136, 0.48);
-  border-color: rgba(94, 234, 212, 0.7);
-}
-
-.summary-btn {
-  padding: 7px 6px;
-  border: 1px solid rgba(139, 92, 246, 0.45);
-  border-radius: 8px;
-  background: rgba(124, 58, 237, 0.28);
-  color: #ede9fe;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease;
-}
-
-.summary-btn:hover {
-  background: rgba(124, 58, 237, 0.48);
-  border-color: rgba(167, 139, 250, 0.7);
-}
-
-.summary-btn.secondary {
-  background: rgba(30, 41, 59, 0.85);
-  border-color: rgba(148, 163, 184, 0.25);
-  color: #e2e8f0;
-}
-
-.summary-btn.secondary:hover {
-  background: rgba(51, 65, 85, 0.9);
-  border-color: rgba(167, 139, 250, 0.55);
-}
-
 .text-input,
 .text-area {
   width: 100%;
@@ -333,6 +266,7 @@ input[type="range"] {
 .llm-test-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -360,9 +294,10 @@ input[type="range"] {
 .test-status {
   font-size: 11px;
   color: #94a3b8;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1 1 160px;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .test-status.ok {

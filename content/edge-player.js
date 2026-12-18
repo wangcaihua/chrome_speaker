@@ -39,6 +39,32 @@
     return Number.isFinite(n) ? n : fallback;
   }
 
+  function createLocalPlaybackError(code, message, cause) {
+    const err = new Error(message || (cause && cause.message) || 'Audio playback error');
+    err.code = code;
+    err.offline = false;
+    if (cause) err.cause = cause;
+    return err;
+  }
+
+  function classifyPlayErrorCode(err) {
+    if (err && err.name === 'NotAllowedError') return 'AUTOPLAY_BLOCKED';
+    const msg = err && err.message ? String(err.message) : '';
+    if (/notallowed|autoplay|user gesture/i.test(msg)) return 'AUTOPLAY_BLOCKED';
+    return 'AUDIO_DECODE_ERROR';
+  }
+
+  function normalizeBoundary(raw) {
+    const b = raw && raw.boundary ? raw.boundary : raw || {};
+    return {
+      offsetMs: b.offsetMs,
+      durationMs: b.durationMs,
+      charIndex: b.charIndex !== undefined ? b.charIndex : b.charOffset,
+      length: b.length !== undefined ? b.length : b.charLength,
+      text: b.text
+    };
+  }
+
   class EdgeAudioPlayer {
     constructor(config = {}) {
       this.audioCtx = null;
@@ -52,8 +78,14 @@
       this.activeToken = 0;
       this.prefetchCache = new Map();
       this.prefetchControllers = new Map();
+      this.proxyAudioCache = new Map();
       this._directClient = null;
+      this.chromeApi = config.chromeApi || null;
+      this.useBackgroundProxy = false;
+      this._proxyReqSeq = 0;
       this.maxPrefetchEntries = 16;
+      this.maxProxyCacheEntries =
+        typeof config.maxProxyCacheEntries === 'number' ? config.maxProxyCacheEntries : 12;
       this.sourceOpenTimeoutMs =
         typeof config.sourceOpenTimeoutMs === 'number' ? config.sourceOpenTimeoutMs : 800;
       this.mseSupported =
@@ -135,6 +167,27 @@
       }
       this.prefetchControllers.clear();
       this.prefetchCache.clear();
+      this.proxyAudioCache.clear();
+    }
+
+    _getProxyAudioCache(key) {
+      if (!this.proxyAudioCache.has(key)) return null;
+      const val = this.proxyAudioCache.get(key);
+      this.proxyAudioCache.delete(key);
+      this.proxyAudioCache.set(key, val);
+      return val;
+    }
+
+    _setProxyAudioCache(key, value) {
+      if (!value || !value.audioBytes || value.audioBytes.byteLength === 0) return;
+      if (this.proxyAudioCache.has(key)) {
+        this.proxyAudioCache.delete(key);
+      }
+      this.proxyAudioCache.set(key, value);
+      while (this.proxyAudioCache.size > this.maxProxyCacheEntries) {
+        const firstKey = this.proxyAudioCache.keys().next().value;
+        this.proxyAudioCache.delete(firstKey);
+      }
     }
 
     _cacheKey(text, options = {}) {
@@ -201,34 +254,377 @@
       return null;
     }
 
-    _createDirectStreamPort(directClient) {
+    _getChromeApi() {
+      if (this.chromeApi) return this.chromeApi;
+      if (typeof chrome !== 'undefined' && chrome) return chrome;
+      return globalScope.chrome || null;
+    }
+
+    _canUseBackgroundProxy() {
+      const api = this._getChromeApi();
+      return Boolean(api && api.runtime && typeof api.runtime.connect === 'function');
+    }
+
+    _nextProxyRequestId() {
+      this._proxyReqSeq += 1;
+      return `cr-tts-${this._proxyReqSeq}`;
+    }
+
+    _createBackgroundProxyPort() {
+      const api = this._getChromeApi();
+      const bgPort = api.runtime.connect({ name: 'cr-edge-tts' });
       const msgListeners = [];
-      let controller = null;
+      const discListeners = [];
       let closed = false;
+      let sawTerminal = false;
+      let activeRequestId = null;
+
       const emit = (ev) => {
         if (closed) return;
         for (const fn of msgListeners) fn(ev);
       };
+
+      const disconnectBg = () => {
+        if (closed) return;
+        closed = true;
+        msgListeners.length = 0;
+        discListeners.length = 0;
+        try {
+          bgPort.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+
+      bgPort.onMessage.addListener((msg) => {
+        if (closed || !msg) return;
+        if (
+          msg.requestId !== undefined &&
+          activeRequestId !== null &&
+          msg.requestId !== activeRequestId
+        ) {
+          return;
+        }
+        if (msg.type === 'audio') {
+          const bytes =
+            msg.bytes instanceof Uint8Array
+              ? msg.bytes
+              : typeof msg.base64 === 'string' && msg.base64
+                ? base64ToUint8Array(msg.base64)
+                : typeof msg.data === 'string' && msg.data
+                  ? base64ToUint8Array(msg.data)
+                  : null;
+          if (bytes) {
+            emit({ type: 'audio', bytes });
+          }
+          return;
+        }
+        if (msg.type === 'boundary') {
+          emit({ type: 'boundary', ...normalizeBoundary(msg) });
+          return;
+        }
+        if (msg.type === 'done') {
+          sawTerminal = true;
+          emit({ type: 'done' });
+          return;
+        }
+        if (msg.type === 'error') {
+          sawTerminal = true;
+          emit({
+            type: 'error',
+            offline: typeof msg.offline === 'boolean' ? msg.offline : true,
+            code: msg.code,
+            error: msg.message || msg.error || 'Edge TTS proxy error'
+          });
+        }
+      });
+
+      if (bgPort.onDisconnect && typeof bgPort.onDisconnect.addListener === 'function') {
+        bgPort.onDisconnect.addListener(() => {
+          if (closed || sawTerminal) return;
+          closed = true;
+          const listeners = [...discListeners];
+          msgListeners.length = 0;
+          discListeners.length = 0;
+          for (const fn of listeners) fn();
+        });
+      }
+
       return {
         onMessage: { addListener: (fn) => msgListeners.push(fn) },
-        onDisconnect: { addListener: () => {} },
+        onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+        disconnect: disconnectBg,
+        postMessage: (req) => {
+          if (closed) return;
+          activeRequestId = this._nextProxyRequestId();
+          bgPort.postMessage({
+            type: 'synthesize',
+            requestId: activeRequestId,
+            text: req.text,
+            voice: req.voice,
+            rate: req.rate,
+            pitch: req.pitch,
+            priority: req.priority || 'high'
+          });
+        }
+      };
+    }
+
+    _synthesizeViaBackgroundProxy({ text, voice, rate, pitch, priority = 'low', signal } = {}) {
+      return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) {
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+          return;
+        }
+
+        let proxyPort;
+        try {
+          proxyPort = this._createBackgroundProxyPort();
+        } catch (err) {
+          reject(err);
+          return;
+        }
+
+        const chunks = [];
+        const boundaries = [];
+        let settled = false;
+
+        const finish = (ok, val) => {
+          if (settled) return;
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          try {
+            proxyPort.disconnect();
+          } catch {
+            // Ignore
+          }
+          if (ok) resolve(val);
+          else reject(val);
+        };
+
+        const onAbort = () => {
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          finish(false, abortErr);
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+        proxyPort.onMessage.addListener((ev) => {
+          if (settled || !ev) return;
+          if (ev.type === 'audio' && ev.bytes) {
+            chunks.push(ev.bytes);
+            return;
+          }
+          if (ev.type === 'boundary') {
+            boundaries.push(normalizeBoundary(ev));
+            return;
+          }
+          if (ev.type === 'done') {
+            const result = {
+              audioBytes: concatUint8Arrays(chunks),
+              audioBase64: '',
+              boundaries
+            };
+            this._setProxyAudioCache(this._cacheKey(text, { voice, rate, pitch }), result);
+            finish(true, result);
+            return;
+          }
+          if (ev.type === 'error') {
+            const err = new Error(ev.error || 'Edge TTS proxy error');
+            err.offline = typeof ev.offline === 'boolean' ? ev.offline : true;
+            if (ev.code) err.code = ev.code;
+            finish(false, err);
+          }
+        });
+
+        proxyPort.onDisconnect.addListener(() => {
+          const err = new Error('Edge TTS proxy disconnected unexpectedly');
+          err.offline = true;
+          finish(false, err);
+        });
+
+        try {
+          proxyPort.postMessage({ text, voice, rate, pitch, priority });
+        } catch (err) {
+          finish(false, err);
+        }
+      });
+    }
+
+    _createDirectStreamPort(directClient) {
+      const msgListeners = [];
+      const discListeners = [];
+      let controller = null;
+      let proxyPort = null;
+      let activeCspCleanup = null;
+      let closed = false;
+      const cleanupActiveCsp = () => {
+        if (activeCspCleanup) {
+          const fn = activeCspCleanup;
+          activeCspCleanup = null;
+          fn();
+        }
+      };
+      const emit = (ev) => {
+        if (closed) return;
+        for (const fn of msgListeners) fn(ev);
+      };
+      const emitDisconnect = () => {
+        if (closed) return;
+        closed = true;
+        cleanupActiveCsp();
+        const listeners = [...discListeners];
+        msgListeners.length = 0;
+        discListeners.length = 0;
+        for (const fn of listeners) fn();
+      };
+      return {
+        onMessage: { addListener: (fn) => msgListeners.push(fn) },
+        onDisconnect: { addListener: (fn) => discListeners.push(fn) },
         disconnect: () => {
           if (closed) return;
           closed = true;
+          cleanupActiveCsp();
           msgListeners.length = 0;
+          discListeners.length = 0;
           if (controller) {
             controller.abort();
             controller = null;
           }
+          if (proxyPort) {
+            try {
+              proxyPort.disconnect();
+            } catch {
+              // Ignore
+            }
+            proxyPort = null;
+          }
         },
         postMessage: (req) => {
           if (closed) return;
+          cleanupActiveCsp();
           if (controller) {
             controller.abort();
+          }
+          if (proxyPort) {
+            try {
+              proxyPort.disconnect();
+            } catch {
+              // Ignore
+            }
+            proxyPort = null;
           }
           const reqController = new AbortController();
           controller = reqController;
           let sawTerminal = false;
+          let switchedToProxy = false;
+          let receivedAudio = false;
+          let sawCspViolation = false;
+
+          const cspTargets = [];
+          const onCspViolation = (ev) => {
+            if (!ev) return;
+            const directive = String(
+              ev.violatedDirective || ev.effectiveDirective || ''
+            ).toLowerCase();
+            const blocked = String(ev.blockedURI || '').toLowerCase();
+            if (
+              directive.includes('connect-src') &&
+              (blocked.includes('speech.platform.bing.com') || blocked.includes('bing.com'))
+            ) {
+              sawCspViolation = true;
+              cleanupCspListener();
+            }
+          };
+          const cleanupCspListener = () => {
+            while (cspTargets.length > 0) {
+              const target = cspTargets.pop();
+              try {
+                target.removeEventListener('securitypolicyviolation', onCspViolation);
+              } catch {
+                // Ignore
+              }
+            }
+            if (activeCspCleanup === cleanupCspListener) {
+              activeCspCleanup = null;
+            }
+          };
+          const attachCspTarget = (target) => {
+            if (
+              target &&
+              typeof target.addEventListener === 'function' &&
+              typeof target.removeEventListener === 'function' &&
+              !cspTargets.includes(target)
+            ) {
+              target.addEventListener('securitypolicyviolation', onCspViolation);
+              cspTargets.push(target);
+            }
+          };
+          if (typeof document !== 'undefined') attachCspTarget(document);
+          if (typeof window !== 'undefined') attachCspTarget(window);
+          if (cspTargets.length > 0) {
+            activeCspCleanup = cleanupCspListener;
+          }
+
+          const shouldFallbackToProxy = (code) => {
+            if (code === 'CSP_BLOCKED') return true;
+            if (receivedAudio) return false;
+            if (sawCspViolation) return true;
+            if (code === 'WS_CONNECT_ERROR' || code === 'WS_CLOSED') return true;
+            return false;
+          };
+
+          const switchToProxy = (code) => {
+            if (closed || reqController.signal.aborted || switchedToProxy) return false;
+            if (!this._canUseBackgroundProxy()) return false;
+            switchedToProxy = true;
+            const prevUseProxy = this.useBackgroundProxy;
+            const isConfirmedCsp = Boolean(code === 'CSP_BLOCKED' || sawCspViolation);
+            let nextProxy = null;
+            try {
+              nextProxy = this._createBackgroundProxyPort();
+              proxyPort = nextProxy;
+              nextProxy.onMessage.addListener((ev) => {
+                if (closed) return;
+                if (ev && (ev.type === 'audio' || ev.type === 'done')) {
+                  this.useBackgroundProxy = true;
+                }
+                if (ev && (ev.type === 'done' || ev.type === 'error')) {
+                  sawTerminal = true;
+                }
+                emit(ev);
+              });
+              nextProxy.onDisconnect.addListener(() => {
+                if (!closed && !sawTerminal) {
+                  emitDisconnect();
+                }
+              });
+              if (isConfirmedCsp) {
+                this.useBackgroundProxy = true;
+              }
+              nextProxy.postMessage(req);
+              emit({ type: 'proxy_fallback' });
+              cleanupCspListener();
+              return true;
+            } catch {
+              if (nextProxy) {
+                try {
+                  nextProxy.disconnect();
+                } catch {
+                  // Ignore
+                }
+              }
+              if (proxyPort === nextProxy) {
+                proxyPort = null;
+              }
+              switchedToProxy = false;
+              this.useBackgroundProxy = prevUseProxy;
+              return false;
+            }
+          };
+
           directClient
             .synthesizeStream({
               text: req.text,
@@ -238,15 +634,24 @@
               emitBase64: false,
               signal: reqController.signal,
               onEvent: (ev) => {
-                if (closed || reqController.signal.aborted) return;
+                if (closed || reqController.signal.aborted || switchedToProxy) return;
+                if (ev && ev.type === 'audio') {
+                  receivedAudio = true;
+                  cleanupCspListener();
+                }
+                if (ev && ev.type === 'error' && shouldFallbackToProxy(ev.code) && switchToProxy(ev.code)) {
+                  return;
+                }
                 if (ev && (ev.type === 'done' || ev.type === 'error')) {
                   sawTerminal = true;
+                  cleanupCspListener();
                 }
                 emit(ev);
               }
             })
             .then(() => {
-              if (!closed && !reqController.signal.aborted && !sawTerminal) {
+              if (!closed && !reqController.signal.aborted && !sawTerminal && !switchedToProxy) {
+                cleanupCspListener();
                 sawTerminal = true;
                 emit({
                   type: 'error',
@@ -256,15 +661,20 @@
               }
             })
             .catch((err) => {
-              if (!closed && !reqController.signal.aborted && !sawTerminal && (!err || err.name !== 'AbortError')) {
-                sawTerminal = true;
-                emit({
-                  type: 'error',
-                  offline: err && typeof err.offline === 'boolean' ? err.offline : true,
-                  code: err && err.code,
-                  error: (err && err.message) || 'Direct WebSocket stream failed'
-                });
+              if (closed || reqController.signal.aborted || sawTerminal || switchedToProxy) return;
+              if (err && err.name === 'AbortError') {
+                cleanupCspListener();
+                return;
               }
+              if (shouldFallbackToProxy(err && err.code) && switchToProxy(err && err.code)) return;
+              cleanupCspListener();
+              sawTerminal = true;
+              emit({
+                type: 'error',
+                offline: err && typeof err.offline === 'boolean' ? err.offline : true,
+                code: err && err.code,
+                error: (err && err.message) || 'Direct WebSocket stream failed'
+              });
             });
         }
       };
@@ -272,38 +682,73 @@
 
     _fetchSynthesis(text, options, extra = {}) {
       const key = this._cacheKey(text, options);
+      const proxyCached = this._getProxyAudioCache(key);
+      if (proxyCached) {
+        return Promise.resolve(proxyCached);
+      }
       if (this.prefetchCache.has(key)) {
         return this.prefetchCache.get(key);
       }
 
-      const directClient = this._getDirectClient();
-      if (!directClient) {
+      const useProxyNow = this.useBackgroundProxy && this._canUseBackgroundProxy();
+      const directClient = useProxyNow ? null : this._getDirectClient();
+      if (!useProxyNow && !directClient) {
         return Promise.reject({ offline: true, message: 'Direct Edge TTS client unavailable' });
       }
       const controller = new AbortController();
       this.prefetchControllers.set(key, controller);
-      const promise = directClient
-        .synthesize({
-          text,
-          voice: options.voice,
-          rate: options.rate,
-          pitch: options.pitch,
-          includeBase64: false,
-          signal: controller.signal
-        })
-        .then((resp) => ({
-          audioBytes: resp.audioBytes,
-          audioBase64: resp.audioBase64,
-          boundaries: resp.boundaries || []
-        }))
-        .catch((err) => {
-          const out = {
-            offline: err && typeof err.offline === 'boolean' ? err.offline : true,
-            message: (err && err.message) || 'Edge direct synth failed'
-          };
-          if (err && err.code) out.code = err.code;
-          throw out;
-        });
+      const priority = extra && extra.prefetch ? 'low' : 'high';
+      const rawPromise = useProxyNow
+        ? this._synthesizeViaBackgroundProxy({
+            text,
+            voice: options.voice,
+            rate: options.rate,
+            pitch: options.pitch,
+            priority,
+            signal: controller.signal
+          })
+        : directClient
+            .synthesize({
+              text,
+              voice: options.voice,
+              rate: options.rate,
+              pitch: options.pitch,
+              includeBase64: false,
+              signal: controller.signal
+            })
+            .then((resp) => ({
+              audioBytes: resp.audioBytes,
+              audioBase64: resp.audioBase64,
+              boundaries: resp.boundaries || []
+            }))
+            .catch((err) => {
+              if (
+                err &&
+                err.code === 'CSP_BLOCKED' &&
+                !controller.signal.aborted &&
+                this._canUseBackgroundProxy()
+              ) {
+                this.useBackgroundProxy = true;
+                return this._synthesizeViaBackgroundProxy({
+                  text,
+                  voice: options.voice,
+                  rate: options.rate,
+                  pitch: options.pitch,
+                  priority,
+                  signal: controller.signal
+                });
+              }
+              throw err;
+            });
+
+      const promise = rawPromise.catch((err) => {
+        const out = {
+          offline: err && typeof err.offline === 'boolean' ? err.offline : true,
+          message: (err && err.message) || 'Edge direct synth failed'
+        };
+        if (err && err.code) out.code = err.code;
+        throw out;
+      });
 
       const cleanup = () => {
         if (this.prefetchControllers.get(key) === controller) {
@@ -459,39 +904,58 @@
             bytes.byteOffset,
             bytes.byteOffset + bytes.byteLength
           );
-          const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
-          if (token !== this.activeToken) return;
-
-          const source = this.audioCtx.createBufferSource();
-          source.buffer = audioBuffer;
-          source.connect(this.gainNode);
-          this.currentSource = source;
-
-          const startTime = this.audioCtx.currentTime;
-          source.onended = () => {
-            source.onended = null;
-            try {
-              source.disconnect();
-            } catch (err) {
-              console.debug('[ChromeReader]', 'Failed to disconnect audio source:', err);
-            }
+          let audioBuffer = null;
+          try {
+            audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
+          } catch (decodeErr) {
             if (token !== this.activeToken) return;
-            if (this.rafId !== null) {
-              cancelAnimationFrame(this.rafId);
-              this.rafId = null;
+            if (this.useBackgroundProxy || !bytes || bytes.byteLength === 0) {
+              throw createLocalPlaybackError(
+                'AUDIO_DECODE_ERROR',
+                (decodeErr && decodeErr.message) || 'Audio decode failed',
+                decodeErr
+              );
             }
-            this.currentSource = null;
-            onEnd && onEnd();
-          };
+            console.debug(
+              '[ChromeReader]',
+              'AudioContext.decodeAudioData failed, falling back to HTMLAudioElement:',
+              decodeErr
+            );
+          }
+          if (audioBuffer) {
+            if (token !== this.activeToken) return;
 
-          source.start(0);
-          this._startBoundarySync(
-            token,
-            boundaries,
-            () => (this.audioCtx.currentTime - startTime) * 1000,
-            onWord
-          );
-          return;
+            const source = this.audioCtx.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(this.gainNode);
+            this.currentSource = source;
+
+            const startTime = this.audioCtx.currentTime;
+            source.onended = () => {
+              source.onended = null;
+              try {
+                source.disconnect();
+              } catch (err) {
+                console.debug('[ChromeReader]', 'Failed to disconnect audio source:', err);
+              }
+              if (token !== this.activeToken) return;
+              if (this.rafId !== null) {
+                cancelAnimationFrame(this.rafId);
+                this.rafId = null;
+              }
+              this.currentSource = null;
+              onEnd && onEnd();
+            };
+
+            source.start(0);
+            this._startBoundarySync(
+              token,
+              boundaries,
+              () => (this.audioCtx.currentTime - startTime) * 1000,
+              onWord
+            );
+            return;
+          }
         }
       }
 
@@ -517,7 +981,14 @@
         if (token !== this.activeToken) return;
         console.debug('[ChromeReader]', 'HTMLAudioElement playback error:', err);
         this.stop();
-        onError && onError({ offline: false, message: 'Audio playback error' });
+        onError &&
+          onError(
+            createLocalPlaybackError(
+              'AUDIO_DECODE_ERROR',
+              (err && err.message) || 'Audio playback error',
+              err
+            )
+          );
       };
 
       const cleanupLocalAudio = () => {
@@ -544,7 +1015,11 @@
         await audio.play();
       } catch (err) {
         cleanupLocalAudio();
-        throw err;
+        throw createLocalPlaybackError(
+          classifyPlayErrorCode(err),
+          (err && err.message) || 'Audio playback error',
+          err
+        );
       }
       if (token !== this.activeToken) {
         cleanupLocalAudio();
@@ -563,7 +1038,7 @@
       const boundaries = [];
       const fallbackChunks = [];
 
-      let mseFailed = !this.mseSupported;
+      let mseFailed = !this.mseSupported || this.useBackgroundProxy;
       let fallbackTriggered = false;
       let streamDone = false;
       let playStarted = false;
@@ -715,11 +1190,15 @@
 
       let port;
       try {
-        const directClient = this._getDirectClient();
-        if (!directClient) {
-          throw new Error('Direct Edge TTS client unavailable');
+        if (this.useBackgroundProxy && this._canUseBackgroundProxy()) {
+          port = this._createBackgroundProxyPort();
+        } else {
+          const directClient = this._getDirectClient();
+          if (!directClient) {
+            throw new Error('Direct Edge TTS client unavailable');
+          }
+          port = this._createDirectStreamPort(directClient);
         }
-        port = this._createDirectStreamPort(directClient);
         this.currentPort = port;
       } catch (err) {
         this._clearSourceOpenTimer();
@@ -740,6 +1219,17 @@
 
       port.onMessage.addListener((msg) => {
         if (token !== this.activeToken || !msg) return;
+
+        if (msg.type === 'proxy_fallback') {
+          mseFailed = true;
+          this._clearSourceOpenTimer();
+          this._cleanupMediaResources();
+          audio = null;
+          sourceBuffer = null;
+          mediaSource = null;
+          appendQueue.length = 0;
+          return;
+        }
 
         if (msg.type === 'audio' && (msg.bytes || msg.data)) {
           const bytes =
@@ -820,13 +1310,24 @@
         }
       });
 
-      port.postMessage({
-        engine: 'edge-direct',
-        text,
-        voice: options.voice,
-        rate: options.rate,
-        pitch: options.pitch
-      });
+      try {
+        port.postMessage({
+          engine: 'edge-direct',
+          text,
+          voice: options.voice,
+          rate: options.rate,
+          pitch: options.pitch
+        });
+      } catch (err) {
+        if (token === this.activeToken) {
+          this.stop();
+          onError &&
+            onError({
+              offline: err && typeof err.offline === 'boolean' ? err.offline : true,
+              message: (err && err.message) || 'Stream postMessage failed'
+            });
+        }
+      }
     }
 
     async speak(text, options, callbacks = {}) {
@@ -837,17 +1338,19 @@
       const { onWord, onEnd, onError } = callbacks;
       const key = this._cacheKey(text, options);
 
-      // Fast path 1: direct client LRU cache hit (0ms wait, skips MediaSource entirely)
-      const directClient = this._getDirectClient();
+      // Fast path 1: local proxy audio cache or direct client LRU cache hit (0ms wait, skips MediaSource entirely)
+      const proxyCached = this._getProxyAudioCache(key);
+      const directClient = proxyCached ? null : this._getDirectClient();
       const cached =
-        directClient && typeof directClient.getCached === 'function'
+        proxyCached ||
+        (directClient && typeof directClient.getCached === 'function'
           ? directClient.getCached({
               text,
               voice: options.voice,
               rate: options.rate,
               pitch: options.pitch
             })
-          : null;
+          : null);
       if (cached && cached.audioBytes) {
         try {
           await this._playDecodedBytes(

@@ -9,6 +9,7 @@
   "scripts": {
     "test": "node --test tests/test_*.js",
     "test:coverage": "node --test --experimental-test-coverage tests/test_*.js",
+    "test:e2e:browser": "node scripts/e2e-browser.js",
     "pack": "bash scripts/pack.sh"
   }
 }

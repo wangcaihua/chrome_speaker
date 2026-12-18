@@ -63,7 +63,7 @@ function createMockElement(tagName = 'div', id = '') {
 
 function createPopupEnv(options = {}) {
   const ids = [
-    'btn-read-now',
+    'btn-restore-summary',
     'action-error',
     'engine-select',
     'edge-status',
@@ -328,12 +328,12 @@ test('popup engine switching, voice selection, checkboxes, health status, and re
   env.elements['opt-center'].dispatch('change');
   assert.deepEqual(env.storageSetCalls.at(-1), { autoCenter: false });
 
-  // Click read-now
-  env.elements['btn-read-now'].dispatch('click');
+  // Click restore-summary sends message and closes popup
+  env.elements['btn-restore-summary'].dispatch('click');
   await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(env.sentTabMessages[0], {
+  assert.deepEqual(env.sentTabMessages.at(-1), {
     tabId: 77,
-    payload: { type: defaults.MSG.START_READ_SELECTION, fromPopup: true }
+    payload: { type: defaults.MSG.RESTORE_LAST_SUMMARY, fromPopup: true }
   });
   assert.equal(env.isClosed(), true);
 });
@@ -350,7 +350,7 @@ test('popup handles system engine initial load and missing active tab gracefully
     defaults
   });
   assert.equal(env.elements['voice-select'].value, 'SysZh');
-  env.elements['btn-read-now'].dispatch('click');
+  env.elements['btn-restore-summary'].dispatch('click');
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(env.sentTabMessages.length, 0);
   assert.equal(env.isClosed(), false);
@@ -630,35 +630,6 @@ test('Popup AI summary buttons and OpenAI-compatible config (API key stored in s
   env.elements['llm-translate-prompt'].value = '保持口语化完整翻译';
   env.elements['llm-translate-prompt'].dispatch('change');
   assert.deepEqual(env.storageSetCalls.at(-1), { llmTranslatePrompt: '保持口语化完整翻译' });
-
-  // Clicking summary & translate buttons dispatches corresponding messages with fromPopup: true
-  env.elements['btn-summary-page'].dispatch('click');
-  await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(env.sentTabMessages.at(-1), {
-    tabId: 77,
-    payload: { type: defaults.MSG.START_SUMMARY_PAGE, fromPopup: true }
-  });
-
-  env.elements['btn-summary-sel'].dispatch('click');
-  await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(env.sentTabMessages.at(-1), {
-    tabId: 77,
-    payload: { type: defaults.MSG.START_SUMMARY_SELECTION, fromPopup: true }
-  });
-
-  env.elements['btn-translate-page'].dispatch('click');
-  await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(env.sentTabMessages.at(-1), {
-    tabId: 77,
-    payload: { type: defaults.MSG.START_TRANSLATE_PAGE, fromPopup: true }
-  });
-
-  env.elements['btn-translate-sel'].dispatch('click');
-  await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(env.sentTabMessages.at(-1), {
-    tabId: 77,
-    payload: { type: defaults.MSG.START_TRANSLATE_SELECTION, fromPopup: true }
-  });
 });
 
 test('P2-8: popup.html sets #llm-max-tokens max="8192" and includes #action-error notice', () => {
@@ -816,7 +787,7 @@ test('P3-2 & P2-8: LLM text fields & API key debounce on input, flush on pagehid
   env.elements['llm-api-key'].value = 'sk-before-action';
   env.elements['llm-api-key'].dispatch('input');
 
-  env.elements['btn-summary-page'].dispatch('click');
+  env.elements['btn-restore-summary'].dispatch('click');
   await new Promise((r) => setTimeout(r, 0));
 
   const sendIdx = events.findIndex((e) => e.kind === 'tabs.sendMessage');
@@ -839,12 +810,13 @@ test('P2-8: sendActiveTabMessage does not close popup and shows #action-error wh
     defaults
   });
 
-  env.elements['btn-read-now'].dispatch('click');
+  env.sentTabMessages.length = 0;
+  env.elements['btn-restore-summary'].dispatch('click');
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(env.sentTabMessages.length, 1);
   assert.deepEqual(env.sentTabMessages[0].payload, {
-    type: defaults.MSG.START_READ_SELECTION,
+    type: defaults.MSG.RESTORE_LAST_SUMMARY,
     fromPopup: true
   });
   assert.equal(env.isClosed(), false);
@@ -1157,4 +1129,330 @@ test('Popup voice preview, global playback control bar, and restore last summary
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(ttsSpoken.length, 1);
   assert.match(ttsSpoken[0].text, /试听效果/);
+
+  // UI theme select persists uiTheme to storage.sync
+  const envTheme = createPopupEnv({ storedSettings: { uiTheme: 'light' } });
+  const themeSel = envTheme.documentMock.createElement('select');
+  themeSel.id = 'ui-theme-select';
+  envTheme.elements['ui-theme-select'] = themeSel;
+  popup.initPopup({
+    document: envTheme.documentMock,
+    window: envTheme.windowMock,
+    chrome: envTheme.chromeMock,
+    defaults
+  });
+  assert.equal(themeSel.value, 'light');
+  themeSel.value = 'auto';
+  themeSel.dispatch('change');
+  assert.deepEqual(envTheme.storageSetCalls.at(-1), { uiTheme: 'auto' });
+});
+
+test('P1-4: init resolves activeProviderId from sync.get before local.get so non-OpenAI key is not written to openai slot', async () => {
+  const env = createPopupEnv();
+  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
+    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
+    el.id = id;
+    env.elements[id] = el;
+  }
+
+  let syncCb = null;
+  let localGetCalled = false;
+  env.chromeMock.storage.sync.get = (defaultSettings, cb) => {
+    syncCb = () =>
+      cb({
+        ...defaultSettings,
+        llmBaseUrl: 'https://api.deepseek.com/v1',
+        llmModel: 'deepseek-chat'
+      });
+  };
+  env.chromeMock.storage.local = {
+    get: (_defaults, cb) => {
+      localGetCalled = true;
+      // local.get resolves synchronously as soon as called
+      cb({ cr_llm_api_key: 'sk-deepseek-legacy', cr_llm_api_keys: {} });
+    },
+    set: () => Promise.resolve()
+  };
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  // local.get must NOT have run before sync.get determined activeProviderId
+  assert.equal(localGetCalled, false);
+
+  // Now sync.get resolves with DeepSeek config
+  syncCb();
+  assert.equal(localGetCalled, true);
+  assert.equal(env.elements['llm-api-key'].value, 'sk-deepseek-legacy');
+
+  // Switch to OpenAI (index 0) -> OpenAI key must be empty, NOT polluted by DeepSeek key
+  env.elements['llm-presets'].children[0].dispatch('click');
+  assert.equal(env.elements['llm-api-key'].value, '');
+
+  // Switch back to DeepSeek (index 1) -> DeepSeek key is preserved
+  env.elements['llm-presets'].children[1].dispatch('click');
+  assert.equal(env.elements['llm-api-key'].value, 'sk-deepseek-legacy');
+});
+
+test('P1-4: switchProvider clears pending llmBaseUrl/llmModel/llmApiKey debounce timers so old input cannot overwrite new provider', async () => {
+  const localSetCalls = [];
+  const env = createPopupEnv({
+    storedSettings: {
+      llmBaseUrl: 'https://api.openai.com/v1',
+      llmModel: 'gpt-4o-mini'
+    }
+  });
+  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
+    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
+    el.id = id;
+    env.elements[id] = el;
+  }
+  env.chromeMock.storage.local = {
+    get: (_d, cb) => cb({ cr_llm_api_key: '', cr_llm_api_keys: {} }),
+    set: (obj) => {
+      localSetCalls.push(obj);
+      return Promise.resolve();
+    }
+  };
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults,
+    debounceMs: 40
+  });
+
+  // Type into OpenAI fields (only input events -> pending debounce timers)
+  env.elements['llm-base-url'].value = 'https://api.openai.com/v1';
+  env.elements['llm-base-url'].dispatch('input');
+  env.elements['llm-model'].value = 'gpt-4.1-mini';
+  env.elements['llm-model'].dispatch('input');
+  env.elements['llm-api-key'].value = 'sk-openai-temp';
+  env.elements['llm-api-key'].dispatch('input');
+
+  // Immediately switch to DeepSeek (index 1) before debounce fires
+  env.elements['llm-presets'].children[1].dispatch('click');
+  assert.equal(env.elements['llm-base-url'].value, 'https://api.deepseek.com/v1');
+  assert.equal(env.elements['llm-model'].value, 'deepseek-chat');
+  assert.equal(env.elements['llm-api-key'].value, '');
+
+  const syncCallsAtSwitch = env.storageSetCalls.length;
+  const localCallsAtSwitch = localSetCalls.length;
+
+  // Wait past debounce window: stale timers must NOT fire and overwrite DeepSeek
+  await new Promise((r) => setTimeout(r, 75));
+
+  assert.equal(env.storageSetCalls.length, syncCallsAtSwitch);
+  assert.equal(localSetCalls.length, localCallsAtSwitch);
+  assert.equal(env.storageSetCalls.at(-1).llmModel, 'deepseek-chat');
+  assert.equal(localSetCalls.at(-1).cr_llm_api_key, '');
+  assert.equal(localSetCalls.at(-1).cr_llm_api_keys.deepseek, '');
+  assert.equal(localSetCalls.at(-1).cr_llm_api_keys.openai, 'sk-openai-temp');
+});
+
+test('P1-2: popup.html has #opt-clipboard-compat and popup.js manages clipboardRead optional permission', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../popup/popup.html'), 'utf8');
+  assert.match(html, /id="opt-clipboard-compat"/);
+  assert.match(html, /剪贴板兼容/);
+
+  const permissionCalls = [];
+  let requestGrant = false;
+  const env = createPopupEnv();
+  const clipEl = env.documentMock.createElement('input');
+  clipEl.id = 'opt-clipboard-compat';
+  clipEl.type = 'checkbox';
+  env.elements['opt-clipboard-compat'] = clipEl;
+
+  env.chromeMock.permissions = {
+    contains: (perms, cb) => {
+      permissionCalls.push({ op: 'contains', perms });
+      cb(true);
+    },
+    request: (perms, cb) => {
+      permissionCalls.push({ op: 'request', perms });
+      cb(requestGrant);
+    },
+    remove: (perms, cb) => {
+      permissionCalls.push({ op: 'remove', perms });
+      if (cb) cb(true);
+    }
+  };
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  // Initial state synced from permissions.contains
+  assert.deepEqual(permissionCalls[0], { op: 'contains', perms: { permissions: ['clipboardRead'] } });
+  assert.equal(clipEl.checked, true);
+
+  // Unchecking calls permissions.remove
+  clipEl.checked = false;
+  clipEl.dispatch('change');
+  assert.deepEqual(permissionCalls.at(-1), { op: 'remove', perms: { permissions: ['clipboardRead'] } });
+  assert.equal(clipEl.checked, false);
+
+  // Checking when denied rebounds to false
+  requestGrant = false;
+  clipEl.checked = true;
+  clipEl.dispatch('change');
+  assert.deepEqual(permissionCalls.at(-1), { op: 'request', perms: { permissions: ['clipboardRead'] } });
+  assert.equal(clipEl.checked, false);
+
+  // Checking when granted stays true
+  requestGrant = true;
+  clipEl.checked = true;
+  clipEl.dispatch('change');
+  assert.deepEqual(permissionCalls.at(-1), { op: 'request', perms: { permissions: ['clipboardRead'] } });
+  assert.equal(clipEl.checked, true);
+});
+
+test('P2-3: refreshGlobalAndRestoreControls sends GET_PLAYBACK_STATUS to active tab with { frameId: 0 }', async () => {
+  const env = createPopupEnv();
+  const sendCalls = [];
+  env.chromeMock.tabs.sendMessage = (tabId, payload, sendOpts) => {
+    sendCalls.push({ tabId, payload, sendOpts });
+    if (payload.type === defaults.MSG.GET_PLAYBACK_STATUS) {
+      return Promise.resolve({
+        ok: true,
+        status: 'idle',
+        hasLastSummary: true,
+        lastSummaryTitle: 'AI 摘要'
+      });
+    }
+    return Promise.resolve();
+  };
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  await new Promise((r) => setTimeout(r, 0));
+
+  const statusCall = sendCalls.find((c) => c.payload.type === defaults.MSG.GET_PLAYBACK_STATUS);
+  assert.ok(statusCall, 'should send GET_PLAYBACK_STATUS to active tab');
+  assert.deepEqual(statusCall.sendOpts, { frameId: 0 });
+  assert.equal(env.elements['btn-restore-summary'].style.display, 'block');
+});
+
+test('P2-8: .test-status allows line wrapping in popup.css and popup.js syncs title with textContent', async () => {
+  const css = fs.readFileSync(path.join(__dirname, '../popup/popup.css'), 'utf8');
+  const testStatusBlock = css.match(/\.test-status\s*\{[^}]*\}/);
+  assert.ok(testStatusBlock, 'popup.css should define .test-status');
+  assert.equal(/white-space\s*:\s*nowrap/.test(testStatusBlock[0]), false, '.test-status must allow wrapping');
+  assert.equal(/text-overflow\s*:\s*ellipsis/.test(testStatusBlock[0]), false, '.test-status must not truncate with ellipsis');
+  assert.equal(/overflow\s*:\s*hidden/.test(testStatusBlock[0]), false, '.test-status must not hide overflow');
+
+  const testRowBlock = css.match(/\.llm-test-row\s*\{[^}]*\}/);
+  assert.ok(testRowBlock, 'popup.css should define .llm-test-row');
+  assert.match(testRowBlock[0], /flex-wrap\s*:\s*wrap/);
+
+  const longError =
+    'API 请求失败（HTTP 403）：当前域名未被代理允许，请检查 Base URL 配置或企业防火墙策略';
+  let testResp = { ok: false, error: longError };
+  const env = createPopupEnv({
+    testLlmResp: () => testResp
+  });
+  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
+    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
+    el.id = id;
+    env.elements[id] = el;
+  }
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  // Error case sets both textContent and title
+  env.elements['btn-test-llm'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.elements['llm-test-status'].textContent, longError);
+  assert.equal(env.elements['llm-test-status'].title, longError);
+
+  // Success case sets both textContent and title
+  testResp = { ok: true, latencyMs: 42 };
+  env.elements['btn-test-llm'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.elements['llm-test-status'].textContent, '● 连接成功 (42ms)');
+  assert.equal(env.elements['llm-test-status'].title, '● 连接成功 (42ms)');
+
+  // Switching provider clears both textContent and title
+  env.elements['llm-presets'].children[1].dispatch('click');
+  assert.equal(env.elements['llm-test-status'].textContent, '');
+  assert.equal(env.elements['llm-test-status'].title, '');
+});
+
+test('P3-2: probeEdgeConnection catch branch does not overwrite status badge after switching back to system engine', async () => {
+  let rejectProbe;
+  let disposed = 0;
+  const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
+  const testBtn = env.documentMock.createElement('button');
+  testBtn.id = 'btn-test-edge';
+  env.elements['btn-test-edge'] = testBtn;
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults,
+    edgeDirect: {
+      createDirectEdgeClient: () => ({
+        probeConnection: () =>
+          new Promise((_, reject) => {
+            rejectProbe = reject;
+          }),
+        dispose: () => {
+          disposed += 1;
+        }
+      })
+    }
+  });
+
+  // Trigger Edge connection probe while on edge-direct
+  testBtn.dispatch('click');
+  assert.equal(testBtn.disabled, true);
+  assert.equal(env.elements['edge-status'].textContent, '探测握手...');
+
+  // Before probe settles, user switches engine to offline system TTS
+  env.elements['engine-select'].value = 'system';
+  env.elements['engine-select'].dispatch('change');
+  const systemStatusText = env.elements['edge-status'].textContent;
+  const systemStatusClass = env.elements['edge-status'].className;
+  assert.equal(systemStatusClass, 'status-badge');
+  assert.match(systemStatusText, /离线/);
+
+  // Stale probe rejects and enters catch branch
+  rejectProbe(new Error('network reset'));
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Status badge must remain on system engine text/class, while button & client clean up
+  assert.equal(env.elements['edge-status'].textContent, systemStatusText);
+  assert.equal(env.elements['edge-status'].className, systemStatusClass);
+  assert.equal(disposed, 1);
+  assert.equal(testBtn.disabled, false);
+
+  // Switch back to edge-direct: probe rejection still reports failure when engine remains edge
+  env.elements['engine-select'].value = 'edge-direct';
+  env.elements['engine-select'].dispatch('change');
+  testBtn.dispatch('click');
+  rejectProbe(new Error('handshake refused'));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.elements['edge-status'].textContent, '● 握手失败（将回退系统语音）');
+  assert.equal(env.elements['edge-status'].className, 'status-badge offline');
+  assert.equal(disposed, 2);
+  assert.equal(testBtn.disabled, false);
 });

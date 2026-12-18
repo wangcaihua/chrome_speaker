@@ -1847,7 +1847,7 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
     assert.equal(tab1.controller.getState().utteranceId, null);
     const tab1Host = tab1.dom.doc.getElementById('chrome-reader-host');
     const tab1ToggleBtn = tab1Host.shadowRoot.querySelector('#cr-toggle');
-    assert.equal(tab1ToggleBtn.title, '继续 (Alt+P)');
+    assert.equal(tab1ToggleBtn.title, '继续');
 
     // 5. Verify Tab 2 is actively playing via edge-direct MSE stream
     assert.equal(tab2.controller.getState().status, 'playing');
@@ -2150,7 +2150,7 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
     assert.equal(tab1.controller.getState().utteranceId, null);
 
     const tab1Host = tab1.dom.doc.getElementById('chrome-reader-host');
-    assert.equal(tab1Host.shadowRoot.querySelector('#cr-toggle').title, '继续 (Alt+P)');
+    assert.equal(tab1Host.shadowRoot.querySelector('#cr-toggle').title, '继续');
 
     // Verify Tab 2 is actively playing and finishes cleanly
     assert.equal(tab2.controller.getState().status, 'playing');

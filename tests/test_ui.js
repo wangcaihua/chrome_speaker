@@ -302,8 +302,11 @@ test('showSelectionButton clamps coordinates and wires mousedown/click callbacks
     });
 
     ui.showSelectionButton(-50, 9999);
-    assert.equal(ui.els.selBtn.style.left, '12px');
-    assert.equal(ui.els.selBtn.style.top, '756px');
+    assert.equal(ui.els.selGroup.style.left, '12px');
+    assert.equal(ui.els.selGroup.style.top, '756px');
+    assert.equal(ui.els.selBtn.style.left, undefined);
+    assert.equal(ui.els.selBtn.style.top, undefined);
+    assert.equal(ui.els.selGroup.classList.contains('visible'), true);
     assert.equal(ui.els.selBtn.classList.contains('visible'), true);
 
     const mdEv = ui.els.selBtn.dispatch('mousedown');
@@ -458,7 +461,7 @@ test('updatePlaybackState, setUserScrollPaused, syncSettings (system engine), an
       total: 3,
       skippedStats: { code: 1, formula: 2, table: 3, caption: 4, url: 5, citation: 6 }
     });
-    assert.equal(ui.els.toggleBtn.title, '继续 (Alt+P)');
+    assert.equal(ui.els.toggleBtn.title, '继续');
     assert.equal(
       ui.els.skipBadge.textContent,
       '已智能跳过：1 处代码 · 2 处公式 · 3 处表格 · 4 处图注 · 5 处链接 · 6 处引用'
@@ -1214,6 +1217,558 @@ test('Streaming UI: appendSummarySentences appends same/new paragraphs and updat
     uiDbl._summarySpanEls[1].dispatch('dblclick');
     assert.deepEqual(playFromCalls, [0, 1]);
     uiDbl.dispose();
+
+    // Progress bar click-to-jump, layout persistence (drag/resize), and uiTheme (light/auto/dark)
+    const storeMap = new Map();
+    global.window.localStorage = {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => storeMap.set(k, String(v))
+    };
+    global.window.matchMedia = (q) => ({ matches: q.includes('light') });
+
+    const jumped = [];
+    const uiUx = new ReaderUI({ onJumpToIndex: (idx) => jumped.push(idx) });
+    uiUx.showPlayer();
+    uiUx.updatePlaybackState({ isPlaying: true, currentIndex: 1, total: 4 });
+    assert.equal(uiUx.els.progressFill.style.width, '50.0%');
+
+    // Click progress track at 75% -> jumps to index 3
+    uiUx.els.progressTrack.getBoundingClientRect = () => ({ left: 100, width: 200 });
+    uiUx.els.progressTrack.dispatch('click', { clientX: 255 });
+    assert.deepEqual(jumped, [3]);
+
+    // Theme switching: light, auto (matches light), dark
+    uiUx.syncSettings({ uiTheme: 'light' });
+    assert.equal(uiUx.els.player.classList.contains('cr-theme-light'), true);
+    uiUx.syncSettings({ uiTheme: 'auto' });
+    assert.equal(uiUx.els.player.classList.contains('cr-theme-light'), true);
+    uiUx.syncSettings({ uiTheme: 'dark' });
+    assert.equal(uiUx.els.player.classList.contains('cr-theme-light'), false);
+
+    // Save layout preference via _saveLayoutPref & restore on new ReaderUI instance
+    uiUx._saveLayoutPref({ leftRatio: 0.25, topRatio: 0.3, bodyHeight: 260 });
+    const uiRestored = new ReaderUI({});
+    uiRestored.showPlayer();
+    assert.equal(uiRestored.els.player.style.left, `${Math.round(0.25 * (global.window.innerWidth || 1280))}px`);
+    uiRestored.showSummaryContent({ title: 'AI', sentences: [{ text: '句1。', paraIndex: 0 }], activeIndex: 0 });
+    assert.equal(uiRestored.els.summaryBody.style.height, '260px');
+
+    uiUx.dispose();
+    uiRestored.dispose();
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P1-9: popover direction adapts near top, supports isPopoverOpen/closePopover, and closes on click-outside', () => {
+  const env = setupDomEnv();
+  try {
+    const docListeners = {};
+    env.doc.addEventListener = (type, fn) => {
+      if (!docListeners[type]) docListeners[type] = new Set();
+      docListeners[type].add(fn);
+    };
+    env.doc.removeEventListener = (type, fn) => {
+      if (docListeners[type]) docListeners[type].delete(fn);
+    };
+    const countDocListeners = (type) => (docListeners[type] ? docListeners[type].size : 0);
+
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+
+    assert.equal(ui.isPopoverOpen(), false);
+    ui.closePopover(); // safe no-op before mount
+    assert.equal(ui.isPopoverOpen(), false);
+
+    ui.showPlayer();
+
+    // Verify stylesheet has .cr-popover.cr-popover-down and narrow-viewport flex-wrap rules
+    const styleEl = ui.shadow.children.find((c) => c.tagName === 'STYLE');
+    assert.ok(styleEl.textContent.includes('.cr-popover.cr-popover-down'));
+    assert.ok(styleEl.textContent.includes('top: calc(100% + 10px);'));
+    assert.ok(styleEl.textContent.includes('@media (max-width: 460px)'));
+    assert.ok(styleEl.textContent.includes('flex-wrap: wrap'));
+
+    // 1. Player near top of viewport (top = 40 < 230, space below = 710 > 40) -> opens downward
+    ui.els.player.getBoundingClientRect = () => ({ top: 40, bottom: 90, height: 50, width: 320 });
+    ui.els.filterBtn.dispatch('click');
+    assert.equal(ui.isPopoverOpen(), true);
+    assert.equal(ui.els.popover.classList.contains('visible'), true);
+    assert.equal(ui.els.popover.classList.contains('cr-popover-down'), true);
+    assert.equal(ui.els.filterBtn.classList.contains('active'), true);
+    assert.equal(countDocListeners('mousedown'), 1);
+
+    // 2. Clicking inside popover (via composedPath) keeps popover open
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: ui.host, composedPath: () => [ui.els.optCode, ui.els.popover, ui.els.player, ui.host] });
+    }
+    assert.equal(ui.isPopoverOpen(), true);
+
+    // 3. Clicking filterBtn (via target fallback) does not prematurely close on mousedown
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: ui.els.filterBtn });
+    }
+    assert.equal(ui.isPopoverOpen(), true);
+
+    // 4. Clicking another button inside player (not popover/filterBtn) closes popover and cleans up listener
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: ui.host, composedPath: () => [ui.els.prevBtn, ui.els.player, ui.host] });
+    }
+    assert.equal(ui.isPopoverOpen(), false);
+    assert.equal(ui.els.popover.classList.contains('visible'), false);
+    assert.equal(ui.els.popover.classList.contains('cr-popover-down'), false);
+    assert.equal(ui.els.filterBtn.classList.contains('active'), false);
+    assert.equal(countDocListeners('mousedown'), 0);
+
+    // 5. Player near bottom (top = 650 >= 230) -> opens upward (no cr-popover-down)
+    ui.els.player.getBoundingClientRect = () => ({ top: 650, bottom: 700, height: 50, width: 320 });
+    ui.els.filterBtn.dispatch('click');
+    assert.equal(ui.isPopoverOpen(), true);
+    assert.equal(ui.els.popover.classList.contains('cr-popover-down'), false);
+    assert.equal(countDocListeners('mousedown'), 1);
+
+    // 6. Clicking outside player on document body closes popover
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: { tagName: 'BODY' } });
+    }
+    assert.equal(ui.isPopoverOpen(), false);
+    assert.equal(countDocListeners('mousedown'), 0);
+
+    // 7. Clicking filterBtn again toggles popover closed, and public closePopover() also works
+    ui.els.filterBtn.dispatch('click');
+    assert.equal(ui.isPopoverOpen(), true);
+    assert.equal(countDocListeners('mousedown'), 1);
+    ui.els.filterBtn.dispatch('click');
+    assert.equal(ui.isPopoverOpen(), false);
+    assert.equal(countDocListeners('mousedown'), 0);
+
+    ui.els.filterBtn.dispatch('click');
+    assert.equal(ui.isPopoverOpen(), true);
+    assert.equal(countDocListeners('mousedown'), 1);
+    ui.closePopover();
+    assert.equal(ui.isPopoverOpen(), false);
+    assert.equal(countDocListeners('mousedown'), 0);
+
+    // 8. hidePlayer() and dispose() clean up outside mousedown listener
+    ui.els.filterBtn.dispatch('click');
+    assert.equal(countDocListeners('mousedown'), 1);
+    ui.hidePlayer();
+    assert.equal(ui.isPopoverOpen(), false);
+    assert.equal(countDocListeners('mousedown'), 0);
+
+    ui.showPlayer();
+    ui.els.filterBtn.dispatch('click');
+    assert.equal(countDocListeners('mousedown'), 1);
+    ui.dispose();
+    assert.equal(ui.isPopoverOpen(), false);
+    assert.equal(countDocListeners('mousedown'), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P1-9: window.resize re-clamps dragged player into viewport and dispose() removes resize listener', () => {
+  const env = setupDomEnv();
+  try {
+    const winListeners = {};
+    global.window.addEventListener = (type, fn) => {
+      if (!winListeners[type]) winListeners[type] = new Set();
+      winListeners[type].add(fn);
+    };
+    global.window.removeEventListener = (type, fn) => {
+      if (winListeners[type]) winListeners[type].delete(fn);
+    };
+    const countWinListeners = (type) => (winListeners[type] ? winListeners[type].size : 0);
+
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showPlayer();
+
+    assert.equal(countWinListeners('resize'), 1);
+
+    // Before dragging (no explicit left/top), resize is a safe no-op
+    for (const fn of [...winListeners.resize]) fn();
+    assert.equal(ui.els.player.style.left, undefined);
+    assert.equal(ui.els.player.style.top, undefined);
+
+    // Simulate dragged position near bottom-right of 1000x800 viewport
+    ui.els.player.style.left = '660px';
+    ui.els.player.style.top = '700px';
+    ui.els.player.style.right = 'auto';
+    ui.els.player.style.bottom = 'auto';
+    ui.els.player.getBoundingClientRect = () => ({
+      left: parseFloat(ui.els.player.style.left),
+      top: parseFloat(ui.els.player.style.top),
+      width: 320,
+      height: 80
+    });
+
+    // Shrink viewport to 600x400 -> left clamps to 600 - 320 - 8 = 272, top clamps to 400 - 80 - 8 = 312
+    global.window.innerWidth = 600;
+    global.window.innerHeight = 400;
+    for (const fn of [...winListeners.resize]) fn();
+    assert.equal(ui.els.player.style.left, '272px');
+    assert.equal(ui.els.player.style.top, '312px');
+
+    // dispose() removes resize listener
+    ui.dispose();
+    assert.equal(countWinListeners('resize'), 0);
+
+    // Calling showPlayer() again after dispose() re-attaches resize listener cleanly
+    ui.showPlayer();
+    assert.equal(countWinListeners('resize'), 1);
+    ui.dispose();
+    assert.equal(countWinListeners('resize'), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P1-8: showSelectionButton flips above selection on bottom overflow when anchorTop is provided', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+
+    // Viewport is 1000x800; y = 770 -> y + 42 = 812 > 800, anchorTop = 730 -> flips to 730 - 42 = 688px
+    ui.showSelectionButton(200, 770, { anchorTop: 730 });
+    assert.equal(ui.els.selGroup.style.left, '200px');
+    assert.equal(ui.els.selGroup.style.top, '688px');
+    assert.equal(ui.els.selBtn.style.left, undefined);
+    assert.equal(ui.els.selBtn.style.top, undefined);
+
+    // When anchorTop is near very top of viewport, clamps to minimum 12px
+    ui.showSelectionButton(200, 770, { anchorTop: 30 });
+    assert.equal(ui.els.selGroup.style.top, '12px');
+
+    // When y + 42 <= innerHeight, does NOT flip even if anchorTop is provided
+    ui.showSelectionButton(200, 500, { anchorTop: 460 });
+    assert.equal(ui.els.selGroup.style.top, '500px');
+
+    // When anchorTop is omitted on bottom overflow, clamps to innerHeight - 44 = 756px
+    ui.showSelectionButton(200, 780);
+    assert.equal(ui.els.selGroup.style.top, '756px');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Summary cursor selection clears when clicking blank area inside or outside card, while keeping selection for From-Cursor button', () => {
+  const env = setupDomEnv();
+  try {
+    const docListeners = {};
+    global.document.addEventListener = (type, fn) => {
+      if (!docListeners[type]) docListeners[type] = new Set();
+      docListeners[type].add(fn);
+    };
+    global.document.removeEventListener = (type, fn) => {
+      if (docListeners[type]) docListeners[type].delete(fn);
+    };
+    const countDocListeners = (type) => (docListeners[type] ? docListeners[type].size : 0);
+
+    const playedFrom = [];
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({
+      onSummaryPlayFrom: (idx) => playedFrom.push(idx)
+    });
+
+    ui.showSummaryContent({
+      title: 'AI 选中重点',
+      sentences: [
+        { text: '第一句。', paraIndex: 0 },
+        { text: '第二句。', paraIndex: 1 },
+        { text: '第三句。', paraIndex: 2 }
+      ],
+      activeIndex: 0
+    });
+
+    const span1 = ui._summarySpanEls[1];
+    const span2 = ui._summarySpanEls[2];
+
+    // 1. Click sentence 2 -> marked cursor-selected and registers document mousedown listener
+    span2.dispatch('mousedown');
+    assert.equal(span2.classList.contains('cursor-selected'), true);
+    assert.equal(ui.getSummaryCursorIndex(), 2);
+    assert.equal(countDocListeners('mousedown'), 1);
+
+    // 2. Clicking "从光标开始" button preserves selection so click handler reads index 2
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: ui.host, composedPath: () => [ui.els.summaryCursorBtn, ui.els.summaryCard, ui.host] });
+    }
+    assert.equal(span2.classList.contains('cursor-selected'), true);
+    assert.equal(ui.getSummaryCursorIndex(), 2);
+    ui.els.summaryCursorBtn.dispatch('click');
+    assert.deepEqual(playedFrom, [2]);
+
+    // 3. Clicking blank area inside summaryBody clears cursor-selected and unregisters listener
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: ui.host, composedPath: () => [ui.els.summaryBody, ui.els.summaryCard, ui.host] });
+    }
+    assert.equal(span2.classList.contains('cursor-selected'), false);
+    assert.equal(ui.getSummaryCursorIndex(), -1);
+    assert.equal(countDocListeners('mousedown'), 0);
+
+    // 4. Select sentence 1, then click blank page area outside card -> clears selection
+    span1.dispatch('click');
+    assert.equal(span1.classList.contains('cursor-selected'), true);
+    assert.equal(ui.getSummaryCursorIndex(), 1);
+    assert.equal(countDocListeners('mousedown'), 1);
+
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: { tagName: 'BODY' } });
+    }
+    assert.equal(span1.classList.contains('cursor-selected'), false);
+    assert.equal(ui.getSummaryCursorIndex(), -1);
+    assert.equal(countDocListeners('mousedown'), 0);
+
+    // 5. hideSummaryCard() / dispose() also cleans up document mousedown listener
+    span1.dispatch('mousedown');
+    assert.equal(countDocListeners('mousedown'), 1);
+    ui.hideSummaryCard();
+    assert.equal(countDocListeners('mousedown'), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P2-2 & P3-2: updateSummaryActiveSentence syncs cursor state & clears summaryBody selection; hidePlayer unbinds resize', () => {
+  const env = setupDomEnv();
+  try {
+    const docListeners = {};
+    global.document.addEventListener = (type, fn) => {
+      if (!docListeners[type]) docListeners[type] = new Set();
+      docListeners[type].add(fn);
+    };
+    global.document.removeEventListener = (type, fn) => {
+      if (docListeners[type]) docListeners[type].delete(fn);
+    };
+    const countDocListeners = (type) => (docListeners[type] ? docListeners[type].size : 0);
+
+    const winListeners = {};
+    global.window.addEventListener = (type, fn) => {
+      if (!winListeners[type]) winListeners[type] = new Set();
+      winListeners[type].add(fn);
+    };
+    global.window.removeEventListener = (type, fn) => {
+      if (winListeners[type]) winListeners[type].delete(fn);
+    };
+    const countWinListeners = (type) => (winListeners[type] ? winListeners[type].size : 0);
+
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+
+    ui.showPlayer();
+    assert.equal(countWinListeners('resize'), 1);
+
+    ui.showSummaryContent({
+      title: 'AI 重点',
+      sentences: [
+        { text: '第一句。', paraIndex: 0 },
+        { text: '第二句。', paraIndex: 0 },
+        { text: '第三句。', paraIndex: 1 }
+      ],
+      activeIndex: 0
+    });
+
+    const span1 = ui._summarySpanEls[1];
+    const span2 = ui._summarySpanEls[2];
+
+    // 1. Click sentence 1 and attach a shadow selection inside summaryBody
+    let shadowCleared = 0;
+    const shadowSel = {
+      anchorNode: { parentNode: span1 },
+      removeAllRanges() {
+        shadowCleared += 1;
+        this.anchorNode = null;
+      }
+    };
+    ui.shadow.getSelection = () => shadowSel;
+
+    span1.dispatch('mousedown');
+    assert.equal(span1.classList.contains('cursor-selected'), true);
+    assert.equal(ui._lastClickedSummaryIdx, 1);
+    assert.equal(countDocListeners('mousedown'), 1);
+
+    // Advancing active sentence to a DIFFERENT index (2) preserves cursor selection on 1
+    ui.updateSummaryActiveSentence(2);
+    assert.equal(span1.classList.contains('cursor-selected'), true);
+    assert.equal(ui._lastClickedSummaryIdx, 1);
+    assert.equal(countDocListeners('mousedown'), 1);
+    assert.equal(shadowCleared, 0);
+
+    // Advancing active sentence to the SAME index (1) resets cursor state, unbinds listener, and clears shadow selection
+    ui.updateSummaryActiveSentence(1);
+    assert.equal(span1.classList.contains('cursor-selected'), false);
+    assert.equal(ui._lastClickedSummaryIdx, -1);
+    assert.equal(countDocListeners('mousedown'), 0);
+    assert.equal(shadowCleared, 1);
+    assert.equal(ui.getSummaryCursorIndex(), -1);
+
+    // 2. Clicking outside clears window.getSelection() when anchorNode is inside summaryBody
+    let winCleared = 0;
+    const winSel = {
+      anchorNode: { parentNode: span2 },
+      removeAllRanges() {
+        winCleared += 1;
+        this.anchorNode = null;
+      }
+    };
+    ui.shadow.getSelection = () => null;
+    global.window.getSelection = () => winSel;
+
+    span2.dispatch('mousedown');
+    assert.equal(countDocListeners('mousedown'), 1);
+    for (const fn of [...docListeners.mousedown]) {
+      fn({ target: { tagName: 'BODY' } });
+    }
+    assert.equal(winCleared, 1);
+    assert.equal(ui._lastClickedSummaryIdx, -1);
+    assert.equal(countDocListeners('mousedown'), 0);
+    assert.equal(ui.getSummaryCursorIndex(), -1);
+
+    // 3. Clearing cursor selection does NOT disturb a window selection outside summaryBody
+    let externalCleared = 0;
+    global.window.getSelection = () => ({
+      anchorNode: { tagName: 'P', parentNode: null },
+      removeAllRanges() {
+        externalCleared += 1;
+      }
+    });
+    span2.dispatch('mousedown');
+    ui._markSummaryCursorSentence(-1);
+    assert.equal(externalCleared, 0);
+
+    // 4. P3-2: hidePlayer() symmetrically unbinds window resize listener, and showPlayer() re-binds it
+    ui.hidePlayer();
+    assert.equal(countWinListeners('resize'), 0);
+    ui.showPlayer();
+    assert.equal(countWinListeners('resize'), 1);
+    ui.dispose();
+    assert.equal(countWinListeners('resize'), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P2-8: _applySettings dynamically syncs non-preset custom rate option and cleans it up on preset', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+
+    // Pre-mount custom rate is replayed on mount
+    ui.syncSettings({ ...defaults.DEFAULT_SETTINGS, rate: 1.2 });
+    ui.showPlayer();
+
+    const getCustomOptions = () =>
+      [...ui.els.rateSelect.options].filter((o) => o.getAttribute('data-custom-rate') === '1');
+
+    assert.equal(ui.els.rateSelect.value, '1.2');
+    assert.equal(getCustomOptions().length, 1);
+    assert.equal(getCustomOptions()[0].value, '1.2');
+    assert.equal(getCustomOptions()[0].textContent, '1.2x');
+    assert.equal(ui.els.rateSelect.options.length, 9);
+
+    // Updating to another non-preset rate reuses the existing custom option
+    ui.syncSettings({ ...defaults.DEFAULT_SETTINGS, rate: 0.65 });
+    assert.equal(ui.els.rateSelect.value, '0.65');
+    assert.equal(getCustomOptions().length, 1);
+    assert.equal(getCustomOptions()[0].value, '0.65');
+    assert.equal(getCustomOptions()[0].textContent, '0.65x');
+    assert.equal(ui.els.rateSelect.options.length, 9);
+
+    // Switching back to a preset rate removes the custom option and selects the preset
+    ui.syncSettings({ ...defaults.DEFAULT_SETTINGS, rate: 1.5 });
+    assert.equal(ui.els.rateSelect.value, '1.5');
+    assert.equal(getCustomOptions().length, 0);
+    assert.equal(ui.els.rateSelect.options.length, 8);
+
+    // Switching to custom rate 1.1 again recreates the custom option cleanly
+    ui.syncSettings({ ...defaults.DEFAULT_SETTINGS, rate: 1.1 });
+    assert.equal(ui.els.rateSelect.value, '1.1');
+    assert.equal(getCustomOptions().length, 1);
+    assert.equal(getCustomOptions()[0].textContent, '1.1x');
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P2-3: light theme CSS defines high-contrast styles for summary head and cursor-selected sentence', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showPlayer();
+
+    const styleEl = ui.shadow.children.find((c) => c.tagName === 'STYLE');
+    assert.ok(styleEl, 'shadow DOM should contain a <style> element');
+    const css = styleEl.textContent;
+
+    const headBlock = css.match(/\.cr-player\.cr-theme-light\s+\.cr-summary-head\s*\{[^}]*\}/);
+    assert.ok(headBlock, 'light theme must style .cr-summary-head for contrast');
+    assert.match(headBlock[0], /color\s*:\s*#5b21b6\s*;/i);
+
+    const cursorBlock = css.match(/\.cr-player\.cr-theme-light\s+\.cr-sum-sent\.cursor-selected\s*\{[^}]*\}/);
+    assert.ok(cursorBlock, 'light theme must style .cr-sum-sent.cursor-selected for contrast');
+    assert.match(cursorBlock[0], /background\s*:\s*rgba\(\s*14,\s*165,\s*233,\s*0\.18\s*\)\s*;/i);
+    assert.match(cursorBlock[0], /box-shadow\s*:\s*inset\s+0\s+0\s+0\s+1px\s+rgba\(\s*2,\s*132,\s*199,\s*0\.5\s*\)\s*;/i);
+    assert.match(cursorBlock[0], /color\s*:\s*#0f172a\s*;/i);
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P2-4: updateSummaryStreamingPreview auto-scrolls only when user is near bottom', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showPlayer();
+    ui.showSummaryContent({
+      title: 'AI 摘要',
+      sentences: [{ text: '第一句。', paraIndex: 0 }],
+      activeIndex: 0
+    });
+
+    const body = ui.els.summaryBody;
+
+    // 1. Near bottom (scrollHeight - scrollTop - clientHeight = 30 < 48): auto-scrolls to bottom
+    body.scrollHeight = 400;
+    body.clientHeight = 200;
+    body.scrollTop = 170;
+    ui.updateSummaryStreamingPreview('流式输出 A');
+    assert.equal(ui._summaryPendingEl.textContent, '流式输出 A');
+    assert.equal(body.scrollTop, 400);
+
+    // 2. Scrolled up reading earlier content (400 - 100 - 200 = 100 >= 48): preserves scrollTop
+    body.scrollHeight = 400;
+    body.clientHeight = 200;
+    body.scrollTop = 100;
+    ui.updateSummaryStreamingPreview('流式输出 B');
+    assert.equal(ui._summaryPendingEl.textContent, '流式输出 B');
+    assert.equal(body.scrollTop, 100);
+
+    // 3. Exact boundary 48px away (400 - 152 - 200 = 48 >= 48): does not yank back to bottom
+    body.scrollTop = 152;
+    ui.updateSummaryStreamingPreview('流式输出 C');
+    assert.equal(body.scrollTop, 152);
+
+    // 4. 47px away (400 - 153 - 200 = 47 < 48): auto-scrolls to bottom
+    body.scrollTop = 153;
+    ui.updateSummaryStreamingPreview('流式输出 D');
+    assert.equal(body.scrollTop, 400);
+
+    // 5. Fallback when clientHeight <= 0 (unlaid-out container): auto-scrolls to bottom
+    body.scrollHeight = 500;
+    body.clientHeight = 0;
+    body.scrollTop = 50;
+    ui.updateSummaryStreamingPreview('流式输出 E');
+    assert.equal(body.scrollTop, 500);
 
     ui.dispose();
   } finally {

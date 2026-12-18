@@ -440,6 +440,10 @@
     .cr-popover.visible {
       display: flex;
     }
+    .cr-popover.cr-popover-down {
+      top: calc(100% + 10px);
+      bottom: auto;
+    }
     .cr-popover-title {
       font-weight: 600;
       font-size: 11px;
@@ -474,6 +478,107 @@
     .cr-toast.visible {
       display: block;
     }
+    .cr-progress-track {
+      position: relative;
+      width: 100%;
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.22);
+      cursor: pointer;
+      overflow: hidden;
+      margin-bottom: 2px;
+      transition: height 0.15s ease;
+    }
+    .cr-progress-track:hover {
+      height: 5px;
+    }
+    .cr-progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+      transition: width 0.2s ease;
+    }
+    .cr-player.cr-theme-light {
+      background: rgba(255, 255, 255, 0.92);
+      color: #0f172a;
+      border-color: rgba(15, 23, 42, 0.12);
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+    }
+    .cr-player.cr-theme-light .cr-icon-btn,
+    .cr-player.cr-theme-light .cr-select,
+    .cr-player.cr-theme-light .cr-voice-wrap,
+    .cr-player.cr-theme-light .cr-summary-copy {
+      background: rgba(241, 245, 249, 0.95);
+      color: #1e293b;
+      border-color: rgba(15, 23, 42, 0.14);
+    }
+    .cr-player.cr-theme-light .cr-icon-btn.primary {
+      background: #2563eb;
+      color: #ffffff;
+      border-color: #2563eb;
+    }
+    .cr-player.cr-theme-light .cr-progress,
+    .cr-player.cr-theme-light .cr-drag-handle {
+      color: #475569;
+    }
+    .cr-player.cr-theme-light .cr-summary-card {
+      background: rgba(248, 250, 252, 0.96);
+      border-color: rgba(15, 23, 42, 0.1);
+    }
+    .cr-player.cr-theme-light .cr-summary-head {
+      color: #5b21b6;
+    }
+    .cr-player.cr-theme-light .cr-summary-body {
+      color: #1e293b;
+    }
+    .cr-player.cr-theme-light .cr-sum-sent.active {
+      background: rgba(59, 130, 246, 0.18);
+      color: #0f172a;
+    }
+    .cr-player.cr-theme-light .cr-sum-sent.cursor-selected {
+      background: rgba(14, 165, 233, 0.18);
+      box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.5);
+      color: #0f172a;
+    }
+    .cr-player.cr-theme-light .cr-sum-pending {
+      color: #475569;
+    }
+    .cr-sel-group.cr-theme-light {
+      background: rgba(255, 255, 255, 0.95);
+      border-color: rgba(15, 23, 42, 0.12);
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+    }
+    .cr-sel-group.cr-theme-light .cr-sel-btn {
+      color: #0f172a;
+    }
+    @media (max-width: 460px) {
+      .cr-player {
+        right: 12px;
+        bottom: 12px;
+        width: calc(100vw - 24px);
+        max-width: calc(100vw - 24px);
+        padding: 6px 8px;
+      }
+      .cr-row {
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .cr-progress {
+        min-width: 28px;
+        font-size: 11px;
+        padding: 0 1px;
+      }
+      .cr-divider {
+        display: none;
+      }
+      .cr-voice-wrap {
+        padding: 0 5px;
+      }
+      .cr-voice-label {
+        max-width: 40px;
+      }
+    }
   `;
 
   class ReaderUI {
@@ -491,6 +596,127 @@
       this._pendingUserScrollPaused = null;
       this._activeDragCleanup = null;
       this._activeResizeCleanup = null;
+      this._popoverOutsideBound = false;
+      this._windowResizeBound = false;
+      this._onDocumentMouseDown = (e) => {
+        if (!this.popoverOpen || !this.host || !this.els) return;
+        if (
+          this._isEventInsideEl(e, this.els.popover) ||
+          this._isEventInsideEl(e, this.els.filterBtn)
+        ) {
+          return;
+        }
+        this.closePopover();
+      };
+      this._onWindowResize = () => {
+        this._clampPlayerToViewport();
+      };
+    }
+
+    _isEventInsideEl(e, el) {
+      if (!e || !el) return false;
+      if (typeof e.composedPath === 'function') {
+        const path = e.composedPath();
+        if (Array.isArray(path) && path.includes(el)) return true;
+      }
+      let cur = e.target || null;
+      while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
+    _bindWindowResize() {
+      if (this._windowResizeBound) return;
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', this._onWindowResize);
+        this._windowResizeBound = true;
+      }
+    }
+
+    _unbindWindowResize() {
+      if (!this._windowResizeBound) return;
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', this._onWindowResize);
+      }
+      this._windowResizeBound = false;
+    }
+
+    _clampPlayerToViewport() {
+      if (!this.host || !this.els || !this.els.player) return;
+      const player = this.els.player;
+      const hasLeft = Boolean(player.style.left && player.style.left !== 'auto');
+      const hasTop = Boolean(player.style.top && player.style.top !== 'auto');
+      if (!hasLeft && !hasTop) return;
+
+      if (hasLeft) {
+        const currentLeft = parseFloat(player.style.left);
+        if (Number.isFinite(currentLeft)) {
+          const winWidth = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+          const rect = typeof player.getBoundingClientRect === 'function' ? player.getBoundingClientRect() : null;
+          const playerWidth =
+            rect && typeof rect.width === 'number' && rect.width > 0 ? rect.width : 320;
+          const maxLeft = Math.max(8, Math.round(winWidth - playerWidth - 8));
+          const clampedLeft = Math.max(8, Math.min(maxLeft, Math.round(currentLeft)));
+          player.style.left = `${clampedLeft}px`;
+        }
+      }
+      if (hasTop) {
+        this._clampPlayerTopToViewport();
+      }
+    }
+
+    isPopoverOpen() {
+      return Boolean(this.popoverOpen);
+    }
+
+    _openPopover() {
+      if (!this.host || !this.els || !this.els.popover) return;
+      this.popoverOpen = true;
+      let openDown = false;
+      if (this.els.player && typeof this.els.player.getBoundingClientRect === 'function') {
+        const rect = this.els.player.getBoundingClientRect();
+        const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
+        const bottom = typeof rect.bottom === 'number' ? rect.bottom : rect.top + (rect.height || 0);
+        const spaceBelow = winHeight - bottom;
+        if (typeof rect.top === 'number' && rect.top < 230 && spaceBelow > rect.top) {
+          openDown = true;
+        }
+      }
+      this.els.popover.classList.toggle('cr-popover-down', openDown);
+      this.els.popover.classList.add('visible');
+      if (this.els.filterBtn) {
+        this.els.filterBtn.classList.add('active');
+      }
+      if (
+        !this._popoverOutsideBound &&
+        typeof document !== 'undefined' &&
+        typeof document.addEventListener === 'function'
+      ) {
+        document.addEventListener('mousedown', this._onDocumentMouseDown, true);
+        this._popoverOutsideBound = true;
+      }
+    }
+
+    closePopover() {
+      this.popoverOpen = false;
+      if (
+        this._popoverOutsideBound &&
+        typeof document !== 'undefined' &&
+        typeof document.removeEventListener === 'function'
+      ) {
+        document.removeEventListener('mousedown', this._onDocumentMouseDown, true);
+      }
+      this._popoverOutsideBound = false;
+      if (!this.host || !this.els) return;
+      if (this.els.popover) {
+        this.els.popover.classList.remove('visible');
+        this.els.popover.classList.remove('cr-popover-down');
+      }
+      if (this.els.filterBtn) {
+        this.els.filterBtn.classList.remove('active');
+      }
     }
 
     _cleanupActivePointerInteractions() {
@@ -638,6 +864,9 @@
           </div>
           <div class="cr-summary-body" id="cr-summary-body"></div>
         </div>
+        <div class="cr-progress-track" id="cr-progress-track" title="点击跳转到对应进度">
+          <div class="cr-progress-fill" id="cr-progress-fill"></div>
+        </div>
         <div class="cr-row">
           <span class="cr-drag-handle" id="cr-drag-handle" title="按住拖拽移动">⋮⋮</span>
           <button class="cr-icon-btn" id="cr-prev" title="上一句">${ICONS.prev}</button>
@@ -687,6 +916,8 @@
         summaryCopyBtn: q('#cr-summary-copy'),
         summaryToggleBtn: q('#cr-summary-toggle'),
         summaryBody: q('#cr-summary-body'),
+        progressTrack: q('#cr-progress-track'),
+        progressFill: q('#cr-progress-fill'),
         voiceLabel: q('#cr-voice-label'),
         popover: q('#cr-popover'),
         prevBtn: q('#cr-prev'),
@@ -735,9 +966,11 @@
 
       els.filterBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.popoverOpen = !this.popoverOpen;
-        els.popover.classList.toggle('visible', this.popoverOpen);
-        els.filterBtn.classList.toggle('active', this.popoverOpen);
+        if (this.popoverOpen) {
+          this.closePopover();
+        } else {
+          this._openPopover();
+        }
       });
 
       els.voiceSelect.addEventListener('change', () => {
@@ -856,6 +1089,10 @@
             if (this._activeResizeCleanup === onResizeUp) {
               this._activeResizeCleanup = null;
             }
+            const finalH = parseInt(body.style.height, 10);
+            if (Number.isFinite(finalH) && finalH >= 90) {
+              this._saveLayoutPref({ bodyHeight: finalH });
+            }
             window.removeEventListener('mousemove', onResizeMove);
             window.removeEventListener('mouseup', onResizeUp);
             window.removeEventListener('blur', onResizeUp);
@@ -917,6 +1154,14 @@
             this._activeDragCleanup = null;
           }
           els.player.classList.remove('dragging');
+          const curLeft = parseFloat(els.player.style.left);
+          const curTop = parseFloat(els.player.style.top);
+          if (Number.isFinite(curLeft) && Number.isFinite(curTop)) {
+            this._saveLayoutPref({
+              leftRatio: curLeft / Math.max(1, window.innerWidth || 1280),
+              topRatio: curTop / Math.max(1, window.innerHeight || 800)
+            });
+          }
           window.removeEventListener('mousemove', onMove);
           window.removeEventListener('mouseup', onUp);
           window.removeEventListener('blur', onUp);
@@ -927,9 +1172,63 @@
         window.addEventListener('mouseup', onUp);
         window.addEventListener('blur', onUp);
       });
+
+      if (els.progressTrack) {
+        els.progressTrack.addEventListener('click', (e) => {
+          const total = this._lastTotal || 0;
+          if (total <= 0 || !this.callbacks.onJumpToIndex) return;
+          const rect =
+            typeof els.progressTrack.getBoundingClientRect === 'function'
+              ? els.progressTrack.getBoundingClientRect()
+              : { left: 0, width: 100 };
+          const width = rect.width || 100;
+          const ratio = Math.max(0, Math.min(0.9999, ((e && e.clientX) - rect.left) / width));
+          const targetIdx = Math.max(0, Math.min(total - 1, Math.floor(ratio * total)));
+          this.callbacks.onJumpToIndex(targetIdx);
+        });
+      }
+      this._restoreLayoutPref();
+      this._bindWindowResize();
     }
 
-    showSelectionButton(x, y, { showSummary = true, showTranslate = true } = {}) {
+    _readLayoutPref() {
+      try {
+        const storage = window && window.localStorage;
+        if (!storage || typeof storage.getItem !== 'function') return null;
+        const raw = storage.getItem('cr_ui_layout_v1');
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    _saveLayoutPref(patch) {
+      try {
+        const storage = window && window.localStorage;
+        if (!storage || typeof storage.setItem !== 'function') return;
+        const prev = this._readLayoutPref() || {};
+        storage.setItem('cr_ui_layout_v1', JSON.stringify({ ...prev, ...patch }));
+      } catch {
+        // ignore storage errors in sandboxed iframes
+      }
+    }
+
+    _restoreLayoutPref() {
+      const pref = this._readLayoutPref();
+      if (!pref || !this.els || !this.els.player) return;
+      if (typeof pref.leftRatio === 'number' && typeof pref.topRatio === 'number') {
+        const winW = (window && window.innerWidth) || 1280;
+        const winH = (window && window.innerHeight) || 800;
+        const left = Math.max(8, Math.min(Math.max(8, winW - 320 - 8), Math.round(pref.leftRatio * winW)));
+        const top = Math.max(8, Math.min(Math.max(8, winH - 64 - 8), Math.round(pref.topRatio * winH)));
+        this.els.player.style.left = `${left}px`;
+        this.els.player.style.top = `${top}px`;
+        this.els.player.style.right = 'auto';
+        this.els.player.style.bottom = 'auto';
+      }
+    }
+
+    showSelectionButton(x, y, { showSummary = true, showTranslate = true, anchorTop } = {}) {
       this._ensureMounted();
       const group = this.els.selGroup;
       const btn = this.els.selBtn;
@@ -939,16 +1238,21 @@
       if (this.els.selSummaryBtn) {
         this.els.selSummaryBtn.style.display = showSummary ? '' : 'none';
       }
+      const winWidth = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+      const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
       const estWidth = 90 + (showTranslate ? 64 : 0) + (showSummary ? 74 : 0);
-      const clampedX = Math.max(12, Math.min(window.innerWidth - estWidth, x));
-      const clampedY = Math.max(12, Math.min(window.innerHeight - 44, y));
+      const clampedX = Math.max(12, Math.min(Math.max(12, winWidth - estWidth), x));
+      let clampedY;
+      if (y + 42 > winHeight && typeof anchorTop === 'number' && Number.isFinite(anchorTop)) {
+        clampedY = Math.max(12, Math.min(winHeight - 44, anchorTop - 42));
+      } else {
+        clampedY = Math.max(12, Math.min(winHeight - 44, y));
+      }
       if (group) {
         group.style.left = `${clampedX}px`;
         group.style.top = `${clampedY}px`;
         group.classList.add('visible');
       }
-      btn.style.left = `${clampedX}px`;
-      btn.style.top = `${clampedY}px`;
       btn.classList.add('visible');
     }
 
@@ -962,6 +1266,7 @@
       this._ensureMounted();
       this._summaryPlainText = '';
       this._summarySpanEls = [];
+      this._unbindSummaryCursorOutsideClick();
       this._lastClickedSummaryIdx = -1;
       this.els.summaryTitle.textContent = label;
       this.els.summaryBody.textContent = 'AI 正在阅读并提炼核心要点，请稍候...';
@@ -992,6 +1297,7 @@
       this._summarySpanEls = [];
       this._summaryParaEls = new Map();
       this._summaryPendingEl = null;
+      this._unbindSummaryCursorOutsideClick();
       this._lastClickedSummaryIdx = -1;
       this.els.summaryTitle.textContent = title;
       const body = this.els.summaryBody;
@@ -1029,10 +1335,11 @@
       if (this.els.summaryCopyBtn) this.els.summaryCopyBtn.style.display = '';
       this.els.summaryCard.classList.remove('collapsed');
       if (this.els.summaryToggleBtn) this.els.summaryToggleBtn.textContent = '收起';
-      const defaultBodyHeight = Math.max(
-        140,
-        Math.round(((window && window.innerHeight) || 800) * 0.618 - 108)
-      );
+      const savedPref = this._readLayoutPref();
+      const defaultBodyHeight =
+        savedPref && typeof savedPref.bodyHeight === 'number' && savedPref.bodyHeight >= 90
+          ? Math.min(Math.max(180, ((window && window.innerHeight) || 800) - 140), Math.round(savedPref.bodyHeight))
+          : Math.max(140, Math.round(((window && window.innerHeight) || 800) * 0.618 - 108));
       body.style.height = `${defaultBodyHeight}px`;
       body.style.maxHeight = `${defaultBodyHeight}px`;
       this.els.summaryCard.classList.add('visible');
@@ -1117,8 +1424,13 @@
       } else if (this._summaryPendingEl.parentNode !== body) {
         body.appendChild(this._summaryPendingEl);
       }
+      const nearBottom =
+        typeof body.scrollHeight !== 'number' ||
+        typeof body.clientHeight !== 'number' ||
+        body.clientHeight <= 0 ||
+        body.scrollHeight - (Number(body.scrollTop) || 0) - body.clientHeight < 48;
       this._summaryPendingEl.textContent = text;
-      if (typeof body.scrollTop === 'number' && typeof body.scrollHeight === 'number') {
+      if (nearBottom && typeof body.scrollTop === 'number' && typeof body.scrollHeight === 'number') {
         body.scrollTop = body.scrollHeight;
       }
     }
@@ -1192,12 +1504,87 @@
       }
     }
 
+    _bindSummaryCursorOutsideClick() {
+      if (this._summaryCursorOutsideHandler) return;
+      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+      const onMouseDown = (e) => {
+        if (this._lastClickedSummaryIdx < 0) {
+          this._unbindSummaryCursorOutsideClick();
+          return;
+        }
+        const path =
+          e && typeof e.composedPath === 'function' ? e.composedPath() : e && e.target ? [e.target] : [];
+        const cursorBtn = this.els && this.els.summaryCursorBtn;
+        const hitSentenceOrCursorBtn = path.some((node) => {
+          if (!node) return false;
+          if (cursorBtn && node === cursorBtn) return true;
+          if (node.classList && typeof node.classList.contains === 'function' && node.classList.contains('cr-sum-sent')) {
+            return true;
+          }
+          return Array.isArray(this._summarySpanEls) && this._summarySpanEls.includes(node);
+        });
+        if (!hitSentenceOrCursorBtn) {
+          this._markSummaryCursorSentence(-1);
+        }
+      };
+      this._summaryCursorOutsideHandler = onMouseDown;
+      document.addEventListener('mousedown', onMouseDown, true);
+    }
+
+    _unbindSummaryCursorOutsideClick() {
+      if (!this._summaryCursorOutsideHandler) return;
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('mousedown', this._summaryCursorOutsideHandler, true);
+      }
+      this._summaryCursorOutsideHandler = null;
+    }
+
+    _clearSummarySelection() {
+      const body = this.els && this.els.summaryBody;
+      if (!body) return;
+      const isInsideBody = (node) => {
+        let cur = node;
+        while (cur) {
+          if (cur === body) return true;
+          cur = cur.parentNode || cur.parentElement || null;
+        }
+        return false;
+      };
+      const clearSel = (sel) => {
+        if (!sel || !sel.anchorNode || typeof sel.removeAllRanges !== 'function') return;
+        if (isInsideBody(sel.anchorNode)) {
+          sel.removeAllRanges();
+        }
+      };
+      try {
+        if (this.shadow && typeof this.shadow.getSelection === 'function') {
+          clearSel(this.shadow.getSelection());
+        }
+      } catch {
+        // Ignore
+      }
+      try {
+        if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+          clearSel(window.getSelection());
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
     _markSummaryCursorSentence(cursorIdx) {
       this._lastClickedSummaryIdx = cursorIdx;
-      if (!this._summarySpanEls || this._summarySpanEls.length === 0) return;
-      this._summarySpanEls.forEach((span, idx) => {
-        span.classList.toggle('cursor-selected', idx === cursorIdx);
-      });
+      if (this._summarySpanEls && this._summarySpanEls.length > 0) {
+        this._summarySpanEls.forEach((span, idx) => {
+          span.classList.toggle('cursor-selected', idx === cursorIdx);
+        });
+      }
+      if (cursorIdx >= 0) {
+        this._bindSummaryCursorOutsideClick();
+      } else {
+        this._unbindSummaryCursorOutsideClick();
+        this._clearSummarySelection();
+      }
     }
 
     updateSummaryActiveSentence(activeIndex) {
@@ -1208,11 +1595,15 @@
           span.classList.remove('cursor-selected');
         }
       });
+      if (activeIndex >= 0 && activeIndex === this._lastClickedSummaryIdx) {
+        this._markSummaryCursorSentence(-1);
+      }
       this._scrollSummaryToActive(activeIndex);
     }
 
     hideSummaryCard() {
       this._cleanupActivePointerInteractions();
+      this._unbindSummaryCursorOutsideClick();
       this._summaryPlainText = '';
       this._summarySpanEls = [];
       this._summaryParaEls = new Map();
@@ -1226,16 +1617,16 @@
 
     showPlayer() {
       this._ensureMounted();
+      this._bindWindowResize();
       this.els.player.classList.add('visible');
     }
 
     hidePlayer() {
       this._cleanupActivePointerInteractions();
-      this.popoverOpen = false;
+      this._unbindWindowResize();
+      this.closePopover();
       if (!this.host) return;
       this.els.player.classList.remove('visible');
-      this.els.popover.classList.remove('visible');
-      this.els.filterBtn.classList.remove('active');
       this.hideSummaryCard();
     }
 
@@ -1245,6 +1636,7 @@
         this.toastTimer = null;
       }
       this._cleanupActivePointerInteractions();
+      this._unbindWindowResize();
       this.hideSelectionButton();
       this.hidePlayer();
       if (this.host && this.els && this.els.toast) {
@@ -1324,9 +1716,29 @@
         this.els.voiceSelect.value = activeVoice;
       }
       this._syncVoiceShortLabel();
-      const rateStr = String(settings.rate || 1.0);
-      if ([...this.els.rateSelect.options].some((o) => o.value === rateStr)) {
-        this.els.rateSelect.value = rateStr;
+      const rateNum = Number(settings.rate);
+      const rateStr = String(Number.isFinite(rateNum) && rateNum > 0 ? rateNum : 1.0);
+      const rateSelect = this.els.rateSelect;
+      const rateOptions = [...rateSelect.options];
+      const existingCustomOpt = rateOptions.find(
+        (o) => typeof o.getAttribute === 'function' && o.getAttribute('data-custom-rate') === '1'
+      );
+      const isPresetRate = rateOptions.some((o) => o !== existingCustomOpt && o.value === rateStr);
+      if (isPresetRate) {
+        if (existingCustomOpt && typeof rateSelect.removeChild === 'function') {
+          rateSelect.removeChild(existingCustomOpt);
+        }
+        rateSelect.value = rateStr;
+      } else {
+        let customOpt = existingCustomOpt;
+        if (!customOpt) {
+          customOpt = document.createElement('option');
+          customOpt.setAttribute('data-custom-rate', '1');
+          rateSelect.appendChild(customOpt);
+        }
+        customOpt.value = rateStr;
+        customOpt.textContent = `${rateStr}x`;
+        rateSelect.value = rateStr;
       }
       for (const spec of this.skipSpecs) {
         if (this.els[spec.prop]) {
@@ -1335,6 +1747,16 @@
       }
       this.els.optCenter.checked = settings.autoCenter !== false;
       this.els.continueBtn.classList.toggle('active', Boolean(settings.continueReading));
+
+      const uiTheme = settings.uiTheme || 'dark';
+      const prefersLight =
+        uiTheme === 'auto' &&
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-color-scheme: light)').matches;
+      const useLight = uiTheme === 'light' || prefersLight;
+      this.els.player.classList.toggle('cr-theme-light', useLight);
+      if (this.els.selGroup) this.els.selGroup.classList.toggle('cr-theme-light', useLight);
     }
 
     updatePlaybackState(payload) {
@@ -1344,9 +1766,14 @@
     }
 
     _applyPlaybackState({ isPlaying, currentIndex, total, skippedStats }) {
+      this._lastTotal = total || 0;
       this.els.toggleBtn.innerHTML = isPlaying ? ICONS.pause : ICONS.play;
-      this.els.toggleBtn.title = isPlaying ? '暂停 (Alt+P)' : '继续 (Alt+P)';
+      this.els.toggleBtn.title = isPlaying ? '暂停' : '继续';
       this.els.progress.textContent = `${Math.min(currentIndex + 1, total)} / ${total}`;
+      if (this.els.progressFill) {
+        const pct = total > 0 ? Math.max(0, Math.min(100, (Math.min(currentIndex + 1, total) / total) * 100)) : 0;
+        this.els.progressFill.style.width = `${pct.toFixed(1)}%`;
+      }
 
       const parts = [];
       if (skippedStats) {

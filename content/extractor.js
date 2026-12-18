@@ -410,9 +410,11 @@
     return (str || '').replace(STRIP_SEARCH_RE, '');
   }
 
+  const SKIPPED_INDEX_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+
   /**
    * Build a compact live DOM index organized per TextNode with binary-searchable intervals,
-   * skipping #chrome-reader-host subtrees directly via TreeWalker FILTER_REJECT.
+   * skipping #chrome-reader-host and non-content subtrees directly via TreeWalker FILTER_REJECT.
    */
   function buildLiveDomIndex() {
     const parts = [];
@@ -426,7 +428,10 @@
       {
         acceptNode(node) {
           if (node.nodeType === 1) {
-            if (node.id === 'chrome-reader-host') {
+            if (
+              node.id === 'chrome-reader-host' ||
+              SKIPPED_INDEX_TAGS.has((node.tagName || '').toUpperCase())
+            ) {
               return NodeFilter.FILTER_REJECT;
             }
             return NodeFilter.FILTER_SKIP;
@@ -623,10 +628,169 @@
     return bestIdx;
   }
 
+  function buildSegmentsFromNeedleSpans(cleanText, prefixTrimChars, globalStart, entries, needleSpans) {
+    const freshSegments = [];
+    let needleIdx = 0;
+    let spanIdx = 0;
+
+    for (let sIdx = prefixTrimChars; sIdx < cleanText.length; sIdx++) {
+      if (IS_IGNORED_CHAR_RE.test(cleanText[sIdx])) continue;
+      const curNeedleIdx = needleIdx;
+      needleIdx += 1;
+
+      while (spanIdx < needleSpans.length && curNeedleIdx >= needleSpans[spanIdx].needleEnd) {
+        spanIdx += 1;
+      }
+      if (spanIdx >= needleSpans.length) break;
+
+      const span = needleSpans[spanIdx];
+      if (curNeedleIdx < span.needleStart) continue;
+
+      const pos = resolveCompactPos(entries, span.compactStart + (curNeedleIdx - span.needleStart));
+      if (!pos) continue;
+
+      const gIdx = globalStart + sIdx;
+      const prev = freshSegments[freshSegments.length - 1];
+      if (
+        prev &&
+        prev.node === pos.node &&
+        prev.textEnd === gIdx &&
+        prev.nodeEnd === pos.offset
+      ) {
+        prev.textEnd = gIdx + 1;
+        prev.nodeEnd = pos.offset + 1;
+      } else {
+        freshSegments.push({
+          textStart: gIdx,
+          textEnd: gIdx + 1,
+          node: pos.node,
+          nodeStart: pos.offset,
+          nodeEnd: pos.offset + 1
+        });
+      }
+    }
+    return freshSegments;
+  }
+
+  function matchSpansWithSkippedGaps(haystack, entries, needle, context) {
+    if (needle.length < 8) return null;
+    const maxAnchor = Math.floor(needle.length / 2);
+    const anchorLens = [12, 8, 5, 4].filter((len) => len <= maxAnchor);
+    const maxSpanDist = needle.length * 2 + 300;
+
+    let prefixLen = 0;
+    let prefixHits = [];
+    for (const len of anchorLens) {
+      const hits = findAllOccurrences(haystack, needle.slice(0, len));
+      if (hits.length > 0) {
+        prefixLen = len;
+        prefixHits = hits;
+        break;
+      }
+    }
+
+    let suffixLen = 0;
+    let suffixStr = '';
+    for (const len of anchorLens) {
+      const cand = needle.slice(needle.length - len);
+      if (haystack.indexOf(cand) !== -1) {
+        suffixLen = len;
+        suffixStr = cand;
+        break;
+      }
+    }
+
+    if (prefixHits.length > 0 && suffixLen > 0) {
+      const pairByStart = new Map();
+      const candidateStarts = [];
+      for (const pIdx of prefixHits) {
+        const sIdx = haystack.indexOf(suffixStr, pIdx + prefixLen);
+        if (sIdx !== -1 && sIdx - pIdx <= maxSpanDist) {
+          pairByStart.set(pIdx, sIdx);
+          candidateStarts.push(pIdx);
+        }
+      }
+      if (candidateStarts.length > 0) {
+        const bestPIdx = pickBestOccurrence(
+          candidateStarts,
+          haystack,
+          entries,
+          needle.length,
+          context
+        );
+        const bestSIdx = pairByStart.get(bestPIdx);
+        const sEnd = bestSIdx + suffixLen;
+
+        let pMatched = prefixLen;
+        while (
+          pMatched < needle.length - suffixLen &&
+          bestPIdx + pMatched < bestSIdx &&
+          haystack[bestPIdx + pMatched] === needle[pMatched]
+        ) {
+          pMatched += 1;
+        }
+
+        let sMatched = suffixLen;
+        while (
+          sMatched < needle.length - pMatched &&
+          sEnd - sMatched - 1 >= bestPIdx + pMatched &&
+          haystack[sEnd - sMatched - 1] === needle[needle.length - sMatched - 1]
+        ) {
+          sMatched += 1;
+        }
+
+        return [
+          { needleStart: 0, needleEnd: pMatched, compactStart: bestPIdx },
+          {
+            needleStart: needle.length - sMatched,
+            needleEnd: needle.length,
+            compactStart: sEnd - sMatched
+          }
+        ];
+      }
+    }
+
+    // Long-suffix fallback (e.g. skipped element or altered prefix at the start of sentence)
+    if (needle.length >= 10) {
+      const minSuffix = Math.max(8, Math.ceil(needle.length * 0.4));
+      const tryLens = [];
+      const firstLen = Math.min(16, Math.max(minSuffix, Math.floor(needle.length * 0.6)));
+      tryLens.push(firstLen);
+      if (minSuffix < firstLen) tryLens.push(minSuffix);
+
+      for (const len of tryLens) {
+        const tail = needle.slice(needle.length - len);
+        const tailHits = findAllOccurrences(haystack, tail);
+        if (tailHits.length > 0) {
+          const bestTailStart = pickBestOccurrence(tailHits, haystack, entries, len, context);
+          const sEnd = bestTailStart + len;
+          let sMatched = len;
+          while (
+            sMatched < needle.length &&
+            sEnd - sMatched - 1 >= 0 &&
+            haystack[sEnd - sMatched - 1] === needle[needle.length - sMatched - 1]
+          ) {
+            sMatched += 1;
+          }
+          return [
+            {
+              needleStart: needle.length - sMatched,
+              needleEnd: needle.length,
+              compactStart: sEnd - sMatched
+            }
+          ];
+        }
+      }
+    }
+
+    return null;
+  }
+
   /**
    * Re-locate a single sentence in the live DOM when virtualized editors (e.g. Feishu Docs / React)
    * detach and recreate TextNodes during scrolling or selection changes.
-   * Supports optional context anchors ({ prevText, nextText, nearY }) to disambiguate repeated text.
+   * Supports optional context anchors ({ prevText, nextText, nearY }) to disambiguate repeated text,
+   * and bridges gaps caused by skipped inline elements (formulas, inline code, URLs, citations).
    * Returns fresh segments indexed relative to [sentence.globalStart, sentence.globalEnd), or [].
    */
   function relocateSentenceSegments(sentence, context = {}) {
@@ -651,49 +815,39 @@
       }
     }
 
-    if (occurrences.length === 0) return [];
-    const startIdx = pickBestOccurrence(occurrences, haystack, entries, needle.length, context);
-    const endIdx = startIdx + needle.length - 1;
-    if (!resolveCompactPos(entries, startIdx) || !resolveCompactPos(entries, endIdx)) return [];
-
-    const freshSegments = [];
-    let matchCursor = startIdx;
-    for (let sIdx = prefixTrimChars; sIdx < cleanText.length; sIdx++) {
-      if (IS_IGNORED_CHAR_RE.test(cleanText[sIdx])) continue;
-      const pos = resolveCompactPos(entries, matchCursor);
-      if (!pos) break;
-      matchCursor += 1;
-
-      const gIdx = sentence.globalStart + sIdx;
-      const prev = freshSegments[freshSegments.length - 1];
-      if (
-        prev &&
-        prev.node === pos.node &&
-        prev.textEnd === gIdx &&
-        prev.nodeEnd === pos.offset
-      ) {
-        prev.textEnd = gIdx + 1;
-        prev.nodeEnd = pos.offset + 1;
-      } else {
-        freshSegments.push({
-          textStart: gIdx,
-          textEnd: gIdx + 1,
-          node: pos.node,
-          nodeStart: pos.offset,
-          nodeEnd: pos.offset + 1
-        });
-      }
+    if (occurrences.length > 0) {
+      const startIdx = pickBestOccurrence(occurrences, haystack, entries, needle.length, context);
+      const endIdx = startIdx + needle.length - 1;
+      if (!resolveCompactPos(entries, startIdx) || !resolveCompactPos(entries, endIdx)) return [];
+      return buildSegmentsFromNeedleSpans(cleanText, prefixTrimChars, sentence.globalStart, entries, [
+        { needleStart: 0, needleEnd: needle.length, compactStart: startIdx }
+      ]);
     }
-    return freshSegments;
+
+    // Fallback when inline skipped elements (formula/code/citation) create a gap inside haystack
+    const bridgedSpans = matchSpansWithSkippedGaps(haystack, entries, needle, context);
+    if (!bridgedSpans || bridgedSpans.length === 0) return [];
+    return buildSegmentsFromNeedleSpans(
+      cleanText,
+      prefixTrimChars,
+      sentence.globalStart,
+      entries,
+      bridgedSpans
+    );
   }
 
   function findMainContentRoot(anchorNode) {
     let cur = anchorNode && anchorNode.nodeType === 3 ? anchorNode.parentElement : anchorNode;
+    let bestEl = null;
+    let bestPriority = Infinity;
     while (cur && cur !== document.body && cur !== document.documentElement) {
-      for (const sel of MAIN_ROOT_SELECTORS) {
+      for (let i = 0; i < MAIN_ROOT_SELECTORS.length; i++) {
+        if (i > bestPriority) break;
         try {
-          if (cur.matches && cur.matches(sel)) {
-            return cur;
+          if (cur.matches && cur.matches(MAIN_ROOT_SELECTORS[i])) {
+            bestEl = cur;
+            bestPriority = i;
+            break;
           }
         } catch {
           // Ignore invalid selector
@@ -701,7 +855,7 @@
       }
       cur = cur.parentElement;
     }
-    return document.body || document.documentElement;
+    return bestEl || document.body || document.documentElement;
   }
 
   function isNonBodyElement(el) {

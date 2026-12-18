@@ -28,11 +28,6 @@
     const llmMaxTokensLimit = (defaults && defaults.LLM_MAX_TOKENS_LIMIT) || 8192;
 
     const els = {
-      readNowBtn: doc.getElementById('btn-read-now'),
-      summaryPageBtn: doc.getElementById('btn-summary-page'),
-      summarySelBtn: doc.getElementById('btn-summary-sel'),
-      translatePageBtn: doc.getElementById('btn-translate-page'),
-      translateSelBtn: doc.getElementById('btn-translate-sel'),
       restoreSummaryBtn: doc.getElementById('btn-restore-summary'),
       globalPlayerBar: doc.getElementById('global-player-bar'),
       globalPlayerTitle: doc.getElementById('global-player-title'),
@@ -63,7 +58,9 @@
       llmTranslatePrompt: doc.getElementById('llm-translate-prompt'),
       optCenter: doc.getElementById('opt-center'),
       optContinue: doc.getElementById('opt-continue'),
-      optSelBtn: doc.getElementById('opt-sel-btn')
+      optSelBtn: doc.getElementById('opt-sel-btn'),
+      optClipboardCompat: doc.getElementById('opt-clipboard-compat'),
+      uiThemeSelect: doc.getElementById('ui-theme-select')
     };
 
     const skipCheckboxEls = SKIP_OPTION_SPECS.map((spec) => ({
@@ -133,12 +130,16 @@
       scheduleDebouncedSave(key, () => savePatch(patch));
     }
 
-    function savePatchImmediate(key, patch) {
+    function cancelDebouncedSave(key) {
       const existing = debounceTimers.get(key);
       if (existing) {
         clearTimeout(existing.timer);
         debounceTimers.delete(key);
       }
+    }
+
+    function savePatchImmediate(key, patch) {
+      cancelDebouncedSave(key);
       return savePatch(patch);
     }
 
@@ -286,6 +287,7 @@
           els.edgeStatus.className = 'status-badge offline';
         }
       } catch {
+        if (!isEdgeEngine(currentSettings.ttsEngine)) return;
         els.edgeStatus.textContent = '● 握手失败（将回退系统语音）';
         els.edgeStatus.className = 'status-badge offline';
       } finally {
@@ -348,6 +350,9 @@
       els.optCenter.checked = settings.autoCenter !== false;
       els.optContinue.checked = Boolean(settings.continueReading);
       els.optSelBtn.checked = settings.showSelectionButton !== false;
+      if (els.uiThemeSelect) {
+        els.uiThemeSelect.value = settings.uiTheme || 'dark';
+      }
       if (els.llmBaseUrl) els.llmBaseUrl.value = settings.llmBaseUrl || '';
       if (els.llmModel) els.llmModel.value = settings.llmModel || '';
       if (els.llmTemp) {
@@ -422,6 +427,40 @@
     bindCheckbox(els.optCenter, 'autoCenter');
     bindCheckbox(els.optContinue, 'continueReading');
     bindCheckbox(els.optSelBtn, 'showSelectionButton');
+    if (els.optClipboardCompat) {
+      const permsApi = chromeApi.permissions;
+      if (permsApi && typeof permsApi.contains === 'function') {
+        permsApi.contains({ permissions: ['clipboardRead'] }, (granted) => {
+          if (chromeApi.runtime && chromeApi.runtime.lastError) return;
+          els.optClipboardCompat.checked = Boolean(granted);
+        });
+      }
+      els.optClipboardCompat.addEventListener('change', () => {
+        const api = chromeApi.permissions;
+        if (!api) {
+          els.optClipboardCompat.checked = false;
+          return;
+        }
+        if (els.optClipboardCompat.checked) {
+          if (typeof api.request === 'function') {
+            api.request({ permissions: ['clipboardRead'] }, (granted) => {
+              if ((chromeApi.runtime && chromeApi.runtime.lastError) || !granted) {
+                els.optClipboardCompat.checked = false;
+              }
+            });
+          } else {
+            els.optClipboardCompat.checked = false;
+          }
+        } else if (typeof api.remove === 'function') {
+          api.remove({ permissions: ['clipboardRead'] }, () => {});
+        }
+      });
+    }
+    if (els.uiThemeSelect) {
+      els.uiThemeSelect.addEventListener('change', () => {
+        savePatch({ uiTheme: els.uiThemeSelect.value });
+      });
+    }
 
     async function sendActiveTabMessage(payloadOrType) {
       clearActionError();
@@ -439,34 +478,6 @@
       } catch (_err) {
         showActionError('当前页面暂不支持朗读，请刷新页面或切换至普通网页');
       }
-    }
-
-    els.readNowBtn.addEventListener('click', () => {
-      sendActiveTabMessage(MSG.START_READ_SELECTION);
-    });
-
-    if (els.summaryPageBtn) {
-      els.summaryPageBtn.addEventListener('click', () => {
-        sendActiveTabMessage(MSG.START_SUMMARY_PAGE);
-      });
-    }
-
-    if (els.summarySelBtn) {
-      els.summarySelBtn.addEventListener('click', () => {
-        sendActiveTabMessage(MSG.START_SUMMARY_SELECTION);
-      });
-    }
-
-    if (els.translatePageBtn) {
-      els.translatePageBtn.addEventListener('click', () => {
-        sendActiveTabMessage(MSG.START_TRANSLATE_PAGE);
-      });
-    }
-
-    if (els.translateSelBtn) {
-      els.translateSelBtn.addEventListener('click', () => {
-        sendActiveTabMessage(MSG.START_TRANSLATE_SELECTION);
-      });
     }
 
     const bindTextSetting = (el, key, transform = (v) => v.trim(), opts = {}) => {
@@ -541,10 +552,21 @@
       return { ...extraPatch, llmProfiles };
     }
 
+    function setLlmTestStatus(text, className) {
+      if (!els.llmTestStatus) return;
+      els.llmTestStatus.className = className;
+      els.llmTestStatus.textContent = text;
+      els.llmTestStatus.title = text;
+    }
+
     if (els.llmBaseUrl) {
       els.llmBaseUrl.addEventListener('input', () => {
+        const targetProviderId = activeProviderId;
         const val = els.llmBaseUrl.value.trim();
-        savePatchDebounced('llmBaseUrl', buildProfilePatch({ llmBaseUrl: val }));
+        scheduleDebouncedSave('llmBaseUrl', () => {
+          if (activeProviderId !== targetProviderId) return;
+          return savePatch(buildProfilePatch({ llmBaseUrl: val }));
+        });
       });
       els.llmBaseUrl.addEventListener('change', () => {
         const val = els.llmBaseUrl.value.trim();
@@ -554,8 +576,12 @@
 
     if (els.llmModel) {
       els.llmModel.addEventListener('input', () => {
+        const targetProviderId = activeProviderId;
         const val = els.llmModel.value.trim();
-        savePatchDebounced('llmModel', buildProfilePatch({ llmModel: val }));
+        scheduleDebouncedSave('llmModel', () => {
+          if (activeProviderId !== targetProviderId) return;
+          return savePatch(buildProfilePatch({ llmModel: val }));
+        });
       });
       els.llmModel.addEventListener('change', () => {
         const val = els.llmModel.value.trim();
@@ -586,15 +612,15 @@
 
     if (els.llmApiKey) {
       els.llmApiKey.addEventListener('input', () => {
+        const targetProviderId = activeProviderId;
         const val = els.llmApiKey.value.trim();
-        scheduleDebouncedSave('llmApiKey', () => saveLocalApiKeyState(val));
+        scheduleDebouncedSave('llmApiKey', () => {
+          if (activeProviderId !== targetProviderId) return;
+          return saveLocalApiKeyState(val);
+        });
       });
       els.llmApiKey.addEventListener('change', () => {
-        const existing = debounceTimers.get('llmApiKey');
-        if (existing) {
-          clearTimeout(existing.timer);
-          debounceTimers.delete('llmApiKey');
-        }
+        cancelDebouncedSave('llmApiKey');
         saveLocalApiKeyState(els.llmApiKey.value.trim());
       });
     }
@@ -614,6 +640,9 @@
     }
 
     function switchProvider(targetId, presetDefaults) {
+      cancelDebouncedSave('llmBaseUrl');
+      cancelDebouncedSave('llmModel');
+      cancelDebouncedSave('llmApiKey');
       captureCurrentProfile();
       activeProviderId = targetId;
       const saved = llmProfiles[targetId];
@@ -645,10 +674,7 @@
       });
       saveLocalApiKeyState(nextApiKey);
       renderLlmPresets(nextBaseUrl);
-      if (els.llmTestStatus) {
-        els.llmTestStatus.textContent = '';
-        els.llmTestStatus.className = 'test-status';
-      }
+      setLlmTestStatus('', 'test-status');
     }
 
     function renderLlmPresets() {
@@ -671,8 +697,7 @@
     async function testLlmConnection() {
       if (!els.llmTestBtn || !els.llmTestStatus) return;
       els.llmTestBtn.disabled = true;
-      els.llmTestStatus.className = 'test-status';
-      els.llmTestStatus.textContent = '测试中...';
+      setLlmTestStatus('测试中...', 'test-status');
       try {
         await flushPendingSaves();
         const resp = await new Promise((resolve) => {
@@ -685,12 +710,10 @@
           });
         });
         if (resp && resp.ok) {
-          els.llmTestStatus.className = 'test-status ok';
           const ms = typeof resp.latencyMs === 'number' ? ` (${resp.latencyMs}ms)` : '';
-          els.llmTestStatus.textContent = `● 连接成功${ms}`;
+          setLlmTestStatus(`● 连接成功${ms}`, 'test-status ok');
         } else {
-          els.llmTestStatus.className = 'test-status error';
-          els.llmTestStatus.textContent = (resp && resp.error) || '连接失败，请检查配置';
+          setLlmTestStatus((resp && resp.error) || '连接失败，请检查配置', 'test-status error');
         }
       } finally {
         els.llmTestBtn.disabled = false;
@@ -861,7 +884,9 @@
         chromeApi.tabs.query({ active: true, currentWindow: true }, (tabs) => {
           const tab = tabs && tabs[0];
           if (!tab || typeof tab.id !== 'number') return;
-          Promise.resolve(chromeApi.tabs.sendMessage(tab.id, { type: MSG.GET_PLAYBACK_STATUS }))
+          Promise.resolve(
+            chromeApi.tabs.sendMessage(tab.id, { type: MSG.GET_PLAYBACK_STATUS }, { frameId: 0 })
+          )
             .then((statusResp) => {
               if (statusResp && statusResp.ok && statusResp.hasLastSummary && statusResp.status === 'idle') {
                 els.restoreSummaryBtn.textContent = `↩ 恢复上次：${statusResp.lastSummaryTitle || '摘要 / 译读'}`;
@@ -963,22 +988,22 @@
       renderLlmPresets();
       loadVoices();
       refreshGlobalAndRestoreControls();
-    });
 
-    const localStore = chromeApi.storage && chromeApi.storage.local;
-    if (els.llmApiKey && localStore && typeof localStore.get === 'function') {
-      localStore.get({ [apiKeyStorageKey]: '', [apiKeysMapKey]: {} }, (res) => {
-        if (res && res[apiKeysMapKey] && typeof res[apiKeysMapKey] === 'object') {
-          localApiKeysByProvider = { ...res[apiKeysMapKey] };
-        }
-        if (res && typeof res[apiKeyStorageKey] === 'string') {
-          els.llmApiKey.value = res[apiKeyStorageKey];
-          if (localApiKeysByProvider[activeProviderId] === undefined && res[apiKeyStorageKey]) {
-            localApiKeysByProvider[activeProviderId] = res[apiKeyStorageKey];
+      const localStore = chromeApi.storage && chromeApi.storage.local;
+      if (els.llmApiKey && localStore && typeof localStore.get === 'function') {
+        localStore.get({ [apiKeyStorageKey]: '', [apiKeysMapKey]: {} }, (res) => {
+          if (res && res[apiKeysMapKey] && typeof res[apiKeysMapKey] === 'object') {
+            localApiKeysByProvider = { ...res[apiKeysMapKey] };
           }
-        }
-      });
-    }
+          if (res && typeof res[apiKeyStorageKey] === 'string') {
+            els.llmApiKey.value = res[apiKeyStorageKey];
+            if (localApiKeysByProvider[activeProviderId] === undefined && res[apiKeyStorageKey]) {
+              localApiKeysByProvider[activeProviderId] = res[apiKeyStorageKey];
+            }
+          }
+        });
+      }
+    });
 
     return {
       syncUI,

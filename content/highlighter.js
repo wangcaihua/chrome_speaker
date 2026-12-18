@@ -4,6 +4,8 @@
   const USER_SCROLL_PAUSE_MS = 6000;
   const CENTER_DEADZONE_PX = 36;
   const WORD_SCROLL_THROTTLE_MS = 250;
+  const DARK_LUMINANCE_THRESHOLD = 0.45;
+  const VALID_HIGHLIGHT_THEMES = new Set(['amber', 'sky', 'mint', 'lavender', 'rose']);
 
   class ReaderHighlighter {
     constructor(onUserScrollStateChange) {
@@ -25,26 +27,131 @@
       return typeof CSS !== 'undefined' && Boolean(CSS.highlights) && typeof Highlight !== 'undefined';
     }
 
+    _setRootAttr(attrName, datasetKey, value) {
+      const docEl = typeof document !== 'undefined' && document.documentElement;
+      if (!docEl) return;
+      if (typeof docEl.setAttribute === 'function') {
+        docEl.setAttribute(attrName, value);
+      }
+      if (docEl.dataset) {
+        docEl.dataset[datasetKey] = value;
+      }
+    }
+
+    _removeRootAttr(attrName, datasetKey) {
+      const docEl = typeof document !== 'undefined' && document.documentElement;
+      if (!docEl) return;
+      if (typeof docEl.removeAttribute === 'function') {
+        docEl.removeAttribute(attrName);
+      }
+      if (docEl.dataset && datasetKey in docEl.dataset) {
+        delete docEl.dataset[datasetKey];
+      }
+    }
+
     applyTheme(themeKey) {
       const themes = globalScope.ChromeReaderDefaults && globalScope.ChromeReaderDefaults.HIGHLIGHT_THEMES;
-      const theme = (themes && themes[themeKey]) || (themes && themes.amber);
-      if (!theme || !document.documentElement) return;
-      // Inject literal CSS rules instead of relying on var() inheritance inside ::highlight()
-      let styleEl = document.getElementById('chrome-reader-highlight-theme');
-      if (!styleEl) {
-        styleEl = document.createElement('style');
-        styleEl.id = 'chrome-reader-highlight-theme';
-        (document.head || document.documentElement).appendChild(styleEl);
+      const isKnown =
+        typeof themeKey === 'string' &&
+        (VALID_HIGHLIGHT_THEMES.has(themeKey) || Boolean(themes && Object.prototype.hasOwnProperty.call(themes, themeKey)));
+      const normalizedTheme = isKnown ? themeKey : 'amber';
+      this._setRootAttr('data-cr-theme', 'crTheme', normalizedTheme);
+    }
+
+    setTheme(themeKey) {
+      return this.applyTheme(themeKey);
+    }
+
+    _parseOpaqueRgb(colorStr) {
+      if (typeof colorStr !== 'string' || !colorStr || colorStr === 'transparent') return null;
+      const m = colorStr.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+)(%?))?\s*\)$/i);
+      if (!m) return null;
+      const rawAlpha = m[4] === undefined ? 1 : Number(m[4]);
+      const a = m[5] === '%' ? rawAlpha / 100 : rawAlpha;
+      if (Number.isNaN(a) || a < 0.5) return null;
+      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]) };
+    }
+
+    detectDarkBackground(targetNode) {
+      let isDark = false;
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const candidates = [];
+        const seen = new Set();
+        const targetEl = targetNode && targetNode.nodeType === 3 ? targetNode.parentElement : targetNode;
+        let cur = targetEl;
+        while (cur) {
+          if (!seen.has(cur)) {
+            seen.add(cur);
+            candidates.push(cur);
+          }
+          cur = cur.parentElement;
+        }
+        if (typeof document !== 'undefined') {
+          if (document.body && !seen.has(document.body)) {
+            seen.add(document.body);
+            candidates.push(document.body);
+          }
+          if (document.documentElement && !seen.has(document.documentElement)) {
+            seen.add(document.documentElement);
+            candidates.push(document.documentElement);
+          }
+        }
+
+        let resolved = false;
+        for (const el of candidates) {
+          try {
+            const bg = window.getComputedStyle(el).backgroundColor;
+            const rgb = this._parseOpaqueRgb(bg);
+            if (rgb) {
+              const luminance = (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b) / 255;
+              isDark = luminance < DARK_LUMINANCE_THRESHOLD;
+              resolved = true;
+              break;
+            }
+          } catch {
+            // Ignore elements whose computed style cannot be read
+          }
+        }
+
+        if (!resolved && targetEl) {
+          try {
+            const fg = window.getComputedStyle(targetEl).color;
+            const fgRgb = this._parseOpaqueRgb(fg);
+            if (fgRgb) {
+              const fgLuminance = (0.2126 * fgRgb.r + 0.7152 * fgRgb.g + 0.0722 * fgRgb.b) / 255;
+              if (fgLuminance > 0.6) {
+                isDark = true;
+                resolved = true;
+              } else if (fgLuminance < 0.4) {
+                isDark = false;
+                resolved = true;
+              }
+            }
+          } catch {
+            // Ignore elements whose computed style cannot be read
+          }
+        }
+
+        if (!resolved && typeof document !== 'undefined' && document.documentElement) {
+          try {
+            const scheme = String(window.getComputedStyle(document.documentElement).colorScheme || '').toLowerCase();
+            if (scheme.includes('dark')) {
+              if (!scheme.includes('light')) {
+                isDark = true;
+              } else if (
+                typeof window.matchMedia === 'function' &&
+                window.matchMedia('(prefers-color-scheme: dark)').matches
+              ) {
+                isDark = true;
+              }
+            }
+          } catch {
+            // Ignore
+          }
+        }
       }
-      styleEl.textContent = `
-        ::highlight(${SENTENCE_HIGHLIGHT_KEY}) {
-          background-color: ${theme.sentenceBg};
-        }
-        ::highlight(${WORD_HIGHLIGHT_KEY}) {
-          background-color: ${theme.wordBg};
-          color: ${theme.wordColor};
-        }
-      `;
+      this._setRootAttr('data-cr-dark', 'crDark', isDark ? '1' : '0');
+      return isDark;
     }
 
     setAutoCenter(enabled) {
@@ -121,6 +228,9 @@
           CSS.highlights.delete(SENTENCE_HIGHLIGHT_KEY);
         }
       }
+      if (this.lastSentenceRanges.length > 0) {
+        this.detectDarkBackground(this.lastSentenceRanges[0].startContainer);
+      }
       if (this.lastSentenceRanges.length > 0 && options.scroll !== false) {
         this.scrollRangesToCenter(this.lastSentenceRanges, { force: Boolean(options.forceScroll) });
       }
@@ -149,6 +259,7 @@
         CSS.highlights.delete(SENTENCE_HIGHLIGHT_KEY);
         CSS.highlights.delete(WORD_HIGHLIGHT_KEY);
       }
+      this._removeRootAttr('data-cr-dark', 'crDark');
       this.stopWatchingUserScroll();
     }
 

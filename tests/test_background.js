@@ -152,13 +152,23 @@ function sendRuntimeMessage(listeners, message, sender = { tab: { id: 1 } }) {
   });
 }
 
-test('manifest.json is valid JSON with minimum_chrome_version 116 and DNR permission (P2-12)', () => {
+test('manifest.json is valid JSON with minimum_chrome_version 116, DNR permission, and optional clipboardRead (P2-12, P1-7)', () => {
   const manifestPath = path.join(__dirname, '..', 'manifest.json');
   const raw = fs.readFileSync(manifestPath, 'utf8');
   const parsed = JSON.parse(raw);
   assert.equal(parsed.manifest_version, 3);
   assert.equal(parsed.minimum_chrome_version, '116');
   assert.ok(parsed.permissions.includes('declarativeNetRequest'));
+  assert.equal(
+    parsed.permissions.includes('clipboardRead'),
+    false,
+    'clipboardRead must not be in mandatory permissions'
+  );
+  assert.ok(
+    Array.isArray(parsed.optional_permissions) &&
+      parsed.optional_permissions.includes('clipboardRead'),
+    'clipboardRead must be declared in optional_permissions'
+  );
   assert.ok(parsed.host_permissions.includes('<all_urls>'));
 });
 
@@ -336,7 +346,8 @@ test('Lifecycle, events, commands, contextMenus, tabs, and fallback without sess
   ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-summary-page' }, { id: 7 });
   assert.deepEqual(ctx.sentTabMessages.at(-1), {
     tabId: 7,
-    payload: { type: defaults.MSG.START_SUMMARY_PAGE }
+    payload: { type: defaults.MSG.START_SUMMARY_PAGE },
+    options: { frameId: 0 }
   });
   ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-translate-selection' }, { id: 7 });
   assert.deepEqual(ctx.sentTabMessages.at(-1), {
@@ -346,7 +357,8 @@ test('Lifecycle, events, commands, contextMenus, tabs, and fallback without sess
   ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-translate-page' }, { id: 7 });
   assert.deepEqual(ctx.sentTabMessages.at(-1), {
     tabId: 7,
-    payload: { type: defaults.MSG.START_TRANSLATE_PAGE }
+    payload: { type: defaults.MSG.START_TRANSLATE_PAGE },
+    options: { frameId: 0 }
   });
 
   // Global commands are intentionally removed (zero OS shortcut conflicts)
@@ -591,19 +603,27 @@ test('DNR rules are installed idempotently on onInstalled/onStartup and not rewr
   assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
 });
 
-test('background.js is lightweight (only importScripts shared/defaults.js + shared/llm-client.js) and inlines idempotent DNR rules (P2-11)', async () => {
+test('background.js registers SW scripts without eagerly instantiating Edge client and inlines idempotent DNR rules (P2-11, P0-3)', async () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
-  assert.equal(src.includes('createDirectEdgeClient'), false);
-  assert.equal(src.includes('directEdgeClient'), false);
-  assert.equal(src.includes('edge-protocol.js'), false, 'should not import shared/edge-protocol.js');
-  assert.equal(src.includes('edge-direct.js'), false, 'should not import edge-direct.js');
   assert.ok(src.includes("importScripts('shared/defaults.js')"), 'should importScripts shared/defaults.js');
   assert.ok(src.includes("importScripts('shared/llm-client.js')"), 'should importScripts shared/llm-client.js');
+  assert.ok(src.includes("importScripts('shared/edge-protocol.js')"), 'should importScripts shared/edge-protocol.js');
+  assert.ok(src.includes("importScripts('edge-direct.js')"), 'should importScripts edge-direct.js');
 
   assert.equal(background.EDGE_DNR_RULE_ID, 98761);
   assert.equal(typeof background.ensureEdgeDnrRules, 'function');
 
   const ctx = createMockChrome();
+  let eagerCalls = 0;
+  background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    createEdgeDirectClient: () => {
+      eagerCalls += 1;
+      return {};
+    }
+  });
+  assert.equal(eagerCalls, 0, 'bare SW startup must not eagerly instantiate Edge TTS client');
+
   const ok1 = await background.ensureEdgeDnrRules(ctx.chromeMock);
   assert.equal(ok1, true);
   assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
@@ -1459,4 +1479,473 @@ test('MSG.GET_ACTIVE_PLAYBACK_TAB reports idle or active playback tab with title
   const noGetResp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.GET_ACTIVE_PLAYBACK_TAB });
   assert.equal(noGetResp.ok, true);
   assert.equal(noGetResp.title, '');
+});
+
+test('P0-2: claimActiveSession stops system TTS on same Tab/Frame when switching engine or utteranceId', async () => {
+  const ctx = createMockChrome();
+  const ctrl = background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    fetch: async () => ({ ok: true })
+  });
+  await ctrl.ready;
+
+  // Same tab 10, frame 0 starts speaking via system TTS
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SPEAK_CHUNK, text: 'system voice', utteranceId: 'u-sys-1' },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  const stopsBeforeSwitch = ctx.ttsCalls.stop;
+  const msgsBeforeSwitch = ctx.sentTabMessages.length;
+
+  // Same tab 10, same frame 0 switches to edge-direct -> must immediately stop system TTS without self-interrupting
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CLAIM_SESSION, engine: 'edge-direct', utteranceId: 'u-edge-1' },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  assert.equal(ctx.ttsCalls.stop, stopsBeforeSwitch + 1, 'must stop system TTS on same tab/frame engine switch');
+  assert.equal(ctx.sentTabMessages.length, msgsBeforeSwitch, 'must not send interrupted event to same tab/frame');
+  assert.deepEqual(ctrl.getActiveSession(), {
+    tabId: 10,
+    frameId: 0,
+    utteranceId: 'u-edge-1',
+    engine: 'edge-direct'
+  });
+
+  // Switch back to system TTS with u-sys-2, then claim same tab/frame with different utteranceId u-sys-3
+  ctrl.claimActiveSession(10, { frameId: 0, utteranceId: 'u-sys-2', engine: 'system' });
+  const stopsBeforeNewUtt = ctx.ttsCalls.stop;
+  ctrl.claimActiveSession(10, { frameId: 0, utteranceId: 'u-sys-3', engine: 'system' });
+  assert.equal(ctx.ttsCalls.stop, stopsBeforeNewUtt + 1, 'must stop system TTS when utteranceId changes on same tab/frame');
+
+  // Re-claiming same tab/frame with identical engine=system and utteranceId does not redundantly stop
+  const stopsBeforeSame = ctx.ttsCalls.stop;
+  ctrl.claimActiveSession(10, { frameId: 0, utteranceId: 'u-sys-3', engine: 'system' });
+  assert.equal(ctx.ttsCalls.stop, stopsBeforeSame);
+});
+
+test('P0-3: MV3 Port cr-edge-tts streams audio/boundary/done, installs DNR, keeps SW alive, and aborts on disconnect', async () => {
+  const connectListeners = [];
+  const ctx = createMockChrome();
+  ctx.chromeMock.runtime.onConnect = {
+    addListener: (fn) => connectListeners.push(fn)
+  };
+
+  let factoryCalls = 0;
+  let hangAbortSeen = false;
+  let mode = 'stream';
+
+  const mockEdgeClient = {
+    synthesizeStream: async ({ text, voice, rate, pitch, signal, onEvent }) => {
+      assert.equal(typeof text, 'string');
+      assert.equal(voice, 'zh-CN-XiaoxiaoNeural');
+      assert.equal(rate, 1.1);
+      assert.equal(pitch, 1.0);
+      if (mode === 'stream') {
+        await new Promise((r) => setTimeout(r, 40));
+        onEvent({ type: 'audio', bytes: new Uint8Array([1, 2, 3, 4]) });
+        onEvent({
+          type: 'boundary',
+          offsetMs: 120,
+          durationMs: 250,
+          charIndex: 0,
+          length: 2,
+          text: '你好'
+        });
+        onEvent({ type: 'done' });
+        return;
+      }
+      if (mode === 'error') {
+        const err = new Error('Edge WS refused');
+        err.code = 'WS_CONNECT_ERROR';
+        err.offline = true;
+        throw err;
+      }
+      if (mode === 'hang') {
+        return new Promise((_res, rej) => {
+          signal.addEventListener('abort', () => {
+            hangAbortSeen = true;
+            const e = new Error('Aborted');
+            e.name = 'AbortError';
+            e.code = 'ABORTED';
+            rej(e);
+          });
+        });
+      }
+    }
+  };
+
+  const ctrl = background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    keepaliveIntervalMs: 15,
+    createEdgeDirectClient: () => {
+      factoryCalls += 1;
+      return mockEdgeClient;
+    }
+  });
+  await ctrl.ready;
+
+  // Bare SW wakeup must NOT eagerly instantiate edge client
+  assert.equal(factoryCalls, 0);
+
+  const createEdgePort = () => {
+    const msgListeners = [];
+    const discListeners = [];
+    const posted = [];
+    return {
+      name: 'cr-edge-tts',
+      sender: { tab: { id: 66 }, frameId: 0 },
+      posted,
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+      postMessage: (m) => posted.push(m),
+      emitMsg: (m) => msgListeners.forEach((fn) => fn(m)),
+      emitDisconnect: () => discListeners.forEach((fn) => fn())
+    };
+  };
+
+  // 1. Streaming audio + boundary + done + DNR install + keepalive
+  const p1 = createEdgePort();
+  connectListeners[0](p1);
+  p1.emitMsg({
+    type: 'synthesize',
+    requestId: 'req-1',
+    text: '你好世界',
+    voice: 'zh-CN-XiaoxiaoNeural',
+    rate: 1.1,
+    pitch: 1.0
+  });
+  await new Promise((r) => setTimeout(r, 70));
+
+  assert.equal(factoryCalls, 1, 'should lazily instantiate edge client on first synthesize');
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1, 'should ensure Edge DNR rules before synthesis');
+  assert.ok(ctx.getPlatformInfoCalls() >= 1, 'keepalive should ping during in-flight Edge proxy');
+
+  const audioMsg = p1.posted.find((m) => m.type === 'audio');
+  assert.ok(audioMsg);
+  assert.equal(audioMsg.requestId, 'req-1');
+  assert.equal(audioMsg.base64, Buffer.from([1, 2, 3, 4]).toString('base64'));
+
+  const boundaryMsg = p1.posted.find((m) => m.type === 'boundary');
+  assert.deepEqual(boundaryMsg, {
+    type: 'boundary',
+    requestId: 'req-1',
+    boundary: { offsetMs: 120, durationMs: 250, charIndex: 0, length: 2, text: '你好' }
+  });
+
+  const doneMsg = p1.posted.find((m) => m.type === 'done');
+  assert.deepEqual(doneMsg, { type: 'done', requestId: 'req-1' });
+
+  // Keepalive stops after completion
+  const pingsAfterDone = ctx.getPlatformInfoCalls();
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(ctx.getPlatformInfoCalls(), pingsAfterDone, 'keepalive must stop after Edge proxy finishes');
+
+  // 2. Error forwarding
+  mode = 'error';
+  p1.emitMsg({
+    type: 'synthesize',
+    requestId: 'req-err',
+    text: '失败测试',
+    voice: 'zh-CN-XiaoxiaoNeural',
+    rate: 1.1,
+    pitch: 1.0
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const errMsg = p1.posted.find((m) => m.type === 'error' && m.requestId === 'req-err');
+  assert.deepEqual(errMsg, {
+    type: 'error',
+    requestId: 'req-err',
+    code: 'WS_CONNECT_ERROR',
+    message: 'Edge WS refused',
+    offline: true
+  });
+  assert.equal(factoryCalls, 1, 'should reuse lazily instantiated edge client');
+
+  // 3. Disconnect aborts in-flight synthesis and releases keepalive
+  mode = 'hang';
+  const p2 = createEdgePort();
+  connectListeners[0](p2);
+  p2.emitMsg({
+    type: 'synthesize',
+    requestId: 'req-hang',
+    text: '断开测试',
+    voice: 'zh-CN-XiaoxiaoNeural',
+    rate: 1.1,
+    pitch: 1.0
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  p2.emitDisconnect();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hangAbortSeen, true, 'port disconnect must abort in-flight synthesis');
+
+  const pingsAfterAbort = ctx.getPlatformInfoCalls();
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(ctx.getPlatformInfoCalls(), pingsAfterAbort, 'keepalive must stop after disconnect abort');
+});
+
+test('P0-3: MV3 Port cr-edge-tts also supports injected edgeClient.synthesize({ onAudio, onBoundary })', async () => {
+  const connectListeners = [];
+  const ctx = createMockChrome();
+  ctx.chromeMock.runtime.onConnect = {
+    addListener: (fn) => connectListeners.push(fn)
+  };
+
+  const customEdgeClient = {
+    synthesize: async ({ onAudio, onBoundary }) => {
+      onAudio(new Uint8Array([9, 8, 7]));
+      onBoundary({ offsetMs: 50, durationMs: 100, charIndex: 0, length: 1, text: '测' });
+    }
+  };
+
+  background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    edgeClient: customEdgeClient
+  });
+
+  const msgListeners = [];
+  const posted = [];
+  connectListeners[0]({
+    name: 'cr-edge-tts',
+    sender: { tab: { id: 67 }, frameId: 0 },
+    onMessage: { addListener: (fn) => msgListeners.push(fn) },
+    onDisconnect: { addListener: () => {} },
+    postMessage: (m) => posted.push(m)
+  });
+
+  msgListeners[0]({
+    type: 'synthesize',
+    requestId: 'req-custom',
+    text: '测',
+    voice: 'zh-CN-XiaoxiaoNeural',
+    rate: 1.0,
+    pitch: 1.0
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.deepEqual(posted, [
+    { type: 'audio', requestId: 'req-custom', base64: Buffer.from([9, 8, 7]).toString('base64') },
+    {
+      type: 'boundary',
+      requestId: 'req-custom',
+      boundary: { offsetMs: 50, durationMs: 100, charIndex: 0, length: 1, text: '测' }
+    },
+    { type: 'done', requestId: 'req-custom' }
+  ]);
+});
+
+test('P0-3: MV3 Port cr-edge-tts default client loading, duplicate requestId abort, fallback done, and postMessage error', async () => {
+  // 1. Default edge-direct.js loading without injected client (empty text -> EMPTY_TEXT error)
+  {
+    const connectListeners = [];
+    const ctx = createMockChrome();
+    ctx.chromeMock.runtime.onConnect = { addListener: (fn) => connectListeners.push(fn) };
+    background.createBackgroundController({ chrome: ctx.chromeMock });
+
+    const msgListeners = [];
+    const posted = [];
+    connectListeners[0]({
+      name: 'cr-edge-tts',
+      sender: { tab: { id: 68 }, frameId: 0 },
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: () => {} },
+      postMessage: (m) => posted.push(m)
+    });
+
+    msgListeners[0]({ type: 'synthesize', requestId: 'req-empty', text: '   ' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].type, 'error');
+    assert.equal(posted[0].requestId, 'req-empty');
+    assert.equal(posted[0].code, 'EMPTY_TEXT');
+  }
+
+  // 2. Duplicate requestId aborts prior request, synthesizeStream without done event emits fallback done, and throwing postMessage is caught
+  {
+    const connectListeners = [];
+    const ctx = createMockChrome();
+    ctx.chromeMock.runtime.onConnect = { addListener: (fn) => connectListeners.push(fn) };
+    let firstAborted = false;
+    let callCount = 0;
+
+    background.createBackgroundController({
+      chrome: ctx.chromeMock,
+      edgeClient: {
+        synthesizeStream: async ({ signal, onEvent }) => {
+          callCount += 1;
+          if (callCount === 1) {
+            return new Promise((_res, rej) => {
+              signal.addEventListener('abort', () => {
+                firstAborted = true;
+                const e = new Error('aborted');
+                e.name = 'AbortError';
+                rej(e);
+              });
+            });
+          }
+          onEvent({ type: 'audio', data: 'AQID' });
+        }
+      }
+    });
+
+    const msgListeners = [];
+    const posted = [];
+    let shouldThrow = false;
+    connectListeners[0]({
+      name: 'cr-edge-tts',
+      sender: { tab: { id: 69 }, frameId: 0 },
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: () => {} },
+      postMessage: (m) => {
+        if (shouldThrow) throw new Error('Port closed');
+        posted.push(m);
+      }
+    });
+
+    msgListeners[0]({ type: 'synthesize', requestId: 'dup-1', text: 'first' });
+    await new Promise((r) => setTimeout(r, 10));
+    msgListeners[0]({ type: 'synthesize', requestId: 'dup-1', text: 'second' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(firstAborted, true);
+    assert.deepEqual(posted, [
+      { type: 'audio', requestId: 'dup-1', base64: 'AQID' },
+      { type: 'done', requestId: 'dup-1' }
+    ]);
+
+    shouldThrow = true;
+    msgListeners[0]({ type: 'synthesize', requestId: 'throw-1', text: 'third' });
+    await new Promise((r) => setTimeout(r, 20));
+  }
+});
+
+test('P2-3: contextMenus page actions always target frameId 0 even from sub-iframe, while selection actions preserve info.frameId', () => {
+  const ctx = createMockChrome();
+  background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-summary-page', frameId: 5 }, { id: 12 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 12,
+    payload: { type: defaults.MSG.START_SUMMARY_PAGE },
+    options: { frameId: 0 }
+  });
+
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-translate-page', frameId: 5 }, { id: 12 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 12,
+    payload: { type: defaults.MSG.START_TRANSLATE_PAGE },
+    options: { frameId: 0 }
+  });
+
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-read-selection', frameId: 5 }, { id: 12 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 12,
+    payload: { type: defaults.MSG.START_READ_SELECTION },
+    options: { frameId: 5 }
+  });
+
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-summary-selection', frameId: 5 }, { id: 12 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 12,
+    payload: { type: defaults.MSG.START_SUMMARY_SELECTION },
+    options: { frameId: 5 }
+  });
+
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-translate-selection', frameId: 5 }, { id: 12 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 12,
+    payload: { type: defaults.MSG.START_TRANSLATE_SELECTION },
+    options: { frameId: 5 }
+  });
+});
+
+test('P2-5: handleEdgeTtsPort treats DNR setup as best-effort without aborting synthesis and avoids redundant DNR calls once installed', async () => {
+  // 1. DNR failure must NOT abort proxy synthesis
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args.join(' '));
+  try {
+    const connectListeners = [];
+    const ctx = createMockChrome({ dnrUpdateError: 'DNR permission denied' });
+    ctx.chromeMock.runtime.onConnect = { addListener: (fn) => connectListeners.push(fn) };
+
+    let synthCalls = 0;
+    background.createBackgroundController({
+      chrome: ctx.chromeMock,
+      edgeClient: {
+        synthesizeStream: async ({ onEvent }) => {
+          synthCalls += 1;
+          onEvent({ type: 'audio', data: 'AQID' });
+          onEvent({ type: 'done' });
+        }
+      }
+    });
+
+    const msgListeners = [];
+    const posted = [];
+    connectListeners[0]({
+      name: 'cr-edge-tts',
+      sender: { tab: { id: 70 }, frameId: 0 },
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: () => {} },
+      postMessage: (m) => posted.push(m)
+    });
+
+    msgListeners[0]({
+      type: 'synthesize',
+      requestId: 'req-dnr-fail',
+      text: '测试 DNR 降级',
+      voice: 'zh-CN-XiaoxiaoNeural'
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(synthCalls, 1, 'synthesis must proceed even when ensureEdgeDnrRules throws');
+    assert.deepEqual(posted, [
+      { type: 'audio', requestId: 'req-dnr-fail', base64: 'AQID' },
+      { type: 'done', requestId: 'req-dnr-fail' }
+    ]);
+    assert.ok(debugLogs.some((l) => l.includes('DNR permission denied')));
+  } finally {
+    console.debug = origDebug;
+  }
+
+  // 2. Once DNR is installed, subsequent synthesize calls must not redundantly invoke/block on ensureEdgeDnrRules
+  {
+    const connectListeners = [];
+    const ctx = createMockChrome();
+    ctx.chromeMock.runtime.onConnect = { addListener: (fn) => connectListeners.push(fn) };
+
+    let ensureCalls = 0;
+    background.createBackgroundController({
+      chrome: ctx.chromeMock,
+      ensureEdgeDnrRules: async () => {
+        ensureCalls += 1;
+        return true;
+      },
+      edgeClient: {
+        synthesizeStream: async ({ onEvent }) => {
+          onEvent({ type: 'audio', data: 'BAUG' });
+          onEvent({ type: 'done' });
+        }
+      }
+    });
+
+    const msgListeners = [];
+    const posted = [];
+    connectListeners[0]({
+      name: 'cr-edge-tts',
+      sender: { tab: { id: 71 }, frameId: 0 },
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: () => {} },
+      postMessage: (m) => posted.push(m)
+    });
+
+    msgListeners[0]({ type: 'synthesize', requestId: 'req-1', text: '第一句' });
+    await new Promise((r) => setTimeout(r, 20));
+    msgListeners[0]({ type: 'synthesize', requestId: 'req-2', text: '第二句' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(ensureCalls, 1, 'ensureEdgeDnrRules should not be redundantly awaited after already installed');
+    assert.equal(posted.filter((m) => m.type === 'done').length, 2);
+  }
 });

@@ -2,6 +2,8 @@
   if (typeof importScripts === 'function') {
     if (!globalScope.ChromeReaderDefaults) importScripts('shared/defaults.js');
     if (!globalScope.ChromeReaderLlmClient) importScripts('shared/llm-client.js');
+    if (!globalScope.ChromeReaderEdgeProtocol) importScripts('shared/edge-protocol.js');
+    if (!globalScope.ChromeReaderEdgeDirect) importScripts('edge-direct.js');
   }
 
   const defaults =
@@ -32,6 +34,16 @@
     'https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
     'https://www.bing.com/'
   ];
+
+  function uint8ToBase64(bytes) {
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < arr.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, arr.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
 
   function randomMuidHex() {
     const bytes = new Uint8Array(16);
@@ -169,11 +181,45 @@
 
     const activeLlmControllers = new Map();
     let inFlightLlmCount = 0;
+    let inFlightEdgeProxyCount = 0;
     let keepaliveTimer = null;
+    let edgeDnrEnsured = false;
+
+    let edgeClientInstance = deps.edgeClient || null;
+    const edgeClientFactory =
+      typeof deps.createEdgeDirectClient === 'function'
+        ? deps.createEdgeDirectClient
+        : typeof deps.createDirectEdgeClient === 'function'
+          ? deps.createDirectEdgeClient
+          : null;
+
+    function getEdgeClient() {
+      if (edgeClientInstance) return edgeClientInstance;
+      if (edgeClientFactory) {
+        edgeClientInstance = edgeClientFactory({
+          chromeApi,
+          fetchFn: fetchImpl
+        });
+        return edgeClientInstance;
+      }
+      let edgeMod = globalScope.ChromeReaderEdgeDirect;
+      if (!edgeMod && typeof module !== 'undefined' && module.exports) {
+        edgeMod = require('./edge-direct.js');
+      }
+      if (!edgeMod || typeof edgeMod.createDirectEdgeClient !== 'function') {
+        throw new Error('Edge TTS client is unavailable');
+      }
+      edgeClientInstance = edgeMod.createDirectEdgeClient({
+        chromeApi,
+        fetchFn: fetchImpl
+      });
+      return edgeClientInstance;
+    }
 
     function syncKeepalive() {
       const needed =
         inFlightLlmCount > 0 ||
+        inFlightEdgeProxyCount > 0 ||
         (activeSession.engine === 'system' && activeSession.utteranceId !== null);
       if (needed) {
         if (keepaliveTimer === null) {
@@ -297,20 +343,24 @@
 
     function claimActiveSession(tabId, { frameId = 0, utteranceId = null, engine = null } = {}) {
       const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
-      if (
-        activeSession.tabId !== null &&
-        (activeSession.tabId !== tabId || activeSession.frameId !== normalizedFrameId)
-      ) {
-        notifyTab(
-          activeSession.tabId,
-          {
-            type: MSG.TTS_EVENT,
-            utteranceId: activeSession.utteranceId,
-            eventType: 'interrupted'
-          },
-          activeSession.frameId
-        );
-        ttsProvider.stop();
+      if (activeSession.tabId !== null) {
+        if (activeSession.tabId !== tabId || activeSession.frameId !== normalizedFrameId) {
+          notifyTab(
+            activeSession.tabId,
+            {
+              type: MSG.TTS_EVENT,
+              utteranceId: activeSession.utteranceId,
+              eventType: 'interrupted'
+            },
+            activeSession.frameId
+          );
+          ttsProvider.stop();
+        } else if (
+          activeSession.engine === 'system' &&
+          (engine !== 'system' || activeSession.utteranceId !== utteranceId)
+        ) {
+          ttsProvider.stop();
+        }
       }
       setActiveSession({ tabId, frameId: normalizedFrameId, utteranceId, engine });
     }
@@ -415,6 +465,9 @@
       if (!ensureDnrRules || !chromeApi.declarativeNetRequest) return;
       Promise.resolve()
         .then(() => ensureDnrRules(chromeApi))
+        .then((installed) => {
+          if (installed) edgeDnrEnsured = true;
+        })
         .catch((err) => {
           console.debug(
             '[ChromeReader] Failed to ensure Edge DNR rules:',
@@ -445,8 +498,12 @@
       const msgType = menuToMsg[info.menuItemId];
       if (!msgType) return;
       const payload = { type: msgType };
-      const sendPromise =
-        typeof info.frameId === 'number'
+      const isPageMenu =
+        info.menuItemId === CONTEXT_MENU_SUMMARY_PAGE_ID ||
+        info.menuItemId === CONTEXT_MENU_TRANSLATE_PAGE_ID;
+      const sendPromise = isPageMenu
+        ? chromeApi.tabs.sendMessage(tab.id, payload, { frameId: 0 })
+        : typeof info.frameId === 'number'
           ? chromeApi.tabs.sendMessage(tab.id, payload, { frameId: info.frameId })
           : chromeApi.tabs.sendMessage(tab.id, payload);
       Promise.resolve(sendPromise).catch(() => {});
@@ -554,13 +611,162 @@
         }
       });
 
+    function handleEdgeTtsPort(port) {
+      let disconnected = false;
+      const activeRequests = new Map();
+
+      const safePost = (payload) => {
+        if (disconnected) return;
+        try {
+          port.postMessage(payload);
+        } catch {
+          disconnected = true;
+        }
+      };
+
+      port.onDisconnect.addListener(() => {
+        disconnected = true;
+        for (const ctrl of activeRequests.values()) {
+          try {
+            ctrl.abort();
+          } catch {
+            // ignore
+          }
+        }
+        activeRequests.clear();
+      });
+
+      port.onMessage.addListener((msg) => {
+        if (!msg || disconnected || msg.type !== 'synthesize') return;
+        const requestId = msg.requestId;
+        const prev = activeRequests.get(requestId);
+        if (prev) {
+          activeRequests.delete(requestId);
+          prev.abort();
+        }
+        const controller = new AbortController();
+        activeRequests.set(requestId, controller);
+        inFlightEdgeProxyCount += 1;
+        syncKeepalive();
+
+        (async () => {
+          try {
+            if (ensureDnrRules && !edgeDnrEnsured) {
+              try {
+                const installed = await ensureDnrRules(chromeApi);
+                if (installed) edgeDnrEnsured = true;
+              } catch (dnrErr) {
+                console.debug(
+                  '[ChromeReader] Best-effort Edge DNR setup failed before proxy synthesis:',
+                  dnrErr && dnrErr.message ? dnrErr.message : dnrErr
+                );
+              }
+            }
+            if (disconnected || controller.signal.aborted) return;
+
+            const client = getEdgeClient();
+            if (typeof client.synthesizeStream === 'function') {
+              let donePosted = false;
+              await client.synthesizeStream({
+                text: msg.text,
+                voice: msg.voice,
+                rate: msg.rate,
+                pitch: msg.pitch,
+                signal: controller.signal,
+                emitBase64: true,
+                priority: msg.priority || 'high',
+                onEvent: (ev) => {
+                  if (disconnected || controller.signal.aborted || !ev) return;
+                  if (ev.type === 'audio') {
+                    const base64 =
+                      typeof ev.data === 'string'
+                        ? ev.data
+                        : ev.bytes
+                          ? uint8ToBase64(ev.bytes)
+                          : '';
+                    if (base64) {
+                      safePost({ type: 'audio', requestId, base64 });
+                    }
+                  } else if (ev.type === 'boundary') {
+                    safePost({
+                      type: 'boundary',
+                      requestId,
+                      boundary: {
+                        offsetMs: ev.offsetMs,
+                        durationMs: ev.durationMs,
+                        charIndex: ev.charIndex,
+                        length: ev.length,
+                        text: ev.text
+                      }
+                    });
+                  } else if (ev.type === 'done') {
+                    donePosted = true;
+                    safePost({ type: 'done', requestId });
+                  }
+                }
+              });
+              if (!donePosted && !disconnected && !controller.signal.aborted) {
+                safePost({ type: 'done', requestId });
+              }
+            } else {
+              await client.synthesize({
+                text: msg.text,
+                voice: msg.voice,
+                rate: msg.rate,
+                pitch: msg.pitch,
+                signal: controller.signal,
+                onAudio: (chunk) => {
+                  if (disconnected || controller.signal.aborted || !chunk) return;
+                  const base64 = typeof chunk === 'string' ? chunk : uint8ToBase64(chunk);
+                  safePost({ type: 'audio', requestId, base64 });
+                },
+                onBoundary: (ev) => {
+                  if (disconnected || controller.signal.aborted || !ev) return;
+                  safePost({ type: 'boundary', requestId, boundary: ev });
+                }
+              });
+              if (!disconnected && !controller.signal.aborted) {
+                safePost({ type: 'done', requestId });
+              }
+            }
+          } catch (err) {
+            if (
+              disconnected ||
+              controller.signal.aborted ||
+              (err && (err.name === 'AbortError' || err.code === 'ABORTED'))
+            ) {
+              return;
+            }
+            safePost({
+              type: 'error',
+              requestId,
+              code: (err && err.code) || 'EDGE_PROXY_ERROR',
+              message: (err && err.message) || 'Edge TTS 代理合成失败',
+              offline: Boolean(err && err.offline)
+            });
+          } finally {
+            if (activeRequests.get(requestId) === controller) {
+              activeRequests.delete(requestId);
+            }
+            inFlightEdgeProxyCount = Math.max(0, inFlightEdgeProxyCount - 1);
+            syncKeepalive();
+          }
+        })();
+      });
+    }
+
     if (
       chromeApi.runtime &&
       chromeApi.runtime.onConnect &&
       typeof chromeApi.runtime.onConnect.addListener === 'function'
     ) {
       chromeApi.runtime.onConnect.addListener((port) => {
-        if (!port || port.name !== 'cr-llm-stream') return;
+        if (!port) return;
+        if (port.name === 'cr-edge-tts') {
+          handleEdgeTtsPort(port);
+          return;
+        }
+        if (port.name !== 'cr-llm-stream') return;
         const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
         const senderFrameId =
           port.sender && typeof port.sender.frameId === 'number' ? port.sender.frameId : 0;

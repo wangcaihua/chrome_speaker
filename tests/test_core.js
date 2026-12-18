@@ -41,7 +41,10 @@ function mockEl(tag, opts = {}) {
     getAttribute: (k) => (k in attrs ? attrs[k] : null),
     matches: (sel) => {
       if (throwOnMatches) throw new Error('Invalid selector');
-      return [...matchSet].some((m) => sel.includes(m));
+      const parts = String(sel || '')
+        .split(',')
+        .map((s) => s.trim());
+      return parts.some((p) => matchSet.has(p));
     }
   };
 }
@@ -214,6 +217,82 @@ describe('skip-rules: getElementSkipReason', () => {
 
     assert.equal(getElementSkipReason(mockEl('SUP', { textContent: '[1]', matchSet: new Set(['sup.reference']) }), { skipCitations: true }), 'citation');
     assert.equal(getElementSkipReason(mockEl('SUP', { textContent: '[1]', matchSet: new Set(['sup.reference']) }), { skipCitations: false }), null);
+  });
+
+  it('skips visually hidden sr-only/opacity:0/0px styles and Feishu/editor UI chrome such as "0个结果" inside image blocks', () => {
+    const origGetComputedStyle = globalThis.getComputedStyle;
+    try {
+      globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '0' });
+      assert.equal(getElementSkipReason(mockEl('SPAN', { textContent: '0个结果' })), 'hidden');
+
+      // Parent containers using font-size: 0px to collapse inline-block whitespace MUST NOT be skipped
+      globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1', fontSize: '0px' });
+      assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '正常正文容器' })), null);
+
+      globalThis.getComputedStyle = () => ({
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        clip: 'rect(0px, 0px, 0px, 0px)'
+      });
+      assert.equal(getElementSkipReason(mockEl('SPAN', { textContent: '0个结果' })), 'hidden');
+
+      globalThis.getComputedStyle = () => ({
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        clipPath: 'inset(50%)'
+      });
+      assert.equal(getElementSkipReason(mockEl('SPAN', { textContent: '0个结果' })), 'hidden');
+
+      globalThis.getComputedStyle = () => ({
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        overflow: 'hidden',
+        width: '1px',
+        height: '1px'
+      });
+      assert.equal(getElementSkipReason(mockEl('SPAN', { textContent: '0个结果' })), 'hidden');
+
+      globalThis.getComputedStyle = () => ({
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        overflow: 'hidden',
+        width: '200px',
+        height: '24px'
+      });
+      assert.equal(getElementSkipReason(mockEl('P', { textContent: '正常正文句子。' })), null);
+    } finally {
+      globalThis.getComputedStyle = origGetComputedStyle;
+    }
+
+    // ARIA live/status/toolbar & editor UI chrome (always hidden, even if skipCaptions is false)
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '0个结果', matchSet: new Set(['[role="status"]']) }), { skipCaptions: false }), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('SPAN', { textContent: '0个结果', matchSet: new Set(['[aria-live="polite"]']) }), { skipCaptions: false }), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('SPAN', { textContent: '0个结果', matchSet: new Set(['[aria-live="assertive"]']) }), { skipCaptions: false }), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '正常内容', matchSet: new Set(['[aria-live="off"]']) }), { skipCaptions: false }), null);
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '下载 查看原图', matchSet: new Set(['[role="toolbar"]']) }), { skipCaptions: false }), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('SPAN', { textContent: '0个结果', matchSet: new Set(['[class*="sr-only"]']) }), { skipCaptions: false }), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '0个结果', matchSet: new Set(['[class*="search-result-count"]']) }), { skipCaptions: false }), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '搜索结果列表正文', matchSet: new Set(['.search-results']) }), { skipCaptions: false }), null);
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '栅格容器正文', matchSet: new Set(['.no-gutters']) }), { skipCaptions: false }), null);
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '1 2 3', matchSet: new Set(['.cm-gutters']) }), { skipCaptions: false }), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '画板', matchSet: new Set(['[data-block-type="board"]']) })), 'hidden');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '附件.pdf', matchSet: new Set(['[data-block-type="file"]']) })), 'hidden');
+
+    // Feishu / Notion rich doc semantic blocks
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '图片块', matchSet: new Set(['[data-block-type="image"]']) }), { skipCaptions: true }), 'caption');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '图片块', matchSet: new Set(['.docx-image-block']) }), { skipCaptions: true }), 'caption');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '图片块', matchSet: new Set(['[data-block-type="image"]']) }), { skipCaptions: false }), null);
+
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '表格', matchSet: new Set(['[data-block-type="table"]']) }), { skipTables: true }), 'table');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '多维表格', matchSet: new Set(['[data-block-type="bitable"]']) }), { skipTables: true }), 'table');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '电子表格', matchSet: new Set(['.docx-sheet-block']) }), { skipTables: true }), 'table');
+
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '代码', matchSet: new Set(['[data-block-type="code"]']) }), { skipCode: true }), 'code');
+    assert.equal(getElementSkipReason(mockEl('DIV', { textContent: '公式', matchSet: new Set(['[data-block-type="equation"]']) }), { skipFormula: true }), 'formula');
   });
 });
 

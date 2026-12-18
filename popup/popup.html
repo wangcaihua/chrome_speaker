@@ -23,15 +23,6 @@
         <button id="btn-global-focus" class="mini-ctrl-btn" type="button">切回</button>
       </div>
     </div>
-    <div class="quick-actions">
-      <button id="btn-read-now" class="primary-btn" type="button">朗读选中</button>
-      <button id="btn-summary-page" class="summary-btn" type="button">✨ 全文说重点</button>
-      <button id="btn-summary-sel" class="summary-btn secondary" type="button">✨ 选中说重点</button>
-    </div>
-    <div class="quick-actions two-col">
-      <button id="btn-translate-page" class="summary-btn translate" type="button">🌐 全文译读</button>
-      <button id="btn-translate-sel" class="summary-btn secondary" type="button">🌐 选中译读</button>
-    </div>
     <button id="btn-restore-summary" class="restore-btn" type="button" style="display:none;">↩ 恢复上次摘要 / 译读</button>
     <div id="action-error" class="hint-text" style="display:none;color:#f87171;"></div>
 
@@ -170,10 +161,22 @@
         <span>选中文本时浮出“朗读”快捷按钮</span>
         <input type="checkbox" id="opt-sel-btn" />
       </label>
+      <label class="toggle-row">
+        <span>剪贴板兼容（飞书/Notion 选区）</span>
+        <input type="checkbox" id="opt-clipboard-compat" />
+      </label>
+      <div class="field" style="margin-top:4px;">
+        <label for="ui-theme-select">悬浮控台外观</label>
+        <select id="ui-theme-select">
+          <option value="dark">深色暗夜（默认）</option>
+          <option value="light">浅色毛玻璃</option>
+          <option value="auto">跟随系统深浅色</option>
+        </select>
+      </div>
     </section>
 
     <footer class="footer">
-      <span>划词浮钮、右键菜单或上方按钮启动 · 按 <code>Esc</code> 关闭控台</span>
+      <span>划词浮钮或右键菜单启动 · 按 <code>Esc</code> 关闭控台</span>
     </footer>
   </div>
 

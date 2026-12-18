@@ -3,8 +3,14 @@
   const DEFAULT_LLM_MODEL = 'gpt-4o-mini';
   const DEFAULT_SUMMARY_TIMEOUT_MS = 45000;
   const DEFAULT_TRANSLATE_TIMEOUT_MS = 60000;
+  const DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS = 180000;
+  const DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS = 300000;
+  const DEFAULT_MAX_SSE_BUFFER_CHARS = 512 * 1024;
   const DEFAULT_TRANSLATE_MAX_TOKENS = 2048;
   const DEFAULT_MAX_INPUT_CHARS = 16000;
+  const SHORT_SUMMARY_THRESHOLD_CHARS = 300;
+  const SHORT_SUMMARY_CONSTRAINT =
+    '（注意：原文较短，请直接用 1～3 句精炼概括核心意思，不要为了凑 3～5 条分点而重复或扩写，输出篇幅务必短于原文。）';
 
   const DEFAULT_SUMMARY_SYSTEM_PROMPT = `你是一位资深的内容主编兼音频简报撰稿人，擅长将网页文章提炼为结构清晰、高信息密度、既适合快速扫读又适合语音收听的精华摘要。
 
@@ -48,6 +54,19 @@
     );
   }
 
+  function isBlockedHostname(hostname) {
+    const bare = String(hostname || '')
+      .toLowerCase()
+      .replace(/^\[|\]$/g, '');
+    if (!bare) return true;
+    if (bare === '0.0.0.0' || bare === '::' || bare === '::ffff:0:0') return true;
+    if (bare.startsWith('169.254.')) return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(bare)) return true;
+    if (/^::ffff:a9fe:[0-9a-f]{1,4}$/i.test(bare)) return true;
+    if (bare === 'metadata.google.internal' || bare === 'metadata.goog') return true;
+    return false;
+  }
+
   function normalizeChatCompletionsUrl(rawUrl) {
     const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
     const candidate = trimmed || DEFAULT_LLM_BASE_URL;
@@ -59,6 +78,12 @@
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error('模型 API URL 仅支持 http:// 或 https:// 协议');
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error('模型 API URL 不允许包含用户名或密码凭据');
+    }
+    if (isBlockedHostname(parsed.hostname)) {
+      throw new Error('模型 API URL 不允许指向云元数据、链路本地或未指定地址');
     }
     if (parsed.protocol === 'http:' && !isLocalHostname(parsed.hostname)) {
       throw new Error('远程模型 API URL 必须使用 https:// 协议（仅本地 localhost / 127.0.0.1 / ::1 允许 http://）');
@@ -265,6 +290,18 @@
     }
   }
 
+  function buildUserMessage({ isTranslate, scope, title, trimmedText }) {
+    const isPage = scope === 'page';
+    const scopeLabel = isPage ? '以下网页全文' : '以下选中内容';
+    const titlePrefix = isPage && title && title.trim() ? `标题：${title.trim()}\n\n` : '';
+    if (isTranslate) {
+      return `请将${scopeLabel}完整翻译为自然流畅的简体中文（不做总结、保留段落结构，直接输出适合语音朗读的译文正文）：\n\n${titlePrefix}${trimmedText}`;
+    }
+    const shortHint =
+      trimmedText.length < SHORT_SUMMARY_THRESHOLD_CHARS ? SHORT_SUMMARY_CONSTRAINT : '';
+    return `请为${scopeLabel}提炼核心重点，无论原文是什么语言，请务必用流畅的简体中文直接输出适合语音朗读的正文${shortHint}：\n\n${titlePrefix}${trimmedText}`;
+  }
+
   async function runOpenAiTextTask({
     task = 'summary',
     baseUrl,
@@ -319,11 +356,7 @@
           ? DEFAULT_TRANSLATE_TIMEOUT_MS
           : DEFAULT_SUMMARY_TIMEOUT_MS;
 
-    const scopeLabel = scope === 'page' ? '以下网页全文' : '以下选中内容';
-    const titlePrefix = title && title.trim() ? `标题：${title.trim()}\n\n` : '';
-    const userMessage = isTranslate
-      ? `请将${scopeLabel}完整翻译为自然流畅的简体中文（不做总结、保留段落结构，直接输出适合语音朗读的译文正文）：\n\n${titlePrefix}${trimmedText}`
-      : `请为${scopeLabel}提炼核心重点，无论原文是什么语言，请务必用流畅的简体中文直接输出适合语音朗读的正文：\n\n${titlePrefix}${trimmedText}`;
+    const userMessage = buildUserMessage({ isTranslate, scope, title, trimmedText });
 
     const doFetch =
       fetchImpl ||
@@ -409,6 +442,8 @@
     temperature = 0.3,
     maxTokens,
     timeoutMs,
+    totalTimeoutMs,
+    maxBufferChars,
     maxRetries = 1,
     retryDelayMs = 600,
     onDelta,
@@ -452,12 +487,18 @@
         : isTranslate
           ? DEFAULT_TRANSLATE_TIMEOUT_MS
           : DEFAULT_SUMMARY_TIMEOUT_MS;
+    const effectiveTotalTimeoutMs =
+      typeof totalTimeoutMs === 'number' && totalTimeoutMs > 0
+        ? totalTimeoutMs
+        : isTranslate
+          ? DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS
+          : DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS;
+    const effectiveMaxBufferChars =
+      typeof maxBufferChars === 'number' && maxBufferChars > 0
+        ? maxBufferChars
+        : DEFAULT_MAX_SSE_BUFFER_CHARS;
 
-    const scopeLabel = scope === 'page' ? '以下网页全文' : '以下选中内容';
-    const titlePrefix = title && title.trim() ? `标题：${title.trim()}\n\n` : '';
-    const userMessage = isTranslate
-      ? `请将${scopeLabel}完整翻译为自然流畅的简体中文（不做总结、保留段落结构，直接输出适合语音朗读的译文正文）：\n\n${titlePrefix}${trimmedText}`
-      : `请为${scopeLabel}提炼核心重点，无论原文是什么语言，请务必用流畅的简体中文直接输出适合语音朗读的正文：\n\n${titlePrefix}${trimmedText}`;
+    const userMessage = buildUserMessage({ isTranslate, scope, title, trimmedText });
 
     const doFetch =
       fetchImpl ||
@@ -478,6 +519,7 @@
     }
 
     let timedOut = false;
+    let totalTimedOut = false;
     let timer = null;
     const resetIdleTimer = () => {
       if (timer) clearTimeout(timer);
@@ -486,8 +528,14 @@
         controller.abort();
       }, effectiveTimeoutMs);
     };
+    const totalTimer = setTimeout(() => {
+      totalTimedOut = true;
+      controller.abort();
+    }, effectiveTotalTimeoutMs);
     resetIdleTimer();
 
+    let reader = null;
+    let streamCompleted = false;
     try {
       const headers = { 'Content-Type': 'application/json' };
       if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
@@ -532,7 +580,7 @@
           : { summary: output, model: finalModel, truncated };
       }
 
-      const reader = res.body.getReader();
+      reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let sseBuffer = '';
       let rawAccumulated = '';
@@ -550,6 +598,17 @@
           parsed = JSON.parse(dataStr);
         } catch {
           return;
+        }
+        if (parsed && parsed.error) {
+          const rawErrMsg =
+            typeof parsed.error === 'string'
+              ? parsed.error
+              : typeof parsed.error.message === 'string'
+                ? parsed.error.message
+                : '';
+          const safeMsg = sanitizeApiErrorMessage(rawErrMsg);
+          controller.abort();
+          throw new Error(safeMsg ? `模型流式接口报错：${safeMsg}` : '模型流式接口返回错误');
         }
         if (extractFinishReason(parsed) === 'length') {
           truncated = true;
@@ -577,9 +636,16 @@
 
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          streamCompleted = true;
+          break;
+        }
         resetIdleTimer();
         sseBuffer += decoder.decode(value, { stream: true });
+        if (sseBuffer.length > effectiveMaxBufferChars) {
+          controller.abort();
+          throw new Error('流式响应缓冲区超限，已中止请求');
+        }
         const lines = sseBuffer.split(/\r?\n/);
         sseBuffer = lines.pop() || '';
         for (const line of lines) {
@@ -601,6 +667,10 @@
         ? { translation: output, summary: output, model: finalModel, truncated }
         : { summary: output, model: finalModel, truncated };
     } catch (err) {
+      if (totalTimedOut) {
+        const label = isTranslate ? '模型翻译总时长超时' : '模型摘要总时长超时';
+        throw new Error(`${label}（>${Math.round(effectiveTotalTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
+      }
       if (timedOut) {
         const label = isTranslate ? '模型翻译超时' : '模型摘要超时';
         throw new Error(`${label}（>${Math.round(effectiveTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
@@ -608,7 +678,11 @@
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
+      clearTimeout(totalTimer);
       if (signal) signal.removeEventListener('abort', onOuterAbort);
+      if (reader && !streamCompleted && typeof reader.cancel === 'function') {
+        Promise.resolve(reader.cancel()).catch(() => {});
+      }
     }
   }
 
@@ -700,6 +774,9 @@
     DEFAULT_LLM_MODEL,
     DEFAULT_SUMMARY_TIMEOUT_MS,
     DEFAULT_TRANSLATE_TIMEOUT_MS,
+    DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS,
+    DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS,
+    DEFAULT_MAX_SSE_BUFFER_CHARS,
     DEFAULT_TRANSLATE_MAX_TOKENS,
     DEFAULT_MAX_INPUT_CHARS,
     DEFAULT_SUMMARY_SYSTEM_PROMPT,

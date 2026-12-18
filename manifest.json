@@ -8,8 +8,10 @@
     "tts",
     "storage",
     "contextMenus",
-    "clipboardRead",
     "declarativeNetRequest"
+  ],
+  "optional_permissions": [
+    "clipboardRead"
   ],
   "host_permissions": [
     "<all_urls>"

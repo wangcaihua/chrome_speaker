@@ -41,6 +41,7 @@ function createHarness(overrides = {}) {
 
   let querySelectorAllCalls = 0;
   const mockDocument = {
+    title: overrides.title || '',
     activeElement: overrides.activeElement || null,
     hasFocus: overrides.hasFocus || (() => true),
     querySelectorAll(sel) {
@@ -150,12 +151,21 @@ function createHarness(overrides = {}) {
     updateSummaryStreamingPreview: [],
     updateSummaryActiveSentence: [],
     hideSummaryCard: 0,
+    closePopover: 0,
     dispose: 0
   };
+  let popoverOpen = Boolean(overrides.popoverOpen);
   let uiCallbacks = null;
   class MockUI {
     constructor(cbs) {
       uiCallbacks = cbs;
+    }
+    isPopoverOpen() {
+      return popoverOpen;
+    }
+    closePopover() {
+      uiCalls.closePopover += 1;
+      popoverOpen = false;
     }
     showSelectionButton(x, y, opts) {
       uiCalls.showSelectionButton.push({ x, y, opts });
@@ -351,6 +361,7 @@ function createHarness(overrides = {}) {
     ReaderUI: MockUI,
     now: () => currentTime,
     edgeOfflineCooldownMs: overrides.edgeOfflineCooldownMs ?? 30000,
+    edgeClaimTimeoutMs: overrides.edgeClaimTimeoutMs ?? 600,
     relocateCooldownMs: overrides.relocateCooldownMs ?? 800,
     setTimeout: (fn, ms) => {
       const id = timers.length + 1;
@@ -378,8 +389,12 @@ function createHarness(overrides = {}) {
     getStorageGetCalls: () => storageGetCalls,
     clipboardWrites,
     getUiCallbacks: () => uiCallbacks,
+    setPopoverOpen: (v) => {
+      popoverOpen = Boolean(v);
+    },
     getHlScrollCb: () => hlScrollCb,
     getQuerySelectorAllCalls: () => querySelectorAllCalls,
+    getWinListeners: (type) => winListeners[type] || [],
     getPendingTimersCount: () => timers.filter((t) => !t.cleared).length,
     advanceTime: (ms) => {
       currentTime += ms;
@@ -1659,6 +1674,7 @@ test('Selection state sync: hides selection context menus when empty or normaliz
   // 1. No selection -> false, no redundant IPC
   assert.equal(h.controller.hasValidSelection(), false);
   h.mockDocument.dispatch('selectionchange');
+  h.runTimers();
   assert.equal(
     h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).length,
     0
@@ -1677,10 +1693,19 @@ test('Selection state sync: hides selection context menus when empty or normaliz
     0
   );
 
-  // 3. Valid selection -> reports hasSelection: true
-  currentSel = { isCollapsed: false, rangeCount: 1, toString: () => ' \u200B你好世界\n ' };
+  // 3. Valid selection -> reports hasSelection: true (after debounced selectionchange)
+  currentSel = {
+    isCollapsed: false,
+    rangeCount: 1,
+    toString: () => ' \u200B你好世界\n ',
+    getRangeAt: () => ({
+      getClientRects: () => [],
+      getBoundingClientRect: () => ({ width: 0, height: 0 })
+    })
+  };
   assert.equal(h.controller.hasValidSelection(), true);
   h.mockDocument.dispatch('selectionchange');
+  h.runTimers();
   let stateMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE);
   assert.deepEqual(stateMsgs, [{ type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true }]);
 
@@ -1878,12 +1903,16 @@ test('P2-5: rich doc selection perf (no double DOM scan, textContent preferred o
   assert.equal(innerTextGets, 0, 'findCustomSelectedElements & checkSelectionButton must use textContent, not innerText');
   assert.equal(h.uiCalls.showSelectionButton.length, 1);
 
-  // When showSelectionButton is false, mouseup & selectionchange must NOT schedule timers
+  // When showSelectionButton is false, mouseup schedules 0 timers and selectionchange only schedules debounced menu sync (never selection button)
   h.controller.updateSettings({ showSelectionButton: false });
   h.runTimers(); // clear any existing
   h.mockWindow.dispatch('mouseup', { target: { id: 'page' } });
-  h.mockDocument.dispatch('selectionchange');
   assert.equal(h.getPendingTimersCount(), 0);
+  const showBtnBefore = h.uiCalls.showSelectionButton.length;
+  h.mockDocument.dispatch('selectionchange');
+  assert.equal(h.getPendingTimersCount(), 1);
+  h.runTimers();
+  assert.equal(h.uiCalls.showSelectionButton.length, showBtnBefore);
 });
 
 test('P2-9: hasForeignText detects Japanese kana and Korean Hangul even with high Kanji/CJK ratio', () => {
@@ -2139,14 +2168,17 @@ test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on
   await waitDoneRun;
   assert.equal(h.controller.getState().finished, true);
 
-  // Mid-stream error after cardOpened finishes reading & shows toast
+  // Mid-stream error after cardOpened keeps buffered sentence playing & shows toast, then finishes naturally on end
   const midErrRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
   errMsgCb({ type: 'delta', delta: '半途一句。' });
   errMsgCb({ type: 'error', error: '中途断流' });
   await midErrRun;
-  assert.equal(h.controller.getState().finished, true);
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.controller.getState().finished, false);
   assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('中途断流')));
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().finished, true);
 
   // Mid-stream disconnect while cardOpened && awaitingStreamMore finishes reading
   const midDiscRun = h.controller.startTranslateReading({ scope: 'page' });
@@ -2219,4 +2251,1267 @@ test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on
     (r) => { remoteResp = r; }
   );
   assert.equal(remoteResp.status, 'idle');
+});
+
+test('Streaming prefetch & multi-chunk long translation relay & onJumpToIndex', async () => {
+  // Long English source (> 2600 chars across multiple paragraphs) triggers automatic multi-chunk relay
+  const longPara1 = 'Paragraph one sentence. '.repeat(65); // ~1560 chars
+  const longPara2 = 'Paragraph two sentence. '.repeat(65); // ~1560 chars
+  const longSource = `${longPara1}\n\n${longPara2}`;
+
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct' },
+    splitter: require('../content/splitter.js'),
+    extractFullPageText: () => ({ text: longSource, title: 'Long Paper' })
+  });
+
+  const postedChunks = [];
+  const portHandlers = [];
+  h.mockChrome.runtime.connect = ({ name }) => {
+    assert.equal(name, 'cr-llm-stream');
+    let msgCb = null;
+    const port = {
+      onMessage: { addListener: (fn) => { msgCb = fn; } },
+      onDisconnect: { addListener: () => {} },
+      postMessage: (m) => {
+        postedChunks.push(m);
+        portHandlers.push({ msgCb, idx: postedChunks.length - 1 });
+      },
+      disconnect: () => {}
+    };
+    return port;
+  };
+
+  const runPromise = h.controller.startTranslateReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(postedChunks.length, 1);
+
+  // Chunk 0 emits sentence 0 -> starts playing; then emits sentence 1 while sentence 0 is still playing -> triggers immediate prefetch!
+  portHandlers[0].msgCb({ type: 'delta', delta: '第一段第一句。' });
+  assert.equal(h.edgeCalls.speak.length, 1);
+  const prefetchBefore = h.edgeCalls.prefetch.length;
+  portHandlers[0].msgCb({ type: 'delta', delta: '第一段第二句。' });
+  assert.ok(h.edgeCalls.prefetch.length > prefetchBefore, 'newly appended stream sentence must be prefetched immediately');
+  assert.equal(h.edgeCalls.prefetch.at(-1).text, '第一段第二句。');
+
+  // Finish chunk 0 -> automatically opens chunk 1 port!
+  portHandlers[0].msgCb({ type: 'done', translation: '第一段第一句。第一段第二句。', model: 'deepseek-chat', truncated: false });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(postedChunks.length, 2, 'should relay to second chunk automatically');
+
+  // Chunk 1 emits sentence 2 -> appended with incremented paraIndex!
+  portHandlers[1].msgCb({ type: 'delta', delta: '第二段第一句。' });
+  portHandlers[1].msgCb({ type: 'done', translation: '第二段第一句。', model: 'deepseek-chat', truncated: false });
+  await runPromise;
+  assert.equal(h.controller.getState().sentences.length, 3);
+  assert.ok(h.controller.getState().sentences[2].paraIndex > h.controller.getState().sentences[0].paraIndex);
+
+  // onJumpToIndex jumps directly to sentence 2
+  const cbs = h.getUiCallbacks();
+  cbs.onJumpToIndex(2);
+  assert.equal(h.controller.getState().currentIndex, 2);
+});
+
+test('Stage2 P0-1: streaming connect/postMessage errors never hang in loading (context invalidated resets idle + toast, transient connect error falls back to single message)', async () => {
+  // Case 1: runtime.connect throws Extension context invalidated -> resets idle, hides card/player, shows toast, no fallback sendMessage
+  {
+    let sendFallbackCount = 0;
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      extractFullPageText: () => ({ text: 'Some long text to summarize.', title: 'P0-1 Test' }),
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.SUMMARIZE_TEXT || msg.type === defaults.MSG.TRANSLATE_TEXT) {
+          sendFallbackCount += 1;
+        }
+        if (cb) cb({ ok: true, voices: [] });
+      }
+    });
+    h.mockChrome.runtime.connect = () => {
+      throw new Error('Extension context invalidated.');
+    };
+
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    assert.equal(h.controller.getState().status, 'idle');
+    assert.equal(h.uiCalls.hideSummaryCard, 1);
+    assert.equal(h.uiCalls.hidePlayer, 1);
+    assert.equal(sendFallbackCount, 0);
+    assert.ok(
+      h.uiCalls.showToast.some((t) => /刷新/.test(String(t.text))),
+      'Expected reload/refresh toast on Extension context invalidated'
+    );
+  }
+
+  // Case 2: runtime.connect throws generic error before cardOpened -> falls back to single-message SUMMARIZE_TEXT and succeeds
+  {
+    let fallbackCalled = 0;
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      extractFullPageText: () => ({ text: 'Fallback test article.', title: 'P0-1 Fallback' }),
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+          fallbackCalled += 1;
+          cb({ ok: true, summary: '降级摘要成功。', model: 'gpt-4o-mini' });
+          return;
+        }
+        if (cb) cb({ ok: true, voices: [] });
+      }
+    });
+    h.mockChrome.runtime.connect = () => {
+      throw new Error('Port temporarily unavailable');
+    };
+
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    assert.equal(fallbackCalled, 1);
+    assert.equal(h.controller.getState().status, 'playing');
+    assert.equal(h.controller.getState().sentences[0].text, '降级摘要成功。');
+  }
+
+  // Case 3: port.postMessage throws Extension context invalidated -> resets idle, hides card/player, shows toast
+  {
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      extractFullPageText: () => ({ text: 'PostMessage failure text.', title: 'P0-1 PostErr' })
+    });
+    h.mockChrome.runtime.connect = () => ({
+      onMessage: { addListener: () => {} },
+      onDisconnect: { addListener: () => {} },
+      postMessage: () => {
+        throw new Error('Extension context invalidated.');
+      },
+      disconnect: () => {}
+    });
+
+    await h.controller.startSummaryReading({ scope: 'page', task: 'translate' });
+    assert.equal(h.controller.getState().status, 'idle');
+    assert.equal(h.uiCalls.hideSummaryCard, 1);
+    assert.equal(h.uiCalls.hidePlayer, 1);
+    assert.ok(h.uiCalls.showToast.some((t) => /刷新/.test(String(t.text))));
+  }
+
+  // Case 4: chunk 1 connect throws after chunk 0 already opened card -> keeps buffered sentence playing, shows toast, and finishes naturally on end (no hang)
+  {
+    const longSource = `${'Paragraph one sentence. '.repeat(65)}\n\n${'Paragraph two sentence. '.repeat(65)}`;
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      extractFullPageText: () => ({ text: longSource, title: 'Chunk1 Fail' })
+    });
+    let connectCalls = 0;
+    let msgCb = null;
+    h.mockChrome.runtime.connect = () => {
+      connectCalls += 1;
+      if (connectCalls === 2) {
+        throw new Error('Port closed unexpectedly');
+      }
+      return {
+        onMessage: { addListener: (fn) => { msgCb = fn; } },
+        onDisconnect: { addListener: () => {} },
+        postMessage: () => {},
+        disconnect: () => {}
+      };
+    };
+
+    const runPromise = h.controller.startTranslateReading({ scope: 'page' });
+    await new Promise((r) => setTimeout(r, 0));
+    msgCb({ type: 'delta', delta: '第一块译文。' });
+    msgCb({ type: 'done', translation: '第一块译文。', model: 'deepseek-chat' });
+    await runPromise;
+    assert.equal(h.controller.getState().status, 'playing');
+    assert.equal(h.controller.getState().finished, false);
+    assert.ok(h.uiCalls.showToast.some((t) => /连接异常|刷新/.test(String(t.text))));
+    h.edgeCalls.speak.at(-1).cbs.onEnd();
+    assert.equal(h.controller.getState().finished, true);
+  }
+});
+
+test('Stage2 P1-2: streaming concurrency races (startReading cancels LLM, loading clears stale sentences, replayFromIndex blocked while loading, pause clears awaitingStreamMore, flushReadySentences handles done shrinkage)', async () => {
+  const realSplitter = require('../content/splitter.js');
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct' },
+    splitter: realSplitter,
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '选中的朗读文本。',
+      removeAllRanges() {}
+    }),
+    extractFullPageText: () => ({ text: 'Streaming concurrency test.', title: 'P1-2' })
+  });
+
+  let portMsgCb = null;
+  let portDisconnected = false;
+  h.mockChrome.runtime.connect = () => {
+    portDisconnected = false;
+    return {
+      onMessage: { addListener: (fn) => { portMsgCb = fn; } },
+      onDisconnect: { addListener: () => {} },
+      postMessage: () => {},
+      disconnect: () => { portDisconnected = true; }
+    };
+  };
+
+  // 1. Start regular reading first to populate state.sentences
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().sentences.length, 3);
+
+  // 2. Start summary reading -> enters loading AND clears stale sentences/segments/currentIndex/finished
+  const p1 = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.controller.getState().status, 'loading');
+  assert.deepEqual(h.controller.getState().sentences, []);
+  assert.deepEqual(h.controller.getState().segments, []);
+  assert.equal(h.controller.getState().currentIndex, 0);
+  assert.equal(h.controller.getState().finished, false);
+
+  // 3. replayFromIndex while loading MUST be a no-op (even if sentences were somehow non-empty)
+  const speakBeforeReplay = h.edgeCalls.speak.length;
+  h.controller.replayFromIndex(0);
+  assert.equal(h.edgeCalls.speak.length, speakBeforeReplay);
+  assert.equal(h.controller.getState().status, 'loading');
+
+  // 4. User starts regular selection reading while LLM port is active -> disconnects port & sends CANCEL_LLM
+  h.advanceTime(500);
+  const cancelBefore = h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length;
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(portDisconnected, true);
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length,
+    cancelBefore + 1
+  );
+  // Stale port messages after cancellation are ignored
+  portMsgCb({ type: 'delta', delta: '旧流幽灵句子。' });
+  portMsgCb({ type: 'done', summary: '旧流幽灵句子。' });
+  await p1;
+  assert.equal(h.controller.getState().mode, 'read');
+
+  // 5. togglePause during awaitingStreamMore clears awaitingStreamMore so done does NOT force finishReading()
+  const p2 = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+  await new Promise((r) => setTimeout(r, 0));
+  portMsgCb({ type: 'delta', delta: '流式第一句。' });
+  // Sentence 0 ends -> enters awaitingStreamMore while still 'playing'
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().finished, false);
+  // User pauses while awaiting more stream tokens
+  h.controller.togglePause();
+  assert.equal(h.controller.getState().status, 'paused');
+  // Stream finishes while paused -> MUST NOT call finishReading() (finished stays false)
+  portMsgCb({ type: 'done', summary: '流式第一句。', model: 'gpt-4o-mini' });
+  await p2;
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.controller.getState().finished, false);
+
+  // 6. flushReadySentences handles done stage where cleaned sentence count shrinks/shifts but has a new tail sentence
+  const p3 = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+  await new Promise((r) => setTimeout(r, 0));
+  portMsgCb({ type: 'delta', delta: '第一句。第二句。第三句。' });
+  assert.equal(h.controller.getState().sentences.length, 3);
+  // done returns cleaned text where first two merged/changed so total count is STILL 3, with new tail sentence '第四句。'
+  portMsgCb({
+    type: 'done',
+    summary: '第一句和第二句。第三句。第四句。',
+    model: 'gpt-4o-mini'
+  });
+  await p3;
+  const texts = h.controller.getState().sentences.map((s) => s.text);
+  assert.ok(texts.includes('第四句。'), `Expected new tail sentence '第四句。' in ${JSON.stringify(texts)}`);
+  assert.equal(texts.filter((t) => t === '第三句。').length, 1, 'Must not duplicate already-emitted sentence');
+});
+
+test('Stage2 P1-4: first Edge play waits for CLAIM_SESSION callback (with timeout fallback) and AUTOPLAY_BLOCKED / offline=false never increments failure breaker', async () => {
+  // Case 1: First Edge play waits for async CLAIM_SESSION callback before calling edgePlayer.speak
+  {
+    let resolveClaim = null;
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => '冷启动测试。',
+        removeAllRanges() {}
+      }),
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.CLAIM_SESSION) {
+          resolveClaim = cb;
+          return;
+        }
+        if (cb) cb({ ok: true, voices: [] });
+      }
+    });
+
+    await h.controller.startReadingCurrentSelection();
+    assert.ok(resolveClaim, 'Expected CLAIM_SESSION to be sent');
+    assert.equal(h.edgeCalls.speak.length, 0, 'First Edge play must wait for CLAIM_SESSION callback');
+
+    // Callback arrives -> immediately speaks sentence 0
+    resolveClaim({ ok: true });
+    assert.equal(h.edgeCalls.speak.length, 1);
+
+    // Non-offline AUTOPLAY_BLOCKED error shows clear toast and does NOT trigger circuit breaker
+    h.edgeCalls.speak[0].cbs.onError({
+      offline: false,
+      code: 'AUTOPLAY_BLOCKED',
+      message: 'NotAllowedError'
+    });
+    assert.ok(
+      h.uiCalls.showToast.some((t) => /自动播放/.test(String(t.text))),
+      'Expected clear autoplay-blocked toast'
+    );
+
+    // Subsequent sentence does NOT wait for CLAIM_SESSION again (already confirmed) and still uses edge-direct (breaker NOT tripped)
+    h.controller.handleTtsEvent({
+      utteranceId: h.controller.getState().utteranceId,
+      eventType: 'end'
+    });
+    assert.equal(h.edgeCalls.speak.length, 2, 'Breaker must not trip on offline:false and confirmed session speaks immediately');
+  }
+
+  // Case 2: If CLAIM_SESSION hangs, short timeout fallback proceeds so playback never deadlocks
+  {
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      edgeClaimTimeoutMs: 500,
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => '超时兜底测试。',
+        removeAllRanges() {}
+      }),
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.CLAIM_SESSION) {
+          // Intentionally never invoke cb
+          return;
+        }
+        if (cb) cb({ ok: true, voices: [] });
+      }
+    });
+
+    await h.controller.startReadingCurrentSelection();
+    assert.equal(h.edgeCalls.speak.length, 0);
+    h.runTimers();
+    assert.equal(h.edgeCalls.speak.length, 1, 'Timeout fallback must proceed with Edge speak');
+  }
+});
+
+test('Stage2 P2-1: hasValidSelection does NOT call doc.querySelectorAll on non-rich-doc sites', () => {
+  const h = createHarness({
+    hostname: 'github.com',
+    getSelection: () => ({ isCollapsed: true, rangeCount: 0, toString: () => '' })
+  });
+
+  h.mockWindow.dispatch('keyup', { key: 'a' });
+  h.mockWindow.dispatch('mouseup', { target: { id: 'body' } });
+  h.mockDocument.dispatch('selectionchange');
+  assert.equal(h.controller.hasValidSelection(), false);
+  assert.equal(h.getQuerySelectorAllCalls(), 0, 'Normal websites must never run querySelectorAll in hasValidSelection');
+});
+
+test('Stage2 P1-8: excludes code/contentEditable/monaco/CodeMirror on normal sites, allows rich-doc sites, hides on scroll, passes anchorTop', () => {
+  const makeNodeIn = (parent) => ({ nodeType: 3, parentElement: parent, parentNode: parent });
+
+  // 1. Normal site with selection inside <pre>, <code>, contentEditable, .monaco-editor, .CodeMirror -> hidden
+  for (const excludedParent of [
+    { nodeType: 1, tagName: 'PRE' },
+    { nodeType: 1, tagName: 'CODE' },
+    { nodeType: 1, tagName: 'DIV', isContentEditable: true },
+    { nodeType: 1, tagName: 'DIV', className: 'monaco-editor focused' },
+    { nodeType: 1, tagName: 'DIV', className: 'CodeMirror cm-s-default' }
+  ]) {
+    const textNode = makeNodeIn(excludedParent);
+    const h = createHarness({
+      hostname: 'github.com',
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        anchorNode: textNode,
+        focusNode: textNode,
+        toString: () => 'const x = 1; // some code text',
+        getRangeAt: () => ({
+          commonAncestorContainer: excludedParent,
+          getClientRects: () => [{ top: 750, right: 300, bottom: 774, width: 120, height: 24 }],
+          getBoundingClientRect: () => ({ top: 750, right: 300, bottom: 774, width: 120, height: 24 })
+        })
+      })
+    });
+    h.controller.checkSelectionButton();
+    assert.equal(
+      h.uiCalls.showSelectionButton.length,
+      0,
+      `Must not show selection button inside ${excludedParent.tagName}.${excludedParent.className || ''}`
+    );
+  }
+
+  // 2. Rich doc site (feishu.cn) with contentEditable selection -> STILL shows button and passes anchorTop
+  {
+    const editorDiv = { nodeType: 1, tagName: 'DIV', isContentEditable: true };
+    const textNode = makeNodeIn(editorDiv);
+    const h = createHarness({
+      hostname: 'bytedance.feishu.cn',
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        anchorNode: textNode,
+        focusNode: textNode,
+        toString: () => '飞书富文本编辑器中的选中正文。',
+        getRangeAt: () => ({
+          commonAncestorContainer: editorDiv,
+          getClientRects: () => [{ top: 720, right: 310, bottom: 744, width: 180, height: 24 }],
+          getBoundingClientRect: () => ({ top: 720, right: 310, bottom: 744, width: 180, height: 24 })
+        })
+      })
+    });
+    h.controller.checkSelectionButton();
+    assert.equal(h.uiCalls.showSelectionButton.length, 1);
+    assert.equal(h.uiCalls.showSelectionButton[0].opts.anchorTop, 720);
+
+    // Scroll hides selection button
+    const hideBefore = h.uiCalls.hideSelectionButton;
+    h.mockWindow.dispatch('scroll', {});
+    assert.equal(h.uiCalls.hideSelectionButton, hideBefore + 1);
+  }
+
+  // 3. Rich doc custom selection passes anchorTop: customRect.top
+  {
+    const fakeBlock = {
+      isConnected: true,
+      textContent: '飞书自定义块选区内容测试。',
+      contains: () => false,
+      getBoundingClientRect: () => ({ width: 200, height: 24, top: 680, bottom: 704, right: 300 })
+    };
+    const h = createHarness({
+      hostname: 'bytedance.feishu.cn',
+      querySelectorAll: (sel) => (sel.includes('.block-selected') ? [fakeBlock] : [])
+    });
+    h.controller.checkSelectionButton();
+    assert.equal(h.uiCalls.showSelectionButton.length, 1);
+    assert.equal(h.uiCalls.showSelectionButton[0].opts.anchorTop, 680);
+  }
+});
+
+test('Stage2 P1-10: Escape closes open popover without stopping, ignores finished/idle/paused-outside-host, stops playing/loading/paused-in-host', async () => {
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '测试 Escape 交互逻辑。',
+      removeAllRanges() {}
+    })
+  });
+
+  // 1. Playing + popover open -> Escape closes popover ONLY, keeps playing
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().status, 'playing');
+  h.setPopoverOpen(true);
+  h.mockWindow.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.uiCalls.closePopover, 1);
+  assert.equal(h.controller.getState().status, 'playing');
+
+  // 2. Paused + focus outside #chrome-reader-host (e.g. page input/modal) -> Escape does NOT stop
+  h.controller.togglePause();
+  assert.equal(h.controller.getState().status, 'paused');
+  h.mockDocument.activeElement = { id: 'search-input', tagName: 'INPUT' };
+  h.mockWindow.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.controller.getState().status, 'paused');
+
+  // 3. Paused + focus inside #chrome-reader-host -> Escape stops reading
+  h.mockDocument.activeElement = { id: 'chrome-reader-host', tagName: 'DIV' };
+  h.mockWindow.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.controller.getState().status, 'idle');
+
+  // 4. Finished (staying on summary card) -> Escape does NOT kill summary card
+  h.advanceTime(500);
+  await h.controller.startReadingCurrentSelection();
+  h.controller.finishReading();
+  assert.equal(h.controller.getState().finished, true);
+  h.mockDocument.activeElement = { id: 'chrome-reader-host', tagName: 'DIV' };
+  h.mockWindow.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.controller.getState().finished, true);
+  assert.equal(h.controller.getState().status, 'paused');
+});
+
+test('Summary finishReading clears active sentence highlight (-1) so only currently playing sentence is highlighted', async () => {
+  const realSplitter = require('../content/splitter.js');
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct' },
+    splitter: realSplitter,
+    extractFullPageText: () => ({ text: 'Summary finish highlight test.', title: 'Finish' }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+        cb({ ok: true, summary: '第一句重点。第二句重点。', model: 'gpt-4o-mini' });
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+  // Disable streaming port to test deterministic single-response summary playback
+  h.mockChrome.runtime.connect = undefined;
+
+  await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+  assert.equal(h.controller.getState().mode, 'summary');
+  assert.equal(h.controller.getState().sentences.length, 2);
+  assert.equal(h.uiCalls.updateSummaryActiveSentence.at(-1), 0);
+
+  // Sentence 0 ends -> advances to sentence 1 (highlighted)
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.uiCalls.updateSummaryActiveSentence.at(-1), 1);
+
+  // Sentence 1 ends -> finishReading() clears active highlight with -1
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().finished, true);
+  assert.equal(h.uiCalls.updateSummaryActiveSentence.at(-1), -1);
+
+  // Replaying again restores active highlight to sentence 0
+  h.controller.togglePause();
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.uiCalls.updateSummaryActiveSentence.at(-1), 0);
+});
+
+test('Stage2 Fixer6 P1-2: tryCopySelectedTextFallback aborts before execCommand(copy) on clipboard permission error and shows actionable toast', async () => {
+  // Case 1: NotAllowedError on clipboard.readText() -> MUST NOT call doc.execCommand('copy')
+  {
+    let execCalled = 0;
+    const h = createHarness({
+      clipboard: {
+        readText: async () => {
+          const err = new Error('Read permission denied.');
+          err.name = 'NotAllowedError';
+          throw err;
+        },
+        writeText: async () => {}
+      },
+      execCommand: () => {
+        execCalled += 1;
+        return true;
+      }
+    });
+
+    await h.controller.startReadingCurrentSelection({ allowClipboardFallback: true });
+    assert.equal(execCalled, 0, 'Must NOT call doc.execCommand("copy") when clipboard read permission is denied');
+    assert.ok(h.uiCalls.showToast.length >= 1);
+    assert.match(
+      h.uiCalls.showToast.at(-1).text,
+      /剪贴板权限.*剪贴板兼容/,
+      'Expected actionable clipboard permission toast instead of generic empty selection toast'
+    );
+  }
+
+  // Case 2: Permission error in startSummaryReading(scope: selection) -> also avoids execCommand and shows permission toast
+  {
+    let execCalled = 0;
+    const h = createHarness({
+      clipboard: {
+        readText: async () => {
+          throw new Error('Clipboard permission denied');
+        },
+        writeText: async () => {}
+      },
+      execCommand: () => {
+        execCalled += 1;
+        return true;
+      }
+    });
+
+    await h.controller.startSummaryReading({
+      scope: 'selection',
+      task: 'summary',
+      allowClipboardFallback: true
+    });
+    assert.equal(execCalled, 0, 'Must NOT call doc.execCommand("copy") in summary mode when clipboard permission is denied');
+    assert.ok(h.uiCalls.showToast.length >= 1);
+    assert.match(h.uiCalls.showToast.at(-1).text, /剪贴板权限.*剪贴板兼容/);
+  }
+});
+
+test('Stage2 Fixer6 P1-5: startSummaryReading sends empty title for selection scope and preserves page title for page scope', async () => {
+  // Streaming path: selection scope MUST send title: '' even when doc.title is set
+  {
+    const posted = [];
+    const h = createHarness({
+      title: 'Irrelevant Full Page Title',
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => 'Selected snippet only.',
+        removeAllRanges() {}
+      }),
+      extractFromSelection: () => ({
+        sentences: [{ text: 'Selected snippet only.', globalStart: 0, globalEnd: 22 }],
+        segments: [],
+        skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+      })
+    });
+    h.mockChrome.runtime.connect = () => {
+      let msgCb = null;
+      return {
+        onMessage: { addListener: (fn) => { msgCb = fn; } },
+        onDisconnect: { addListener: () => {} },
+        postMessage: (m) => {
+          posted.push(m);
+          msgCb({ type: 'done', summary: '选区重点。', model: 'gpt-4o-mini' });
+        },
+        disconnect: () => {}
+      };
+    };
+
+    await h.controller.startSummaryReading({ scope: 'selection', task: 'summary' });
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].scope, 'selection');
+    assert.equal(posted[0].title, '', 'Selection scope must NOT send full page doc.title');
+  }
+
+  // Non-streaming fallback path: selection scope sends title: '', page scope keeps doc.title
+  {
+    const sent = [];
+    const h = createHarness({
+      title: 'Fallback Doc Title',
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => 'Selected text.',
+        removeAllRanges() {}
+      }),
+      extractFromSelection: () => ({
+        sentences: [{ text: 'Selected text.', globalStart: 0, globalEnd: 14 }],
+        segments: [],
+        skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+      }),
+      extractFullPageText: () => ({ text: 'Full page body text.', title: '' }),
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+          sent.push(msg);
+          cb({ ok: true, summary: '重点。', model: 'gpt-4o-mini' });
+          return;
+        }
+        if (cb) cb({ ok: true, voices: [] });
+      }
+    });
+    h.mockChrome.runtime.connect = undefined;
+
+    await h.controller.startSummaryReading({ scope: 'selection', task: 'summary' });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].title, '');
+
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].title, 'Fallback Doc Title');
+  }
+});
+
+test('Stage2 Fixer6 P1-6: debounces selectionchange/keyup/focus menu sync, keeps mouseup/contextmenu/right-mousedown synchronous, forces resync on contextmenu with selection, cleans timer on pagehide', () => {
+  let currentSel = { isCollapsed: false, rangeCount: 1, toString: () => '飞书选区内容' };
+  const h = createHarness({
+    hostname: 'bytedance.feishu.cn',
+    initialSettings: { showSelectionButton: false },
+    getSelection: () => currentSel
+  });
+
+  // Burst of selectionchange + keyup + focus should NOT send synchronous IPC; debounces into 1 call after timer fires
+  h.mockDocument.dispatch('selectionchange');
+  h.mockWindow.dispatch('keyup', { key: 'Shift' });
+  h.mockWindow.dispatch('focus');
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).length,
+    0,
+    'selectionchange/keyup/focus must be debounced rather than synchronous'
+  );
+  assert.equal(h.getPendingTimersCount(), 1, 'Multiple burst events must collapse into a single debounce timer');
+
+  h.runTimers();
+  assert.deepEqual(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE),
+    [{ type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true }]
+  );
+
+  // contextmenu with valid selection MUST force-resync immediately (handles SW restart)
+  h.mockWindow.dispatch('contextmenu');
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).length,
+    2,
+    'contextmenu with active selection should force-send UPDATE_SELECTION_STATE'
+  );
+
+  // Clear selection -> mousedown(button === 2) syncs immediately
+  currentSel = { isCollapsed: true, rangeCount: 0, toString: () => '' };
+  h.mockWindow.dispatch('mousedown', { button: 2, target: { id: 'body' } });
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).at(-1).hasSelection,
+    false
+  );
+
+  // Schedule debounced sync then trigger pagehide -> timer must be cleared
+  currentSel = { isCollapsed: false, rangeCount: 1, toString: () => '新选区' };
+  h.mockWindow.dispatch('keyup', { key: 'ArrowRight' });
+  assert.equal(h.getPendingTimersCount(), 1);
+  h.mockWindow.dispatch('pagehide');
+  assert.equal(h.getPendingTimersCount(), 0, 'pagehide must clear pending selectionMenuSyncTimer');
+});
+
+test('Stage2 Fixer6 P2-1: replaying after finishReading re-enables highlighter.startWatchingUserScroll()', async () => {
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '第一句话。第二句话。第三句话。',
+      removeAllRanges() {}
+    })
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  const watchCountAfterStart = h.hlCalls.startWatchingUserScroll;
+  assert.ok(watchCountAfterStart >= 1);
+
+  // finishReading clears highlighter (stops scroll watcher)
+  h.controller.finishReading();
+  assert.equal(h.hlCalls.clear, 1);
+
+  // Replay via togglePause() MUST re-invoke startWatchingUserScroll()
+  h.controller.togglePause();
+  assert.ok(
+    h.hlCalls.startWatchingUserScroll > watchCountAfterStart,
+    'Replay after finishReading must re-call highlighter.startWatchingUserScroll()'
+  );
+
+  // Finish again and replay via replayFromIndex() -> also re-invokes startWatchingUserScroll()
+  const countBeforeReplayFrom = h.hlCalls.startWatchingUserScroll;
+  h.controller.finishReading();
+  h.controller.replayFromIndex(1);
+  assert.ok(
+    h.hlCalls.startWatchingUserScroll > countBeforeReplayFrom,
+    'replayFromIndex after finishReading must re-call highlighter.startWatchingUserScroll()'
+  );
+});
+
+test('Stage2 Fixer6 P2-4: streaming error and port disconnect after cardOpened clear blinking preview cursor, update title to 已中断, and show toast', async () => {
+  const realSplitter = require('../content/splitter.js');
+  // Case 1: msg.type === 'error' after cardOpened with pending preview text
+  {
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      splitter: realSplitter,
+      extractFullPageText: () => ({ text: 'Streaming error cleanup test.', title: 'P2-4' })
+    });
+    let msgCb = null;
+    h.mockChrome.runtime.connect = () => ({
+      onMessage: { addListener: (fn) => { msgCb = fn; } },
+      onDisconnect: { addListener: () => {} },
+      postMessage: () => {},
+      disconnect: () => {}
+    });
+
+    const run = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    await new Promise((r) => setTimeout(r, 0));
+    msgCb({ type: 'delta', delta: '第一句重点。正在生成中的半句' });
+    assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '正在生成中的半句');
+
+    msgCb({ type: 'error', error: '上游超时' });
+    await run;
+
+    assert.equal(
+      h.uiCalls.updateSummaryStreamingPreview.at(-1),
+      '',
+      'Error after cardOpened must clear streaming preview cursor'
+    );
+    assert.equal(
+      h.uiCalls.updateSummaryTitle.at(-1),
+      'AI 全文重点 · 已中断',
+      'Error after cardOpened must update title to 已中断'
+    );
+    assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('上游超时')));
+  }
+
+  // Case 2: port.onDisconnect after cardOpened (even while still playing sentence 0, awaitingStreamMore === false)
+  {
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      splitter: realSplitter,
+      extractFullPageText: () => ({ text: 'Streaming disconnect cleanup test.', title: 'P2-4' })
+    });
+    let msgCb = null;
+    let discCb = null;
+    h.mockChrome.runtime.connect = () => ({
+      onMessage: { addListener: (fn) => { msgCb = fn; } },
+      onDisconnect: { addListener: (fn) => { discCb = fn; } },
+      postMessage: () => {},
+      disconnect: () => {}
+    });
+
+    const run = h.controller.startTranslateReading({ scope: 'page' });
+    await new Promise((r) => setTimeout(r, 0));
+    msgCb({ type: 'delta', delta: '第一句译文。未完成的半句' });
+    assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '未完成的半句');
+
+    discCb();
+    await run;
+
+    assert.equal(
+      h.uiCalls.updateSummaryStreamingPreview.at(-1),
+      '',
+      'Disconnect after cardOpened must clear streaming preview cursor'
+    );
+    assert.equal(
+      h.uiCalls.updateSummaryTitle.at(-1),
+      'AI 全文译读 · 已中断',
+      'Disconnect after cardOpened must update title to 已中断'
+    );
+    assert.ok(
+      h.uiCalls.showToast.some((t) => /扩展后台连接已断开/.test(String(t.text))),
+      'Disconnect after cardOpened must show explicit disconnect toast'
+    );
+  }
+});
+
+test('Stage2 Fixer6 P3-1: window scroll listener is registered with { capture: true, passive: true }', () => {
+  const h = createHarness();
+  const scrollListeners = h.getWinListeners('scroll');
+  assert.equal(scrollListeners.length, 1);
+  assert.deepEqual(scrollListeners[0].capture, { capture: true, passive: true });
+});
+
+test('continueReading retries after virtualized/lazy DOM mounts new blocks even if earlier proactive check set noMoreFollowing', async () => {
+  let virtualChunkMounted = false;
+  let virtualChunkConsumed = false;
+  let extractCalls = 0;
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct', continueReading: true },
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '选区',
+      removeAllRanges() {}
+    }),
+    extractAfterPosition: (_node, _offset, _settings, baseOffset) => {
+      extractCalls += 1;
+      if (!virtualChunkMounted || virtualChunkConsumed) return null;
+      virtualChunkConsumed = true;
+      return {
+        sentences: [
+          { text: '虚拟滚动加载出的第四句。', globalStart: baseOffset, globalEnd: baseOffset + 12 },
+          { text: '虚拟滚动加载出的第五句。', globalStart: baseOffset + 13, globalEnd: baseOffset + 25 }
+        ],
+        segments: [
+          {
+            textStart: baseOffset,
+            textEnd: baseOffset + 12,
+            node: { isConnected: true, nodeValue: '虚拟滚动加载出的第四句。' },
+            nodeStart: 0,
+            nodeEnd: 12
+          },
+          {
+            textStart: baseOffset + 13,
+            textEnd: baseOffset + 25,
+            node: { isConnected: true, nodeValue: '虚拟滚动加载出的第五句。' },
+            nodeStart: 0,
+            nodeEnd: 12
+          }
+        ],
+        skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+      };
+    }
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().sentences.length, 3);
+  assert.equal(h.controller.getState().currentIndex, 0);
+
+  // Finish sentence 0 -> enters sentence 1 (length - 2), proactive check sees nothing yet -> sets noMoreFollowing = true
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().currentIndex, 1);
+  assert.equal(h.controller.getState().noMoreFollowing, true);
+  assert.equal(extractCalls, 1);
+
+  // Finish sentence 1 -> enters sentence 2 (last sentence, 3/3); still not mounted yet (smooth scroll in flight)
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().currentIndex, 2);
+  assert.equal(h.controller.getState().sentences.length, 3);
+
+  // Now virtual list finishes scrolling and mounts sentences 4 & 5 before sentence 2 ends
+  virtualChunkMounted = true;
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+
+  // Must NOT stop at 3/3! Must append sentences 4 & 5 and continue reading sentence 3 (index 3)
+  assert.equal(h.controller.getState().finished, false);
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.controller.getState().sentences.length, 5);
+  assert.equal(h.controller.getState().currentIndex, 3);
+});
+
+test('continueReading falls back to earlier live sentence when tail sentence is detached, deduplicates overlap, and supports jumpSentence(1) at end', async () => {
+  const segNode0 = { isConnected: true, nodeValue: '第一句。' };
+  const segNode1 = { isConnected: true, nodeValue: '第二句。' };
+  const segNode2 = { isConnected: false, nodeValue: '第三句。' }; // detached tail sentence
+  const segNode4 = { isConnected: true, nodeValue: '第四句。' };
+  const segNode5 = { isConnected: true, nodeValue: '第五句。' };
+  const anchoredNodes = [];
+  let mountedExtra = false;
+
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct', continueReading: true },
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '选区',
+      removeAllRanges() {}
+    }),
+    extractFromSelection: () => ({
+      sentences: [
+        { text: '第一句。', globalStart: 0, globalEnd: 4 },
+        { text: '第二句。', globalStart: 5, globalEnd: 9 },
+        { text: '第三句。', globalStart: 10, globalEnd: 14 }
+      ],
+      segments: [
+        { textStart: 0, textEnd: 4, node: segNode0, nodeStart: 0, nodeEnd: 4 },
+        { textStart: 5, textEnd: 9, node: segNode1, nodeStart: 0, nodeEnd: 4 },
+        { textStart: 10, textEnd: 14, node: segNode2, nodeStart: 0, nodeEnd: 4 }
+      ],
+      skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+    }),
+    relocateSentenceSegments: () => [], // tail sentence fails relocation
+    buildDomRanges: (segments, start, end) =>
+      (segments || [])
+        .filter((s) => s.node && s.node.isConnected && s.textEnd > start && s.textStart < end)
+        .map((s) => ({ endContainer: s.node, endOffset: s.nodeEnd })),
+    extractAfterPosition: (anchorNode, _offset, _settings, baseOffset) => {
+      anchoredNodes.push(anchorNode);
+      if (anchorNode === segNode1) {
+        // Anchored from segNode1 -> returns already-collected '第三句。' plus new '第四句。'
+        return {
+          sentences: [
+            { text: '第三句。', globalStart: baseOffset, globalEnd: baseOffset + 4 },
+            { text: '第四句。', globalStart: baseOffset + 5, globalEnd: baseOffset + 9 }
+          ],
+          segments: [
+            {
+              textStart: baseOffset,
+              textEnd: baseOffset + 4,
+              node: { isConnected: true, nodeValue: '第三句。' },
+              nodeStart: 0,
+              nodeEnd: 4
+            },
+            {
+              textStart: baseOffset + 5,
+              textEnd: baseOffset + 9,
+              node: segNode4,
+              nodeStart: 0,
+              nodeEnd: 4
+            }
+          ],
+          skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+        };
+      }
+      if (anchorNode === segNode4 && mountedExtra) {
+        return {
+          sentences: [
+            { text: '第五句。', globalStart: baseOffset, globalEnd: baseOffset + 4 }
+          ],
+          segments: [
+            {
+              textStart: baseOffset,
+              textEnd: baseOffset + 4,
+              node: segNode5,
+              nodeStart: 0,
+              nodeEnd: 4
+            }
+          ],
+          skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+        };
+      }
+      return null;
+    }
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.tryAppendFollowingContent(), true);
+  assert.equal(anchoredNodes[0], segNode1, 'Should fall back to earlier live sentence segNode1');
+  assert.deepEqual(
+    h.controller.getState().sentences.map((s) => s.text),
+    ['第一句。', '第二句。', '第三句。', '第四句。'],
+    'Should deduplicate overlapping 第三句。 and append only 第四句。'
+  );
+
+  // Jump to last sentence (index 3), then click Next when new virtualized sentence 5 is mounted
+  h.controller.replayFromIndex(3);
+  mountedExtra = true;
+  h.controller.jumpSentence(1);
+  assert.equal(h.controller.getState().sentences.length, 5);
+  assert.equal(h.controller.getState().currentIndex, 4);
+  assert.equal(h.controller.getState().sentences[4].text, '第五句。');
+});
+
+test('restoreLastSummary does not replay the last sentence when the summary was already finished', async () => {
+  const realSplitter = require('../content/splitter.js');
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct' },
+    splitter: realSplitter,
+    extractFullPageText: () => ({ text: 'Summary finished restore test.', title: 'FinishRestore' }),
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '普通选区文本。',
+      removeAllRanges() {}
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+        cb({ ok: true, summary: '第一句重点。第二句重点。', model: 'gpt-4o-mini' });
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+  h.mockChrome.runtime.connect = undefined;
+
+  await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+  assert.equal(h.controller.getState().sentences.length, 2);
+
+  // Read both sentences to completion
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().currentIndex, 1);
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().finished, true);
+  assert.equal(h.controller.getState().status, 'paused');
+
+  // Case 1: User closes summary card then restores -> must NOT speak the last sentence again
+  h.controller.stopReading();
+  const speakCountBeforeRestore1 = h.edgeCalls.speak.length;
+  assert.equal(h.controller.restoreLastSummary(), true);
+  assert.equal(h.edgeCalls.speak.length, speakCountBeforeRestore1, 'Must NOT speak again after restoring a finished summary');
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.controller.getState().finished, true);
+  assert.equal(h.uiCalls.showSummaryContent.at(-1).activeIndex, -1);
+  assert.equal(h.uiCalls.updatePlaybackState.at(-1).isPlaying, false);
+
+  // Clicking Play after restoring finished summary starts from sentence 0
+  h.controller.togglePause();
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.controller.getState().finished, false);
+  assert.equal(h.controller.getState().currentIndex, 0);
+  assert.equal(h.edgeCalls.speak.length, speakCountBeforeRestore1 + 1);
+
+  // Finish again, then switch directly to normal selection reading without stopReading()
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  h.edgeCalls.speak.at(-1).cbs.onEnd();
+  assert.equal(h.controller.getState().finished, true);
+
+  h.advanceTime(500);
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().mode, 'read');
+
+  // Case 2: Restore after switching directly from finished summary -> still remembers finished=true and stays silent
+  const speakCountBeforeRestore2 = h.edgeCalls.speak.length;
+  assert.equal(h.controller.restoreLastSummary(), true);
+  assert.equal(h.edgeCalls.speak.length, speakCountBeforeRestore2, 'Must NOT speak when restoring finished summary after mode switch');
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.controller.getState().finished, true);
+  assert.equal(h.uiCalls.showSummaryContent.at(-1).activeIndex, -1);
+});
+
+test('P2-2: streaming error and streamConnectError after cardOpened only call finishReading when awaitingStreamMore is true', async () => {
+  const realSplitter = require('../content/splitter.js');
+
+  // Case 1: msg.type === 'error' while still playing buffered sentence (awaitingStreamMore === false)
+  {
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      splitter: realSplitter,
+      extractFullPageText: () => ({ text: 'Streaming error playing test.', title: 'P2-2-A' })
+    });
+    let msgCb = null;
+    h.mockChrome.runtime.connect = () => ({
+      onMessage: { addListener: (fn) => { msgCb = fn; } },
+      onDisconnect: { addListener: () => {} },
+      postMessage: () => {},
+      disconnect: () => {}
+    });
+
+    const run = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    await new Promise((r) => setTimeout(r, 0));
+    msgCb({ type: 'delta', delta: '第一句重点。生成中的半句' });
+    assert.equal(h.controller.getState().status, 'playing');
+    assert.equal(h.edgeCalls.speak.length, 1);
+
+    // Error arrives while sentence 0 is still playing -> must NOT call finishReading or flash '朗读完成'
+    msgCb({ type: 'error', error: '上游超时' });
+    await run;
+
+    assert.equal(h.controller.getState().status, 'playing', 'Buffered sentence must keep playing on mid-stream error');
+    assert.equal(h.controller.getState().finished, false, 'Must NOT mark finished while sentence is still playing');
+    assert.equal(
+      h.uiCalls.showToast.some((t) => t.text === '朗读完成'),
+      false,
+      'Must NOT flash 朗读完成 toast before error toast'
+    );
+    assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '');
+    assert.equal(h.uiCalls.updateSummaryTitle.at(-1), 'AI 全文重点 · 已中断');
+    assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('上游超时')));
+
+    // When current buffered sentence naturally finishes, it calls finishReading() because isLlmStreaming === false
+    h.edgeCalls.speak.at(-1).cbs.onEnd();
+    assert.equal(h.controller.getState().status, 'paused');
+    assert.equal(h.controller.getState().finished, true);
+    assert.equal(h.uiCalls.showToast.at(-1).text, '朗读完成');
+  }
+
+  // Case 2: msg.type === 'error' when awaitingStreamMore === true (sentence 0 already ended)
+  {
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      splitter: realSplitter,
+      extractFullPageText: () => ({ text: 'Streaming error awaiting test.', title: 'P2-2-B' })
+    });
+    let msgCb = null;
+    h.mockChrome.runtime.connect = () => ({
+      onMessage: { addListener: (fn) => { msgCb = fn; } },
+      onDisconnect: { addListener: () => {} },
+      postMessage: () => {},
+      disconnect: () => {}
+    });
+
+    const run = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    await new Promise((r) => setTimeout(r, 0));
+    msgCb({ type: 'delta', delta: '第一句重点。' });
+
+    // Sentence 0 ends while stream is still open -> awaitingStreamMore becomes true
+    h.edgeCalls.speak.at(-1).cbs.onEnd();
+    assert.equal(h.controller.getState().finished, false);
+
+    // Now error arrives -> must call finishReading() since we were awaiting more stream
+    msgCb({ type: 'error', error: '模型中断' });
+    await run;
+
+    assert.equal(h.controller.getState().status, 'paused');
+    assert.equal(h.controller.getState().finished, true);
+    assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '');
+    assert.equal(h.uiCalls.updateSummaryTitle.at(-1), 'AI 全文重点 · 已中断');
+    assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('模型中断')));
+  }
+
+  // Case 3: streamConnectError on chunk 2 after cardOpened while still playing chunk 1 (awaitingStreamMore === false)
+  {
+    const longText = `${'Paragraph one sentence. '.repeat(120)}\n${'Paragraph two sentence. '.repeat(120)}`;
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      splitter: realSplitter,
+      extractFullPageText: () => ({ text: longText, title: 'P2-2-C' })
+    });
+    let connectCount = 0;
+    h.mockChrome.runtime.connect = () => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        let msgCb = null;
+        return {
+          onMessage: { addListener: (fn) => { msgCb = fn; } },
+          onDisconnect: { addListener: () => {} },
+          postMessage: () => {
+            msgCb({ type: 'delta', delta: '第一块译文。' });
+            msgCb({ type: 'done', translation: '第一块译文。', model: 'gpt-4o-mini' });
+          },
+          disconnect: () => {}
+        };
+      }
+      throw new Error('Extension context invalidated.');
+    };
+
+    const run = h.controller.startTranslateReading({ scope: 'page' });
+    await run;
+
+    assert.equal(connectCount, 2);
+    assert.equal(h.controller.getState().status, 'playing', 'Chunk 1 sentence must continue playing on chunk 2 connect error');
+    assert.equal(h.controller.getState().finished, false);
+    assert.equal(
+      h.uiCalls.showToast.some((t) => t.text === '朗读完成'),
+      false,
+      'Must NOT flash 朗读完成 toast on chunk 2 connect error while playing'
+    );
+    assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '');
+    assert.equal(h.uiCalls.updateSummaryTitle.at(-1), 'AI 全文译读 · 已中断');
+    assert.ok(h.uiCalls.showToast.some((t) => /扩展已更新或重载/.test(String(t.text))));
+
+    // Natural finish once buffered sentence ends
+    h.edgeCalls.speak.at(-1).cbs.onEnd();
+    assert.equal(h.controller.getState().status, 'paused');
+    assert.equal(h.controller.getState().finished, true);
+  }
+
+  // Case 4: streamConnectError on chunk 2 after cardOpened when awaitingStreamMore === true
+  {
+    const longText = `${'Paragraph one sentence. '.repeat(120)}\n${'Paragraph two sentence. '.repeat(120)}`;
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      splitter: realSplitter,
+      extractFullPageText: () => ({ text: longText, title: 'P2-2-D' })
+    });
+    let connectCount = 0;
+    h.mockChrome.runtime.connect = () => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        let msgCb = null;
+        return {
+          onMessage: { addListener: (fn) => { msgCb = fn; } },
+          onDisconnect: { addListener: () => {} },
+          postMessage: () => {
+            msgCb({ type: 'delta', delta: '第一块译文。' });
+            // End sentence 0 before chunk 1 finishes so awaitingStreamMore becomes true
+            h.edgeCalls.speak.at(-1).cbs.onEnd();
+            msgCb({ type: 'done', translation: '第一块译文。', model: 'gpt-4o-mini' });
+          },
+          disconnect: () => {}
+        };
+      }
+      throw new Error('Port connect failed');
+    };
+
+    await h.controller.startTranslateReading({ scope: 'page' });
+    assert.equal(connectCount, 2);
+    assert.equal(h.controller.getState().status, 'paused');
+    assert.equal(h.controller.getState().finished, true);
+    assert.equal(h.uiCalls.updateSummaryTitle.at(-1), 'AI 全文译读 · 已中断');
+    assert.ok(h.uiCalls.showToast.some((t) => /扩展后台连接异常/.test(String(t.text))));
+  }
+});
+
+test('P3-1: isClipboardPermissionError excludes Document is not focused errors from triggering clipboard permission toast', async () => {
+  // Case 1: startReadingCurrentSelection with NotAllowedError: Document is not focused
+  {
+    let execCalled = 0;
+    const h = createHarness({
+      clipboard: {
+        readText: async () => {
+          const err = new Error('Document is not focused.');
+          err.name = 'NotAllowedError';
+          throw err;
+        },
+        writeText: async () => {}
+      },
+      execCommand: () => {
+        execCalled += 1;
+        return true;
+      }
+    });
+
+    await h.controller.startReadingCurrentSelection({ allowClipboardFallback: true });
+    assert.equal(execCalled, 1, 'Focus error must NOT be treated as permission denied aborting execCommand');
+    assert.equal(
+      h.uiCalls.showToast.some((t) => /剪贴板权限/.test(String(t.text))),
+      false,
+      'Must NOT show clipboard permission toast on Document is not focused error'
+    );
+  }
+
+  // Case 2: startSummaryReading(scope: selection) with NotAllowedError: Document is not focused
+  {
+    let execCalled = 0;
+    const h = createHarness({
+      clipboard: {
+        readText: async () => {
+          const err = new Error('Failed to execute readText on Clipboard: Document is not focused.');
+          err.name = 'NotAllowedError';
+          throw err;
+        },
+        writeText: async () => {}
+      },
+      execCommand: () => {
+        execCalled += 1;
+        return true;
+      }
+    });
+
+    await h.controller.startSummaryReading({
+      scope: 'selection',
+      task: 'summary',
+      allowClipboardFallback: true
+    });
+    assert.equal(execCalled, 1);
+    assert.equal(
+      h.uiCalls.showToast.some((t) => /剪贴板权限/.test(String(t.text))),
+      false,
+      'Must NOT show clipboard permission toast in summary mode on focus error'
+    );
+  }
 });

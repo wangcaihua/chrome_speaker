@@ -712,4 +712,100 @@ describe('extractor module (P1-14, P1-13, P1-7, P1-8, P1-9, P2-1)', () => {
     assert.ok(!fallbackAfter.sentences.some((s) => s.text.includes('导航内部文字')));
     assert.ok(!fallbackAfter.sentences.some((s) => s.text.includes('浮窗内部文字')));
   });
+
+  it('P2-7: buildLiveDomIndex rejects SCRIPT, STYLE, NOSCRIPT, TEMPLATE, and SVG subtrees via FILTER_REJECT', () => {
+    const scriptEl = h('script', { id: '__NEXT_DATA__' }, '{"title":"目标正文句子"}');
+    const styleEl = h('style', {}, '/* 目标正文句子 */ body { color: red; }');
+    const noscriptEl = h('noscript', {}, '目标正文句子');
+    const templateEl = h('template', {}, h('p', {}, '目标正文句子'));
+    const svgEl = h('svg', {}, h('text', {}, '目标正文句子'));
+    const realP = h('p', {}, '目标正文句子');
+
+    document.body.appendChild(scriptEl);
+    document.body.appendChild(styleEl);
+    document.body.appendChild(noscriptEl);
+    document.body.appendChild(templateEl);
+    document.body.appendChild(svgEl);
+    document.body.appendChild(realP);
+
+    const segs = extractor.relocateSentenceSegments({
+      text: '目标正文句子',
+      globalStart: 0,
+      globalEnd: 6
+    });
+    assert.equal(segs.length, 1);
+    assert.equal(
+      segs[0].node,
+      realP.childNodes[0],
+      'Should skip script/style/noscript/template/svg and match the real paragraph text node'
+    );
+
+    // If text only exists inside script/style/noscript/template/svg, it must NOT be matched
+    assert.deepEqual(
+      extractor.relocateSentenceSegments({ text: 'color: red;', globalStart: 0, globalEnd: 11 }),
+      []
+    );
+  });
+
+  it('relocateSentenceSegments bridges skipped inline formula/code gaps and supports long-suffix fallback', () => {
+    const formulaEl = h('span', { className: 'katex' }, '∑_i e^{x_i}');
+    const p1 = h('p', {}, 'L block用于记录 ', formulaEl, '，它不需要读取，只需要写入，相关代码如下：');
+    const beforeFormula = p1.childNodes[0];
+    const afterFormula = p1.childNodes[2];
+
+    const leadFormula = h('span', { className: 'katex' }, 'O(N^2)');
+    const p2 = h('p', {}, leadFormula, ' 是标准注意力的时间复杂度，后面可以继续优化。');
+    const trailingOnly = p2.childNodes[1];
+
+    document.body.appendChild(p1);
+    document.body.appendChild(p2);
+
+    // Sentence extracted with skipFormula=true has the inline formula omitted from sentence.text
+    const s1Text = 'L block用于记录 ，它不需要读取，只需要写入，相关代码如下：';
+    const segs1 = extractor.relocateSentenceSegments({
+      text: s1Text,
+      globalStart: 100,
+      globalEnd: 100 + s1Text.length
+    });
+    assert.ok(segs1.length >= 2, `Expected segments on both sides of formula, got ${segs1.length}`);
+    assert.equal(segs1[0].node, beforeFormula);
+    const lastSeg1 = segs1[segs1.length - 1];
+    assert.equal(lastSeg1.node, afterFormula);
+    assert.equal(lastSeg1.nodeEnd, afterFormula.nodeValue.length);
+
+    // Sentence with skipped formula at the very beginning + extra leading prefix text not in DOM
+    const s2Text = '公式前缀 是标准注意力的时间复杂度，后面可以继续优化。';
+    const segs2 = extractor.relocateSentenceSegments({
+      text: s2Text,
+      globalStart: 200,
+      globalEnd: 200 + s2Text.length
+    });
+    assert.ok(segs2.length >= 1, 'Expected long-suffix fallback to locate trailing DOM text');
+    assert.equal(segs2[segs2.length - 1].node, trailingOnly);
+    assert.equal(segs2[segs2.length - 1].nodeEnd, trailingOnly.nodeValue.length);
+
+    // Non-existent text still returns []
+    assert.deepEqual(
+      extractor.relocateSentenceSegments({
+        text: '完全不存在于页面中的随机测试句子内容。',
+        globalStart: 300,
+        globalEnd: 319
+      }),
+      []
+    );
+  });
+
+  it('extractAfterPosition prefers outer .page-block-children over inner [data-content-editable-root="true"]', () => {
+    const p1 = h('p', {}, '第一块内容。');
+    const t1 = p1.childNodes[0];
+    const innerEditable1 = h('div', { 'data-content-editable-root': 'true' }, p1);
+    const innerEditable2 = h('div', { 'data-content-editable-root': 'true' }, h('p', {}, '第二块后续正文。'));
+    const pageChildren = h('div', { className: 'page-block-children' }, innerEditable1, innerEditable2);
+    document.body.appendChild(pageChildren);
+
+    const res = extractor.extractAfterPosition(t1, t1.nodeValue.length, {}, 10);
+    assert.ok(res, 'Expected extractAfterPosition to find sibling block under .page-block-children');
+    assert.equal(res.sentences.length, 1);
+    assert.equal(res.sentences[0].text, '第二块后续正文。');
+  });
 });

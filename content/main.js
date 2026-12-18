@@ -15,6 +15,8 @@
     const now = deps.now || (() => Date.now());
     const edgeOfflineCooldownMs =
       typeof deps.edgeOfflineCooldownMs === 'number' ? deps.edgeOfflineCooldownMs : 30000;
+    const edgeClaimTimeoutMs =
+      typeof deps.edgeClaimTimeoutMs === 'number' ? deps.edgeClaimTimeoutMs : 600;
     const relocateCooldownMs =
       typeof deps.relocateCooldownMs === 'number' ? deps.relocateCooldownMs : 800;
     const scheduleTimeout = deps.setTimeout || setTimeout;
@@ -67,6 +69,42 @@
         return false;
       }
       return true;
+    }
+
+    function isExcludedSelectionTarget(node) {
+      if (!node || isRichDocSite()) return false;
+      let cur = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
+      while (cur && cur.nodeType === 1) {
+        const tag = (cur.tagName || '').toUpperCase();
+        if (tag === 'PRE' || tag === 'CODE') return true;
+        if (cur.isContentEditable === true) return true;
+        if (typeof cur.contentEditable === 'string') {
+          const ce = cur.contentEditable.toLowerCase();
+          if (ce === 'true' || ce === 'plaintext-only') return true;
+        }
+        if (typeof cur.getAttribute === 'function') {
+          const ceAttr = cur.getAttribute('contenteditable');
+          if (ceAttr !== null && ceAttr !== undefined) {
+            const ce = String(ceAttr).toLowerCase();
+            if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+          }
+        }
+        if (
+          cur.classList &&
+          typeof cur.classList.contains === 'function' &&
+          (cur.classList.contains('monaco-editor') || cur.classList.contains('CodeMirror'))
+        ) {
+          return true;
+        }
+        if (
+          typeof cur.className === 'string' &&
+          /\b(?:monaco-editor|CodeMirror)\b/.test(cur.className)
+        ) {
+          return true;
+        }
+        cur = cur.parentElement || cur.parentNode;
+      }
+      return false;
     }
 
     function getElementText(el) {
@@ -140,13 +178,27 @@
       return info ? info.rect : null;
     }
 
-    async function tryCopySelectedTextFallback() {
+    function isClipboardPermissionError(err) {
+      if (!err) return false;
+      const name = String(err.name || '');
+      const msg = String(err.message || '');
+      if (/not focused|focus/i.test(msg)) return false;
+      return name === 'NotAllowedError' || /permission|denied/i.test(msg);
+    }
+
+    async function tryCopySelectedTextFallback(statusOut = null) {
       const clipboard = nav && nav.clipboard;
       let beforeText = '';
       if (clipboard && typeof clipboard.readText === 'function') {
         try {
           beforeText = (await clipboard.readText()) || '';
-        } catch {
+        } catch (err) {
+          if (isClipboardPermissionError(err)) {
+            if (statusOut && typeof statusOut === 'object') {
+              statusOut.permissionDenied = true;
+            }
+            return '';
+          }
           beforeText = '';
         }
       }
@@ -175,7 +227,10 @@
         if (clipboard && typeof clipboard.readText === 'function') {
           afterText = (await clipboard.readText()) || '';
         }
-      } catch {
+      } catch (err) {
+        if (isClipboardPermissionError(err) && statusOut && typeof statusOut === 'object') {
+          statusOut.permissionDenied = true;
+        }
         return '';
       }
 
@@ -203,7 +258,9 @@
     let fallbackNoticeShown = false;
     let directEdgeOfflineUntil = 0;
     let directEdgeConsecutiveFailures = 0;
+    let edgeSessionConfirmed = false;
     let activeLlmPort = null;
+    let finishActiveLlmPort = null;
     let isLlmStreaming = false;
     let awaitingStreamMore = false;
     let lastSummarySnapshot = null;
@@ -214,7 +271,8 @@
         lastSummarySnapshot = {
           title: currentSummaryTitle || 'AI 重点摘要',
           sentences: state.sentences.map((s) => ({ ...s })),
-          currentIndex: Math.max(0, Math.min(state.currentIndex, state.sentences.length - 1))
+          currentIndex: Math.max(0, Math.min(state.currentIndex, state.sentences.length - 1)),
+          finished: Boolean(state.finished)
         };
       }
     }
@@ -235,11 +293,12 @@
         loadVoices();
       }
       const snap = lastSummarySnapshot;
+      const wasFinished = Boolean(snap.finished);
       currentSummaryTitle = snap.title;
       state = {
-        status: 'playing',
+        status: wasFinished ? 'paused' : 'playing',
         mode: 'summary',
-        finished: false,
+        finished: wasFinished,
         sentences: snap.sentences.map((s) => ({ ...s })),
         segments: [],
         skippedStats: null,
@@ -255,16 +314,27 @@
         ui.showSummaryContent({
           title: snap.title,
           sentences: state.sentences,
-          activeIndex: state.currentIndex
+          activeIndex: wasFinished ? -1 : state.currentIndex
         });
       }
-      speakCurrentSentence({ forceScroll: false });
+      if (wasFinished) {
+        ui.updatePlaybackState({
+          isPlaying: false,
+          currentIndex: state.currentIndex,
+          total: state.sentences.length,
+          skippedStats: state.skippedStats
+        });
+      } else {
+        speakCurrentSentence({ forceScroll: false });
+      }
       return true;
     }
 
     function disconnectActiveLlmPort() {
       isLlmStreaming = false;
       awaitingStreamMore = false;
+      const finish = finishActiveLlmPort;
+      finishActiveLlmPort = null;
       if (activeLlmPort) {
         try {
           activeLlmPort.disconnect();
@@ -272,6 +342,9 @@
           // ignore
         }
         activeLlmPort = null;
+      }
+      if (typeof finish === 'function') {
+        finish();
       }
     }
 
@@ -321,6 +394,10 @@
           ui.showToast('请先在摘要正文中点击或选中要开始朗读的位置');
           return;
         }
+        replayFromIndex(idx);
+      },
+      onJumpToIndex: (idx) => {
+        edgePlayer.unlock(settings.volume);
         replayFromIndex(idx);
       },
       onTogglePause: () => {
@@ -541,6 +618,7 @@
       clearNativeSelection = false
     } = {}) {
       let extracted = null;
+      let clipboardPermissionDenied = false;
       const sel = win.getSelection();
       const hasNativeSel = Boolean(
         sel && !sel.isCollapsed && normalizeSelectedText(sel.toString()).length > 0
@@ -562,14 +640,18 @@
           extracted = extractFromElements(customEls, settings);
         } else if (allowClipboardFallback) {
           // Tier 3: trigger editor copy & locate text in DOM (Feishu Docs custom selection)
-          const copiedText = await tryCopySelectedTextFallback();
+          const copyStatus = { permissionDenied: false };
+          const copiedText = await tryCopySelectedTextFallback(copyStatus);
+          if (copyStatus.permissionDenied) {
+            clipboardPermissionDenied = true;
+          }
           if (copiedText) {
             extracted = extractFromPlainText(copiedText, settings);
           }
         }
       }
 
-      return { extracted, selection: sel, hasNativeSel };
+      return { extracted, selection: sel, hasNativeSel, clipboardPermissionDenied };
     }
 
     async function startReadingCurrentSelection({
@@ -585,14 +667,19 @@
         // Unlock AudioContext synchronously before any await
         edgePlayer.unlock(settings.volume);
 
-        const { extracted } = await extractSelectionWithFallback({
+        const { extracted, clipboardPermissionDenied } = await extractSelectionWithFallback({
           allowClipboardFallback,
           clearNativeSelection: true
         });
 
         if (!extracted) {
           if (!silentIfEmpty) {
-            ui.showToast('请先在网页上选中要朗读的文本');
+            ui.showToast(
+              clipboardPermissionDenied
+                ? '当前页面需要剪贴板权限读取自定义选区，请在插件弹窗开启「剪贴板兼容」'
+                : '请先在网页上选中要朗读的文本',
+              clipboardPermissionDenied ? 4000 : undefined
+            );
           }
           return;
         }
@@ -614,6 +701,14 @@
 
         ui.hideSelectionButton();
 
+        const shouldCancelLlm =
+          state.status === 'loading' || isLlmStreaming || Boolean(activeLlmPort);
+        summaryRequestSeq += 1;
+        disconnectActiveLlmPort();
+        if (shouldCancelLlm && MSG.CANCEL_LLM) {
+          safeSendMessage({ type: MSG.CANCEL_LLM });
+        }
+
         state = {
           status: 'playing',
           mode: 'read',
@@ -627,7 +722,6 @@
           utteranceId: null
         };
 
-        summaryRequestSeq += 1;
         if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
         fallbackNoticeShown = false;
         refreshUIVoices();
@@ -683,7 +777,7 @@
       const isTranslate = task === 'translate';
       const actionNoun = isTranslate ? '翻译' : '提炼重点';
       let sourceText = '';
-      let pageTitle = (doc && doc.title) || '';
+      let pageTitle = scope === 'page' ? (doc && doc.title) || '' : '';
       let reqSeq = 0;
       let scopeLabel = '';
 
@@ -702,17 +796,25 @@
             return;
           }
         } else {
-          const { extracted, selection } = await extractSelectionWithFallback({
-            allowClipboardFallback,
-            clearNativeSelection: false
-          });
+          const { extracted, selection, clipboardPermissionDenied } =
+            await extractSelectionWithFallback({
+              allowClipboardFallback,
+              clearNativeSelection: false
+            });
           if (extracted && extracted.sentences && extracted.sentences.length > 0) {
             sourceText = extracted.sentences.map((s) => s.text).join('\n');
           } else if (selection && !selection.isCollapsed) {
             sourceText = normalizeSelectedText(selection.toString());
           }
           if (!sourceText) {
-            if (!silentIfEmpty) ui.showToast(`请先选中需要${actionNoun}的文本`);
+            if (!silentIfEmpty) {
+              ui.showToast(
+                clipboardPermissionDenied
+                  ? '当前页面需要剪贴板权限读取自定义选区，请在插件弹窗开启「剪贴板兼容」'
+                  : `请先选中需要${actionNoun}的文本`,
+                clipboardPermissionDenied ? 4000 : undefined
+              );
+            }
             return;
           }
         }
@@ -726,6 +828,10 @@
 
         state.status = 'loading';
         state.utteranceId = null;
+        state.sentences = [];
+        state.segments = [];
+        state.currentIndex = 0;
+        state.finished = false;
 
         refreshUIVoices();
         if (!voicesLoaded) {
@@ -774,212 +880,406 @@
             .replace(/\n{2,}/g, '\n')
             .trim();
 
-        await new Promise((resolve) => {
-          let settled = false;
-          const finishPort = () => {
-            if (settled) return;
-            settled = true;
-            resolve();
-          };
-
-          let port;
-          try {
-            port = chromeApi.runtime.connect({ name: 'cr-llm-stream' });
-          } catch {
-            finishPort();
-            return;
+        const splitTextForTranslateRelay = (text, maxChunkChars = 2400) => {
+          const trimmed = String(text || '').trim();
+          if (trimmed.length <= maxChunkChars) return [trimmed];
+          const paras = trimmed.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+          const result = [];
+          let buf = '';
+          for (const para of paras) {
+            if (buf && buf.length + 1 + para.length > maxChunkChars) {
+              result.push(buf);
+              buf = '';
+            }
+            if (para.length > maxChunkChars) {
+              if (buf) {
+                result.push(buf);
+                buf = '';
+              }
+              let rest = para;
+              while (rest.length > maxChunkChars) {
+                let cut = rest.lastIndexOf(' ', maxChunkChars);
+                if (cut < Math.floor(maxChunkChars * 0.5)) cut = maxChunkChars;
+                result.push(rest.slice(0, cut).trim());
+                rest = rest.slice(cut).trim();
+              }
+              if (rest) buf = rest;
+            } else {
+              buf = buf ? `${buf}\n${para}` : para;
+            }
           }
+          if (buf) result.push(buf);
+          return result.length > 0 ? result : [trimmed];
+        };
 
-          activeLlmPort = port;
-          isLlmStreaming = true;
-          awaitingStreamMore = false;
-          let rawStreamText = '';
-          let emittedCount = 0;
-          let cardOpened = false;
+        const prefetchUpcomingStreamSentences = () => {
+          const activeEngine = resolveActiveEngine();
+          if (activeEngine !== 'edge-direct' || state.status !== 'playing') return;
+          const edgeOpts = {
+            engine: activeEngine,
+            voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
+            rate: settings.rate,
+            pitch: settings.pitch,
+            volume: settings.volume
+          };
+          const next1 = state.sentences[state.currentIndex + 1];
+          const next2 = state.sentences[state.currentIndex + 2];
+          const next1Text = next1 ? sanitizeForTts(next1.text) : '';
+          const next2Text = next2 ? sanitizeForTts(next2.text) : '';
+          if (next1Text.trim()) edgePlayer.prefetch(next1Text, edgeOpts);
+          if (next2Text.trim()) edgePlayer.prefetch(next2Text, edgeOpts);
+        };
 
-          const flushReadySentences = (isFinal, modelName = '') => {
-            if (reqSeq !== summaryRequestSeq) return;
-            const cleaned = cleanStreamSnippet(rawStreamText);
-            if (!cleaned) return;
-            const allSentences = splitSummaryToSentences(cleaned);
-            if (allSentences.length === 0) return;
+        const chunks =
+          isTranslate && sourceText.length > 2600
+            ? splitTextForTranslateRelay(sourceText, 2400)
+            : [sourceText];
 
-            const endsWithStrongStop = /[。！？；!?\n]$/.test(cleaned);
-            const ready = isFinal || endsWithStrongStop ? allSentences : allSentences.slice(0, -1);
-            const pendingSentence = !isFinal && !endsWithStrongStop ? allSentences[allSentences.length - 1] : null;
+        let cardOpened = false;
+        let previewCardShown = false;
+        let paraOffset = 0;
+        let lastModel = '';
+        let anyTruncated = false;
+        let streamAbortedOrErrored = false;
+        let streamConnectError = null;
+        let shouldFallbackToSingleMessage = false;
 
-            if (ready.length > emittedCount) {
-              const newlyReady = ready.slice(emittedCount);
-              if (!cardOpened) {
-                cardOpened = true;
-                state = {
-                  status: 'playing',
-                  mode: 'summary',
-                  finished: false,
-                  sentences: newlyReady.slice(),
-                  segments: [],
-                  skippedStats: null,
-                  initialSelectionCount: newlyReady.length,
-                  noMoreFollowing: true,
-                  currentIndex: 0,
-                  utteranceId: null
-                };
-                fallbackNoticeShown = false;
-                const titleText = modelName
-                  ? `AI ${scopeLabel} · ${modelName}`
-                  : `AI ${scopeLabel} · 生成中...`;
-                currentSummaryTitle = titleText;
-                if (typeof ui.showSummaryContent === 'function') {
+        isLlmStreaming = true;
+        awaitingStreamMore = false;
+
+        for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
+          if (reqSeq !== summaryRequestSeq || streamAbortedOrErrored) break;
+          const chunkText = chunks[chunkIdx];
+          const isLastChunk = chunkIdx === chunks.length - 1;
+
+          await new Promise((resolve) => {
+            let settled = false;
+            const finishPort = () => {
+              if (settled) return;
+              settled = true;
+              if (finishActiveLlmPort === finishPort) finishActiveLlmPort = null;
+              resolve();
+            };
+
+            let port;
+            try {
+              port = chromeApi.runtime.connect({ name: 'cr-llm-stream' });
+            } catch (err) {
+              streamAbortedOrErrored = true;
+              streamConnectError = err || new Error('Port connect failed');
+              finishPort();
+              return;
+            }
+
+            activeLlmPort = port;
+            finishActiveLlmPort = finishPort;
+            let rawStreamText = '';
+            let emittedCount = 0;
+            const emittedNorms = [];
+            const emittedNormSet = new Set();
+            let chunkMaxPara = paraOffset - 1;
+
+            const normSentence = (text) => String(text || '').replace(/\s+/g, '');
+
+            const flushReadySentences = (isFinal, modelName = '') => {
+              if (reqSeq !== summaryRequestSeq) return;
+              const cleaned = cleanStreamSnippet(rawStreamText);
+              if (!cleaned) return;
+              const allSentences = splitSummaryToSentences(cleaned).map((s) => ({
+                ...s,
+                paraIndex: (typeof s.paraIndex === 'number' ? s.paraIndex : 0) + paraOffset
+              }));
+              if (allSentences.length === 0) return;
+
+              const endsWithStrongStop = /[。！？；!?\n]$/.test(cleaned);
+              const ready = isFinal || endsWithStrongStop ? allSentences : allSentences.slice(0, -1);
+              const pendingSentence =
+                !isFinal && !endsWithStrongStop ? allSentences[allSentences.length - 1] : null;
+
+              let newlyReady = [];
+              if (ready.length > 0) {
+                let prefixMatches = ready.length >= emittedNorms.length;
+                if (prefixMatches) {
+                  for (let i = 0; i < emittedNorms.length; i += 1) {
+                    if (normSentence(ready[i].text) !== emittedNorms[i]) {
+                      prefixMatches = false;
+                      break;
+                    }
+                  }
+                }
+                if (prefixMatches) {
+                  if (ready.length > emittedNorms.length) {
+                    newlyReady = ready.slice(emittedNorms.length);
+                  }
+                } else {
+                  const lastNorm = emittedNorms[emittedNorms.length - 1];
+                  let anchorIdx = -1;
+                  for (let i = ready.length - 1; i >= 0; i -= 1) {
+                    const curNorm = normSentence(ready[i].text);
+                    if (curNorm === lastNorm) {
+                      anchorIdx = i;
+                      break;
+                    }
+                  }
+                  if (anchorIdx === -1) {
+                    for (let i = ready.length - 1; i >= 0; i -= 1) {
+                      if (emittedNormSet.has(normSentence(ready[i].text))) {
+                        anchorIdx = i;
+                        break;
+                      }
+                    }
+                  }
+                  newlyReady = ready
+                    .slice(anchorIdx + 1)
+                    .filter((s) => {
+                      const k = normSentence(s.text);
+                      return k && !emittedNormSet.has(k);
+                    });
+                }
+              }
+
+              if (newlyReady.length > 0) {
+                for (const s of newlyReady) {
+                  if (s.paraIndex > chunkMaxPara) chunkMaxPara = s.paraIndex;
+                  const k = normSentence(s.text);
+                  emittedNorms.push(k);
+                  emittedNormSet.add(k);
+                }
+                emittedCount += newlyReady.length;
+                if (!cardOpened) {
+                  cardOpened = true;
+                  state = {
+                    status: 'playing',
+                    mode: 'summary',
+                    finished: false,
+                    sentences: newlyReady.slice(),
+                    segments: [],
+                    skippedStats: null,
+                    initialSelectionCount: newlyReady.length,
+                    noMoreFollowing: true,
+                    currentIndex: 0,
+                    utteranceId: null
+                  };
+                  fallbackNoticeShown = false;
+                  const titleText = modelName
+                    ? `AI ${scopeLabel} · ${modelName}`
+                    : `AI ${scopeLabel} · 生成中...`;
+                  currentSummaryTitle = titleText;
+                  if (typeof ui.showSummaryContent === 'function') {
+                    ui.showSummaryContent({
+                      title: titleText,
+                      sentences: newlyReady,
+                      activeIndex: 0
+                    });
+                  }
+                  saveSummarySnapshot();
+                  speakCurrentSentence({ forceScroll: false });
+                } else {
+                  const prevLen = state.sentences.length;
+                  state.sentences.push(...newlyReady);
+                  state.initialSelectionCount = state.sentences.length;
+                  if (typeof ui.appendSummarySentences === 'function') {
+                    ui.appendSummarySentences(newlyReady, prevLen);
+                  }
+                  ui.updatePlaybackState({
+                    isPlaying: state.status === 'playing',
+                    currentIndex: state.currentIndex,
+                    total: state.sentences.length,
+                    skippedStats: state.skippedStats
+                  });
+                  if (awaitingStreamMore) {
+                    awaitingStreamMore = false;
+                    if (state.status === 'playing') {
+                      speakCurrentSentence({ forceScroll: false });
+                    }
+                  } else {
+                    prefetchUpcomingStreamSentences();
+                  }
+                }
+              } else if (!cardOpened && pendingSentence) {
+                if (typeof ui.showSummaryContent === 'function' && !previewCardShown) {
+                  previewCardShown = true;
                   ui.showSummaryContent({
-                    title: titleText,
-                    sentences: newlyReady,
+                    title: `AI ${scopeLabel} · 生成中...`,
+                    sentences: [],
                     activeIndex: 0
                   });
                 }
-                saveSummarySnapshot();
-                emittedCount = ready.length;
-                speakCurrentSentence({ forceScroll: false });
-              } else {
-                const prevLen = state.sentences.length;
-                state.sentences.push(...newlyReady);
-                state.initialSelectionCount = state.sentences.length;
-                if (typeof ui.appendSummarySentences === 'function') {
-                  ui.appendSummarySentences(newlyReady, prevLen);
+              }
+
+              if (typeof ui.updateSummaryStreamingPreview === 'function') {
+                ui.updateSummaryStreamingPreview(pendingSentence ? pendingSentence.text : '');
+              }
+            };
+
+            port.onMessage.addListener((msg) => {
+              if (!msg || reqSeq !== summaryRequestSeq) return;
+              if (msg.type === 'thinking') {
+                if (!cardOpened && !previewCardShown && typeof ui.showSummaryLoading === 'function') {
+                  ui.showSummaryLoading(`AI 正在深度思考${scopeLabel}...`);
                 }
-                ui.updatePlaybackState({
-                  isPlaying: state.status === 'playing',
-                  currentIndex: state.currentIndex,
-                  total: state.sentences.length,
-                  skippedStats: state.skippedStats
-                });
-                emittedCount = ready.length;
-                if (awaitingStreamMore) {
+              } else if (msg.type === 'delta' && typeof msg.delta === 'string') {
+                rawStreamText += msg.delta;
+                flushReadySentences(false);
+              } else if (msg.type === 'done') {
+                if (activeLlmPort === port) activeLlmPort = null;
+                try {
+                  port.disconnect();
+                } catch {
+                  // ignore
+                }
+                if (msg.model) lastModel = msg.model;
+                if (msg.truncated) anyTruncated = true;
+                const finalText = msg.translation || msg.summary || rawStreamText;
+                if (finalText) rawStreamText = finalText;
+                flushReadySentences(true, isLastChunk ? lastModel : '');
+                if (typeof ui.updateSummaryStreamingPreview === 'function') {
+                  ui.updateSummaryStreamingPreview('');
+                }
+                if (emittedCount > 0) {
+                  paraOffset = Math.max(paraOffset, chunkMaxPara + 1);
+                }
+                finishPort();
+              } else if (msg.type === 'error') {
+                streamAbortedOrErrored = true;
+                isLlmStreaming = false;
+                if (activeLlmPort === port) activeLlmPort = null;
+                try {
+                  port.disconnect();
+                } catch {
+                  // ignore
+                }
+                if (!cardOpened) {
                   awaitingStreamMore = false;
-                  if (state.status === 'playing') {
-                    speakCurrentSentence({ forceScroll: false });
+                  state.status = 'idle';
+                  if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+                  ui.hidePlayer();
+                } else {
+                  if (typeof ui.updateSummaryStreamingPreview === 'function') {
+                    ui.updateSummaryStreamingPreview('');
+                  }
+                  currentSummaryTitle = `AI ${scopeLabel} · 已中断`;
+                  if (typeof ui.updateSummaryTitle === 'function') {
+                    ui.updateSummaryTitle(currentSummaryTitle);
+                  }
+                  if (awaitingStreamMore) {
+                    awaitingStreamMore = false;
+                    finishReading();
                   }
                 }
-              }
-            } else if (!cardOpened && pendingSentence) {
-              // Show live typewriter preview right away before first sentence finishes
-              if (typeof ui.showSummaryContent === 'function' && !previewCardShown) {
-                previewCardShown = true;
-                ui.showSummaryContent({
-                  title: `AI ${scopeLabel} · 生成中...`,
-                  sentences: [],
-                  activeIndex: 0
-                });
-              }
-            }
-
-            if (typeof ui.updateSummaryStreamingPreview === 'function') {
-              ui.updateSummaryStreamingPreview(pendingSentence ? pendingSentence.text : '');
-            }
-          };
-
-          let previewCardShown = false;
-
-          port.onMessage.addListener((msg) => {
-            if (!msg || reqSeq !== summaryRequestSeq) return;
-            if (msg.type === 'thinking') {
-              if (!cardOpened && !previewCardShown && typeof ui.showSummaryLoading === 'function') {
-                ui.showSummaryLoading(`AI 正在深度思考${scopeLabel}...`);
-              }
-            } else if (msg.type === 'delta' && typeof msg.delta === 'string') {
-              rawStreamText += msg.delta;
-              flushReadySentences(false);
-            } else if (msg.type === 'done') {
-              isLlmStreaming = false;
-              if (activeLlmPort === port) activeLlmPort = null;
-              try {
-                port.disconnect();
-              } catch {
-                // ignore
-              }
-              const finalText = msg.translation || msg.summary || rawStreamText;
-              if (finalText) rawStreamText = finalText;
-              flushReadySentences(true, msg.model || '');
-              if (typeof ui.updateSummaryStreamingPreview === 'function') {
-                ui.updateSummaryStreamingPreview('');
-              }
-
-              if (!cardOpened) {
-                state.status = 'idle';
-                if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-                ui.hidePlayer();
-                ui.showToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
+                ui.showToast(
+                  msg.error || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
+                  4000
+                );
                 finishPort();
-                return;
               }
-              const modelSuffix = msg.model ? ` · ${msg.model}` : '';
-              currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
-              if (typeof ui.updateSummaryTitle === 'function') {
-                ui.updateSummaryTitle(currentSummaryTitle);
-              }
-              saveSummarySnapshot();
-              if (msg.truncated) {
-                ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
-              }
-              if (awaitingStreamMore) {
-                awaitingStreamMore = false;
-                finishReading();
+            });
+
+            port.onDisconnect.addListener(() => {
+              if (activeLlmPort === port) activeLlmPort = null;
+              if (!settled && reqSeq === summaryRequestSeq) {
+                streamAbortedOrErrored = true;
+                isLlmStreaming = false;
+                if (!cardOpened) {
+                  state.status = 'idle';
+                  if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+                  ui.hidePlayer();
+                  ui.showToast('扩展后台连接已断开，请刷新页面后重试', 3600);
+                } else {
+                  if (typeof ui.updateSummaryStreamingPreview === 'function') {
+                    ui.updateSummaryStreamingPreview('');
+                  }
+                  currentSummaryTitle = `AI ${scopeLabel} · 已中断`;
+                  if (typeof ui.updateSummaryTitle === 'function') {
+                    ui.updateSummaryTitle(currentSummaryTitle);
+                  }
+                  if (awaitingStreamMore) {
+                    awaitingStreamMore = false;
+                    finishReading();
+                  }
+                  ui.showToast('扩展后台连接已断开，内容可能不完整', 3600);
+                }
               }
               finishPort();
-            } else if (msg.type === 'error') {
-              isLlmStreaming = false;
-              awaitingStreamMore = false;
-              if (activeLlmPort === port) activeLlmPort = null;
-              try {
-                port.disconnect();
-              } catch {
-                // ignore
-              }
+            });
+
+            try {
+              port.postMessage({
+                task: isTranslate ? 'translate' : 'summary',
+                text: chunkText,
+                title: chunkIdx === 0 ? pageTitle : '',
+                scope
+              });
+            } catch (err) {
+              streamAbortedOrErrored = true;
+              streamConnectError = err || new Error('Port postMessage failed');
+              disconnectActiveLlmPort();
+              finishPort();
+            }
+          });
+        }
+
+        if (reqSeq !== summaryRequestSeq) return;
+        isLlmStreaming = false;
+        if (streamAbortedOrErrored) {
+          if (streamConnectError) {
+            const rawMsg = (streamConnectError && streamConnectError.message) || '';
+            const isContextInvalidated = /Extension context invalidated/i.test(rawMsg);
+            if (!cardOpened && !isContextInvalidated) {
+              shouldFallbackToSingleMessage = true;
+            } else {
               if (!cardOpened) {
+                awaitingStreamMore = false;
                 state.status = 'idle';
                 if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
                 ui.hidePlayer();
               } else {
-                finishReading();
+                if (typeof ui.updateSummaryStreamingPreview === 'function') {
+                  ui.updateSummaryStreamingPreview('');
+                }
+                currentSummaryTitle = `AI ${scopeLabel} · 已中断`;
+                if (typeof ui.updateSummaryTitle === 'function') {
+                  ui.updateSummaryTitle(currentSummaryTitle);
+                }
+                if (awaitingStreamMore) {
+                  awaitingStreamMore = false;
+                  finishReading();
+                }
               }
-              ui.showToast(
-                msg.error || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
-                4000
-              );
-              finishPort();
+              const friendlyMsg = isContextInvalidated
+                ? '扩展已更新或重载，请刷新当前页面后重试'
+                : '扩展后台连接异常，请刷新页面后重试';
+              ui.showToast(friendlyMsg, 4000);
+              return;
             }
-          });
-
-          port.onDisconnect.addListener(() => {
-            const wasStreaming = isLlmStreaming;
-            isLlmStreaming = false;
-            if (activeLlmPort === port) activeLlmPort = null;
-            if (wasStreaming && reqSeq === summaryRequestSeq && !settled) {
-              if (!cardOpened) {
-                state.status = 'idle';
-                if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-                ui.hidePlayer();
-                ui.showToast('扩展后台连接已断开，请刷新页面后重试', 3600);
-              } else if (awaitingStreamMore) {
-                awaitingStreamMore = false;
-                finishReading();
-              }
-            }
-            finishPort();
-          });
-
-          try {
-            port.postMessage({
-              task: isTranslate ? 'translate' : 'summary',
-              text: sourceText,
-              title: pageTitle,
-              scope
-            });
-          } catch {
-            disconnectActiveLlmPort();
-            finishPort();
+          } else {
+            return;
           }
-        });
-        return;
+        }
+
+        if (!shouldFallbackToSingleMessage) {
+          if (!cardOpened) {
+            state.status = 'idle';
+            if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+            ui.hidePlayer();
+            ui.showToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
+            return;
+          }
+          const modelSuffix = lastModel ? ` · ${lastModel}` : '';
+          currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
+          if (typeof ui.updateSummaryTitle === 'function') {
+            ui.updateSummaryTitle(currentSummaryTitle);
+          }
+          saveSummarySnapshot();
+          if (anyTruncated) {
+            ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
+          }
+          if (awaitingStreamMore) {
+            awaitingStreamMore = false;
+            finishReading();
+          }
+          return;
+        }
       }
 
       const resp = await new Promise((resolve) => {
@@ -1126,24 +1426,42 @@
       });
     }
 
-    function tryAppendFollowingContent() {
-      if (!settings.continueReading || state.sentences.length === 0 || state.noMoreFollowing) {
+    function tryAppendFollowingContent({ force = false } = {}) {
+      if (!settings.continueReading || state.sentences.length === 0) {
+        return false;
+      }
+      if (state.noMoreFollowing && !force) {
         return false;
       }
 
       const lastIdx = state.sentences.length - 1;
-      const lastSentence = state.sentences[lastIdx];
-      const lastRanges = getLiveRangesForSentence(
-        lastSentence,
-        lastSentence.globalStart,
-        lastSentence.globalEnd,
-        lastIdx
-      );
+      const minAnchorIdx = Math.max(0, lastIdx - 4);
+      let anchorIdx = -1;
+      let lastRanges = null;
+      for (let idx = lastIdx; idx >= minAnchorIdx; idx -= 1) {
+        const candidate = state.sentences[idx];
+        if (force) {
+          relocateFailedAtCache.delete(candidate);
+        }
+        const ranges = getLiveRangesForSentence(
+          candidate,
+          candidate.globalStart,
+          candidate.globalEnd,
+          idx
+        );
+        if (ranges && ranges.length > 0) {
+          anchorIdx = idx;
+          lastRanges = ranges;
+          break;
+        }
+      }
+
       if (!lastRanges || lastRanges.length === 0) {
         state.noMoreFollowing = true;
         return false;
       }
 
+      const lastSentence = state.sentences[lastIdx];
       const endRange = lastRanges[lastRanges.length - 1];
       const lastSeg = state.segments[state.segments.length - 1];
       const nextBaseOffset = Math.max(
@@ -1162,17 +1480,30 @@
         return false;
       }
 
-      // Avoid duplicating the trailing sentence if endRange landed slightly short
-      const lastNorm = lastSentence.text.replace(/\s+/g, '');
-      const filtered = more.sentences.filter((s, idx) => {
-        if (idx === 0 && s.text.replace(/\s+/g, '') === lastNorm) return false;
-        return true;
-      });
+      // Avoid duplicating trailing sentences if endRange landed slightly short
+      // or when anchoring on an earlier live sentence (e.g. detached/virtualized tail).
+      const tailNorms = new Set();
+      for (let idx = anchorIdx; idx <= lastIdx; idx += 1) {
+        const norm = state.sentences[idx].text.replace(/\s+/g, '');
+        if (norm) tailNorms.add(norm);
+      }
+      let skipLeading = 0;
+      const maxLeadingSkip = Math.min(more.sentences.length, lastIdx - anchorIdx + 1);
+      while (skipLeading < maxLeadingSkip) {
+        const norm = more.sentences[skipLeading].text.replace(/\s+/g, '');
+        if (tailNorms.has(norm)) {
+          skipLeading += 1;
+        } else {
+          break;
+        }
+      }
+      const filtered = skipLeading > 0 ? more.sentences.slice(skipLeading) : more.sentences;
       if (filtered.length === 0) {
         state.noMoreFollowing = true;
         return false;
       }
 
+      state.noMoreFollowing = false;
       state.sentences.push(...filtered);
       if (more.segments && more.segments.length > 0) {
         state.segments.push(...more.segments);
@@ -1195,7 +1526,7 @@
     function advanceToNextSentence() {
       state.currentIndex += 1;
       if (state.currentIndex >= state.sentences.length && settings.continueReading && state.mode !== 'summary') {
-        tryAppendFollowingContent();
+        tryAppendFollowingContent({ force: true });
       }
       if (state.currentIndex < state.sentences.length) {
         speakCurrentSentence({ forceScroll: false });
@@ -1214,68 +1545,96 @@
     }
 
     function speakWithEdgeEngine(engine, sentence, utteranceId) {
+      const startEdgeSpeak = () => {
+        if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+
+        const edgeOpts = {
+          engine,
+          voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
+          rate: settings.rate,
+          pitch: settings.pitch,
+          volume: settings.volume
+        };
+
+        const speakText = sanitizeForTts(sentence.text);
+        edgePlayer.speak(speakText, edgeOpts, {
+          onWord: (charIndex, length) => {
+            if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+            directEdgeConsecutiveFailures = 0;
+            highlightWordAt(sentence, charIndex, length);
+          },
+          onEnd: () => {
+            if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+            directEdgeConsecutiveFailures = 0;
+            advanceToNextSentence();
+          },
+          onError: (err) => {
+            if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+
+            const baseErrTag = (err && err.code) || (err && err.message) || 'unknown';
+            const errTag =
+              err && err.closeCode ? `${baseErrTag} closeCode=${err.closeCode}` : baseErrTag;
+
+            if (!(err && err.offline === false)) {
+              directEdgeConsecutiveFailures += 1;
+              const backoffMult =
+                directEdgeConsecutiveFailures <= 1 ? 1 : directEdgeConsecutiveFailures === 2 ? 4 : 20;
+              directEdgeOfflineUntil = now() + edgeOfflineCooldownMs * backoffMult;
+            }
+
+            if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+              console.debug('[ChromeReader]', `TTS fallback (${engine} -> system):`, errTag);
+            }
+
+            if (!fallbackNoticeShown) {
+              fallbackNoticeShown = true;
+              let reason;
+              if (err && err.code === 'AUTOPLAY_BLOCKED') {
+                reason = '浏览器拦截了音频自动播放，已回退系统语音（请点击页面后重试）';
+              } else if (err && err.offline === false) {
+                reason = `Edge 语音出错，已回退系统语音：${(err && err.message) || ''}`;
+              } else {
+                reason = 'Edge 直连服务暂不可用，已临时回退系统语音';
+              }
+              ui.showToast(reason, 3600);
+            }
+            speakViaSystemTts(sentence, utteranceId);
+          }
+        });
+
+        const next1 = state.sentences[state.currentIndex + 1];
+        const next2 = state.sentences[state.currentIndex + 2];
+        const next1Text = next1 ? sanitizeForTts(next1.text) : '';
+        const next2Text = next2 ? sanitizeForTts(next2.text) : '';
+        if (next1Text.trim()) edgePlayer.prefetch(next1Text, edgeOpts);
+        if (next2Text.trim()) edgePlayer.prefetch(next2Text, edgeOpts);
+      };
+
       if (MSG.CLAIM_SESSION) {
+        if (!edgeSessionConfirmed) {
+          let started = false;
+          let timerId = null;
+          const proceed = (confirmed) => {
+            if (started) return;
+            started = true;
+            if (timerId !== null) {
+              cancelTimeout(timerId);
+              timerId = null;
+            }
+            if (confirmed) edgeSessionConfirmed = true;
+            startEdgeSpeak();
+          };
+          timerId = scheduleTimeout(() => proceed(false), edgeClaimTimeoutMs);
+          safeSendMessage({ type: MSG.CLAIM_SESSION, engine, utteranceId }, (resp) => {
+            proceed(Boolean(resp && resp.ok));
+          });
+          return;
+        }
         safeSendMessage({ type: MSG.CLAIM_SESSION, engine, utteranceId });
       } else {
         safeSendMessage({ type: MSG.STOP_SPEAK });
       }
-
-      const edgeOpts = {
-        engine,
-        voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
-        rate: settings.rate,
-        pitch: settings.pitch,
-        volume: settings.volume
-      };
-
-      const speakText = sanitizeForTts(sentence.text);
-      edgePlayer.speak(speakText, edgeOpts, {
-        onWord: (charIndex, length) => {
-          if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
-          directEdgeConsecutiveFailures = 0;
-          highlightWordAt(sentence, charIndex, length);
-        },
-        onEnd: () => {
-          if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
-          directEdgeConsecutiveFailures = 0;
-          advanceToNextSentence();
-        },
-        onError: (err) => {
-          if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
-
-          const baseErrTag = (err && err.code) || (err && err.message) || 'unknown';
-          const errTag =
-            err && err.closeCode ? `${baseErrTag} closeCode=${err.closeCode}` : baseErrTag;
-
-          if (!(err && err.offline === false)) {
-            directEdgeConsecutiveFailures += 1;
-            const backoffMult =
-              directEdgeConsecutiveFailures <= 1 ? 1 : directEdgeConsecutiveFailures === 2 ? 4 : 20;
-            directEdgeOfflineUntil = now() + edgeOfflineCooldownMs * backoffMult;
-          }
-
-          if (typeof console !== 'undefined' && typeof console.debug === 'function') {
-            console.debug('[ChromeReader]', `TTS fallback (${engine} -> system):`, errTag);
-          }
-
-          if (!fallbackNoticeShown) {
-            fallbackNoticeShown = true;
-            const reason =
-              err && err.offline === false
-                ? `Edge 语音出错，已回退系统语音：${(err && err.message) || ''}`
-                : 'Edge 直连服务暂不可用，已临时回退系统语音';
-            ui.showToast(reason, 3600);
-          }
-          speakViaSystemTts(sentence, utteranceId);
-        }
-      });
-
-      const next1 = state.sentences[state.currentIndex + 1];
-      const next2 = state.sentences[state.currentIndex + 2];
-      const next1Text = next1 ? sanitizeForTts(next1.text) : '';
-      const next2Text = next2 ? sanitizeForTts(next2.text) : '';
-      if (next1Text.trim()) edgePlayer.prefetch(next1Text, edgeOpts);
-      if (next2Text.trim()) edgePlayer.prefetch(next2Text, edgeOpts);
+      startEdgeSpeak();
     }
 
     function speakCurrentSentence({ forceScroll = false } = {}) {
@@ -1298,6 +1657,9 @@
           ui.updateSummaryActiveSentence(state.currentIndex);
         }
       } else {
+        if (typeof highlighter.startWatchingUserScroll === 'function') {
+          highlighter.startWatchingUserScroll();
+        }
         const sentenceRanges = getLiveRangesForSentence(
           sentence,
           sentence.globalStart,
@@ -1306,9 +1668,12 @@
         );
         highlighter.highlightSentence(sentenceRanges, { scroll: true, forceScroll });
 
-        // Proactively append following body text when approaching the end so prefetching is seamless
+        // Proactively append following body text when approaching the end so prefetching is seamless.
+        // Force a fresh DOM check on the last sentence so virtualized/lazy-rendered docs (e.g. Feishu) can mount new blocks.
         if (settings.continueReading && state.currentIndex >= state.sentences.length - 2) {
-          tryAppendFollowingContent();
+          tryAppendFollowingContent({
+            force: state.currentIndex >= state.sentences.length - 1
+          });
         }
       }
 
@@ -1332,6 +1697,7 @@
       if (state.status === 'playing') {
         state.status = 'paused';
         state.utteranceId = null;
+        awaitingStreamMore = false;
         edgePlayer.stop();
         safeSendMessage({ type: MSG.STOP_SPEAK });
         ui.updatePlaybackState({
@@ -1350,7 +1716,7 @@
     }
 
     function replayFromIndex(targetIndex) {
-      if (state.sentences.length === 0) return;
+      if (state.status === 'loading' || state.sentences.length === 0) return;
       const clamped = Math.max(0, Math.min(state.sentences.length - 1, targetIndex));
       state.finished = false;
       state.currentIndex = clamped;
@@ -1362,6 +1728,14 @@
     function jumpSentence(delta) {
       if (state.status === 'idle' || state.status === 'loading' || state.sentences.length === 0) return;
       state.finished = false;
+      if (
+        delta > 0 &&
+        state.currentIndex + delta >= state.sentences.length &&
+        settings.continueReading &&
+        state.mode !== 'summary'
+      ) {
+        tryAppendFollowingContent({ force: true });
+      }
       const nextIdx = Math.max(0, Math.min(state.sentences.length - 1, state.currentIndex + delta));
       state.currentIndex = nextIdx;
       if (state.status === 'playing') {
@@ -1432,6 +1806,7 @@
       if (state.sentences.length > 0) {
         state.currentIndex = Math.min(state.currentIndex, state.sentences.length - 1);
       }
+      saveSummarySnapshot();
       edgePlayer.stop();
       if (typeof edgePlayer.clearPrefetchCache === 'function') {
         edgePlayer.clearPrefetchCache();
@@ -1440,6 +1815,9 @@
         edgePlayer.suspend();
       }
       highlighter.clear();
+      if (state.mode === 'summary' && typeof ui.updateSummaryActiveSentence === 'function') {
+        ui.updateSummaryActiveSentence(-1);
+      }
       ui.updatePlaybackState({
         isPlaying: false,
         currentIndex: state.currentIndex,
@@ -1490,6 +1868,7 @@
 
     // Selection floating button & context menu visibility handling
     let selectionTimer = null;
+    let selectionMenuSyncTimer = null;
     let lastReportedSelectionState = false;
 
     function hasValidSelection() {
@@ -1515,25 +1894,40 @@
       }
 
       // 3. Rich doc editor custom selection (e.g. Feishu Docs / Notion)
-      const customEls = findCustomSelectedElements();
-      if (customEls.length > 0) {
-        const customText = customEls.map((el) => getElementText(el)).join(' ');
-        if (normalizeSelectedText(customText).length > 0) {
+      if (isRichDocSite()) {
+        const customEls = findCustomSelectedElements();
+        if (customEls.length > 0) {
+          const customText = customEls.map((el) => getElementText(el)).join(' ');
+          if (normalizeSelectedText(customText).length > 0) {
+            return true;
+          }
+        } else if (findCustomSelectionOverlayRect()) {
           return true;
         }
-      } else if (isRichDocSite() && findCustomSelectionOverlayRect()) {
-        return true;
       }
 
       return false;
     }
 
-    function syncSelectionContextMenu({ force = false } = {}) {
+    function syncSelectionContextMenu({ force = false, forceIfSelected = false } = {}) {
+      if (selectionMenuSyncTimer) {
+        cancelTimeout(selectionMenuSyncTimer);
+        selectionMenuSyncTimer = null;
+      }
       const hasSelection = hasValidSelection();
-      if (!force && hasSelection === lastReportedSelectionState) return hasSelection;
+      const shouldForce = force || (forceIfSelected && hasSelection);
+      if (!shouldForce && hasSelection === lastReportedSelectionState) return hasSelection;
       lastReportedSelectionState = hasSelection;
       safeSendMessage({ type: MSG.UPDATE_SELECTION_STATE, hasSelection });
       return hasSelection;
+    }
+
+    function scheduleSelectionMenuSync(delayMs = 160) {
+      if (selectionMenuSyncTimer) cancelTimeout(selectionMenuSyncTimer);
+      selectionMenuSyncTimer = scheduleTimeout(() => {
+        selectionMenuSyncTimer = null;
+        syncSelectionContextMenu();
+      }, delayMs);
     }
 
     function checkSelectionButton() {
@@ -1565,13 +1959,22 @@
         sel && !sel.isCollapsed && sel.rangeCount > 0 ? normalizeSelectedText(sel.toString()) : '';
       if (rawSelText.length >= 2) {
         const range = sel.getRangeAt(sel.rangeCount - 1);
+        if (
+          isExcludedSelectionTarget(sel.anchorNode) ||
+          isExcludedSelectionTarget(sel.focusNode) ||
+          isExcludedSelectionTarget(range && range.commonAncestorContainer)
+        ) {
+          ui.hideSelectionButton();
+          return;
+        }
         const rects = range.getClientRects();
         const lastRect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
         if (lastRect && (lastRect.width > 0 || lastRect.height > 0)) {
           const nonWsLen = rawSelText.replace(/\s+/g, '').length;
           ui.showSelectionButton(lastRect.right + 8, lastRect.bottom + 8, {
             showSummary: nonWsLen >= 20,
-            showTranslate: hasForeignText(rawSelText)
+            showTranslate: hasForeignText(rawSelText),
+            anchorTop: lastRect.top
           });
           return;
         }
@@ -1591,7 +1994,8 @@
         const customTextLen = customText.replace(/\s+/g, '').length;
         ui.showSelectionButton(customRect.right + 8, customRect.bottom + 8, {
           showSummary: customEls.length === 0 ? true : customTextLen >= 20,
-          showTranslate: customEls.length === 0 ? true : hasForeignText(customText)
+          showTranslate: customEls.length === 0 ? true : hasForeignText(customText),
+          anchorTop: customRect.top
         });
         return;
       }
@@ -1613,7 +2017,7 @@
     );
 
     doc.addEventListener('selectionchange', () => {
-      syncSelectionContextMenu();
+      scheduleSelectionMenuSync(160);
       if (!settings.showSelectionButton) return;
       if (selectionTimer) cancelTimeout(selectionTimer);
       selectionTimer = scheduleTimeout(checkSelectionButton, 180);
@@ -1622,7 +2026,7 @@
     win.addEventListener(
       'contextmenu',
       () => {
-        syncSelectionContextMenu();
+        syncSelectionContextMenu({ forceIfSelected: true });
       },
       true
     );
@@ -1630,7 +2034,7 @@
     win.addEventListener(
       'keyup',
       () => {
-        syncSelectionContextMenu();
+        scheduleSelectionMenuSync(160);
       },
       true
     );
@@ -1638,7 +2042,7 @@
     win.addEventListener(
       'focus',
       () => {
-        syncSelectionContextMenu();
+        scheduleSelectionMenuSync(160);
       },
       true
     );
@@ -1656,9 +2060,29 @@
     );
 
     win.addEventListener(
+      'scroll',
+      () => {
+        ui.hideSelectionButton();
+      },
+      { capture: true, passive: true }
+    );
+
+    win.addEventListener(
       'keydown',
       (e) => {
-        if (e.key === 'Escape' && state.status !== 'idle') {
+        if (e.key !== 'Escape') return;
+        if (typeof ui.isPopoverOpen === 'function' && ui.isPopoverOpen()) {
+          if (typeof ui.closePopover === 'function') ui.closePopover();
+          return;
+        }
+        if (state.status === 'idle' || state.finished) return;
+        const activeEl = doc && doc.activeElement;
+        const inReaderHost = Boolean(
+          activeEl &&
+            (activeEl.id === 'chrome-reader-host' ||
+              (typeof activeEl.closest === 'function' && activeEl.closest('#chrome-reader-host')))
+        );
+        if (state.status === 'playing' || state.status === 'loading' || inReaderHost) {
           stopReading();
         }
       },
@@ -1669,6 +2093,10 @@
       if (selectionTimer) {
         cancelTimeout(selectionTimer);
         selectionTimer = null;
+      }
+      if (selectionMenuSyncTimer) {
+        cancelTimeout(selectionMenuSyncTimer);
+        selectionMenuSyncTimer = null;
       }
       if (lastReportedSelectionState) {
         lastReportedSelectionState = false;
@@ -1809,6 +2237,7 @@
       getSettings: () => settings,
       isRichDocSite,
       isVisibleFormInput,
+      isExcludedSelectionTarget,
       findCustomSelectedElements,
       findCustomSelectionRect,
       tryCopySelectedTextFallback,

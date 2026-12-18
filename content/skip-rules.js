@@ -18,6 +18,51 @@
     'OPTION'
   ]);
 
+  const ALWAYS_SKIP_SELECTORS = [
+    '[role="status"]',
+    '[role="alert"]',
+    '[role="log"]',
+    '[role="progressbar"]',
+    '[role="tooltip"]',
+    '[role="toolbar"]',
+    '[role="menu"]',
+    '[role="menubar"]',
+    '[aria-live="polite"]',
+    '[aria-live="assertive"]',
+    '.sr-only',
+    '.visually-hidden',
+    '[class*="sr-only"]',
+    '[class*="visually-hidden"]',
+    '[class*="block-toolbar"]',
+    '[class*="floating-toolbar"]',
+    '[class*="action-bar"]',
+    '[class*="copy-btn"]',
+    '[class*="line-number"]',
+    '.cm-gutters',
+    '.CodeMirror-gutters',
+    '[class*="code-gutter"]',
+    '[class*="line-gutter"]',
+    '[class*="comment-badge"]',
+    '[class*="image-toolbar"]',
+    '[class*="image-action"]',
+    '[class*="image-search"]',
+    '[class*="preview-toolbar"]',
+    '[class*="search-result-count"]',
+    '[class*="search-count"]',
+    '[class*="match-count"]',
+    '[data-block-type="board"]',
+    '[data-block-type="mindnote"]',
+    '[data-block-type="file"]',
+    '[data-block-type="isv"]',
+    '[data-block-type="iframe"]',
+    '[data-block-type="divider"]',
+    '.docx-board-block',
+    '.docx-mindnote-block',
+    '.docx-file-block',
+    '.docx-isv-block',
+    '.docx-comment-badge'
+  ].join(',');
+
   const FORMULA_SELECTORS = [
     'math',
     '.katex',
@@ -32,7 +77,12 @@
     '.math-tex',
     '.mwe-math-element',
     '.mwe-math-fallback-image-inline',
-    '[data-mathml]'
+    '[data-mathml]',
+    '[data-block-type="equation"]',
+    '.docx-equation-block',
+    '.equation-block',
+    '.lark-formula',
+    '.notion-equation-block'
   ].join(',');
 
   const CODE_BLOCK_SELECTORS = [
@@ -46,6 +96,9 @@
     '[class*="code-block"]',
     '[class*="codeblock"]',
     '[data-testid*="code"]',
+    '[data-block-type="code"]',
+    '.docx-code-block',
+    '.notion-code-block',
     'kbd',
     'samp'
   ].join(',');
@@ -61,7 +114,15 @@
   const TABLE_SELECTORS = [
     'table',
     '[role="table"]',
-    '[role="grid"]'
+    '[role="grid"]',
+    '[data-block-type="table"]',
+    '[data-block-type="sheet"]',
+    '[data-block-type="bitable"]',
+    '.docx-table-block',
+    '.docx-sheet-block',
+    '.docx-bitable-block',
+    '.notion-table-block',
+    '.notion-collection_view-block'
   ].join(',');
 
   const CAPTION_SELECTORS = [
@@ -78,7 +139,12 @@
     '[class*="figcaption"]',
     '[class*="figure-caption"]',
     '[class*="image-caption"]',
-    '[class*="img-caption"]'
+    '[class*="img-caption"]',
+    '[data-block-type="image"]',
+    '.docx-image-block',
+    '.image-block',
+    '.notion-image-block',
+    '[class*="image-container"]'
   ].join(',');
 
   const INLINE_CODE_SYMBOL_RE = /[{}()[\]<>;=/*\\|&~^$@#]|::|->|=>|\n/;
@@ -99,8 +165,28 @@
     if (typeof globalScope.getComputedStyle === 'function') {
       try {
         const style = globalScope.getComputedStyle(el);
-        if (style && (style.display === 'none' || style.visibility === 'hidden')) {
-          return true;
+        if (style) {
+          if (style.display === 'none' || style.visibility === 'hidden') {
+            return true;
+          }
+          if (style.opacity !== undefined && style.opacity !== '' && parseFloat(style.opacity) === 0) {
+            return true;
+          }
+          if (
+            style.clip === 'rect(0px, 0px, 0px, 0px)' ||
+            style.clip === 'rect(0, 0, 0, 0)' ||
+            style.clipPath === 'inset(50%)' ||
+            style.clipPath === 'inset(100%)'
+          ) {
+            return true;
+          }
+          if (style.overflow === 'hidden') {
+            const w = parseFloat(style.width);
+            const h = parseFloat(style.height);
+            if (Number.isFinite(w) && Number.isFinite(h) && w <= 1 && h <= 1) {
+              return true;
+            }
+          }
         }
       } catch {
         // Ignore detached element errors
@@ -165,6 +251,10 @@
       if (matchesSelectorSafe(el, CITATION_SELECTORS)) {
         return 'citation';
       }
+    }
+
+    if (matchesSelectorSafe(el, ALWAYS_SKIP_SELECTORS)) {
+      return 'hidden';
     }
 
     return null;
