@@ -9,13 +9,10 @@
     "storage",
     "contextMenus",
     "clipboardRead",
-    "declarativeNetRequest",
-    "offscreen"
+    "declarativeNetRequest"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*",
-    "http://localhost/*",
-    "*://speech.platform.bing.com/*"
+    "<all_urls>"
   ],
   "declarative_net_request": {
     "rule_resources": [
@@ -52,6 +49,7 @@
         "content/splitter.js",
         "content/extractor.js",
         "content/highlighter.js",
+        "edge-direct.js",
         "content/edge-player.js",
         "content/ui.js",
         "content/main.js"

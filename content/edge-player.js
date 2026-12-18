@@ -106,47 +106,118 @@
       return `${options.engine || 'edge'}|${options.serverUrl || ''}|${options.voice || ''}|${options.rate || 1}|${options.pitch || 1}|${text}`;
     }
 
+    _getDirectClient() {
+      if (this._directClient) return this._directClient;
+      const mod = globalScope.ChromeReaderEdgeDirect;
+      if (mod && typeof mod.createDirectEdgeClient === 'function') {
+        this._directClient = mod.createDirectEdgeClient({ chromeApi: null });
+        return this._directClient;
+      }
+      return null;
+    }
+
+    _createDirectStreamPort(directClient) {
+      const msgListeners = [];
+      const discListeners = [];
+      let controller = null;
+      let closed = false;
+      const emit = (ev) => {
+        if (closed) return;
+        for (const fn of msgListeners) fn(ev);
+      };
+      return {
+        onMessage: { addListener: (fn) => msgListeners.push(fn) },
+        onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+        disconnect: () => {
+          if (closed) return;
+          closed = true;
+          if (controller) {
+            controller.abort();
+            controller = null;
+          }
+        },
+        postMessage: (req) => {
+          if (closed) return;
+          controller = new AbortController();
+          directClient
+            .synthesizeStream({
+              text: req.text,
+              voice: req.voice,
+              rate: req.rate,
+              pitch: req.pitch,
+              signal: controller.signal,
+              onEvent: emit
+            })
+            .catch((err) => {
+              if (!closed && (!err || err.name !== 'AbortError')) {
+                emit({
+                  type: 'error',
+                  offline: true,
+                  error: (err && err.message) || 'Direct WebSocket stream failed'
+                });
+              }
+            });
+        }
+      };
+    }
+
     _fetchSynthesis(text, options, extra = {}) {
       const key = this._cacheKey(text, options);
       if (this.prefetchCache.has(key)) {
         return this.prefetchCache.get(key);
       }
 
-      const promise = new Promise((resolve, reject) => {
-        try {
-          chrome.runtime.sendMessage(
-            {
-              type: MSG.EDGE_SYNTHESIZE,
-              engine: options.engine,
-              serverUrl: options.serverUrl,
+      const directClient = options.engine === 'edge-direct' ? this._getDirectClient() : null;
+      const promise = directClient
+        ? directClient
+            .synthesize({
               text,
               voice: options.voice,
               rate: options.rate,
-              pitch: options.pitch,
-              prefetch: Boolean(extra && extra.prefetch)
-            },
-            (resp) => {
-              if (chrome.runtime.lastError) {
-                reject({ offline: true, message: chrome.runtime.lastError.message });
-                return;
-              }
-              if (!resp || !resp.ok) {
-                reject({
-                  offline: Boolean(resp && resp.offline),
-                  message: (resp && resp.error) || 'Edge TTS 合成失败'
-                });
-                return;
-              }
-              resolve({
-                audioBase64: resp.audioBase64,
-                boundaries: resp.boundaries || []
-              });
+              pitch: options.pitch
+            })
+            .then((resp) => ({
+              audioBase64: resp.audioBase64,
+              boundaries: resp.boundaries || []
+            }))
+            .catch((err) => {
+              throw { offline: true, message: (err && err.message) || 'Edge direct synth failed' };
+            })
+        : new Promise((resolve, reject) => {
+            try {
+              chrome.runtime.sendMessage(
+                {
+                  type: MSG.EDGE_SYNTHESIZE,
+                  engine: options.engine,
+                  serverUrl: options.serverUrl,
+                  text,
+                  voice: options.voice,
+                  rate: options.rate,
+                  pitch: options.pitch,
+                  prefetch: Boolean(extra && extra.prefetch)
+                },
+                (resp) => {
+                  if (chrome.runtime.lastError) {
+                    reject({ offline: true, message: chrome.runtime.lastError.message });
+                    return;
+                  }
+                  if (!resp || !resp.ok) {
+                    reject({
+                      offline: Boolean(resp && resp.offline),
+                      message: (resp && resp.error) || 'Edge TTS 合成失败'
+                    });
+                    return;
+                  }
+                  resolve({
+                    audioBase64: resp.audioBase64,
+                    boundaries: resp.boundaries || []
+                  });
+                }
+              );
+            } catch (err) {
+              reject({ offline: true, message: err.message });
             }
-          );
-        } catch (err) {
-          reject({ offline: true, message: err.message });
-        }
-      });
+          });
 
       promise.catch(() => {
         this.prefetchCache.delete(key);
@@ -501,7 +572,10 @@
 
       let port;
       try {
-        port = chrome.runtime.connect({ name: 'cr-edge-stream' });
+        const directClient = options.engine === 'edge-direct' ? this._getDirectClient() : null;
+        port = directClient
+          ? this._createDirectStreamPort(directClient)
+          : chrome.runtime.connect({ name: 'cr-edge-stream' });
         this.currentPort = port;
       } catch (err) {
         this._clearSourceOpenTimer();
