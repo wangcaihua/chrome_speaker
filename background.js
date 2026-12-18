@@ -843,6 +843,43 @@
         return false;
       }
 
+      if (message.type === MSG.GET_ACTIVE_PLAYBACK_TAB) {
+        runAfterReady(() => {
+          if (typeof activeSession.tabId !== 'number') {
+            sendResponse({ ok: true, active: false });
+            return;
+          }
+          const tabId = activeSession.tabId;
+          const frameId = typeof activeSession.frameId === 'number' ? activeSession.frameId : 0;
+          const finishWithTitle = (title) => {
+            sendResponse({
+              ok: true,
+              active: true,
+              tabId,
+              frameId,
+              engine: activeSession.engine || 'edge-direct',
+              title: title || ''
+            });
+          };
+          if (chromeApi.tabs && typeof chromeApi.tabs.get === 'function') {
+            try {
+              chromeApi.tabs.get(tabId, (tab) => {
+                if (chromeApi.runtime && chromeApi.runtime.lastError) {
+                  finishWithTitle('');
+                  return;
+                }
+                finishWithTitle((tab && tab.title) || '');
+              });
+            } catch {
+              finishWithTitle('');
+            }
+          } else {
+            finishWithTitle('');
+          }
+        });
+        return true;
+      }
+
       if (message.type === MSG.TEST_LLM_CONNECTION) {
         Promise.all([readSyncSettings(), readApiKey()])
           .then(([syncCfg, storedApiKey]) =>

@@ -1422,3 +1422,41 @@ test('MV3 Port cr-llm-stream streams SSE deltas, reports truncated=true, and abo
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(abortSeen, true);
 });
+
+test('MSG.GET_ACTIVE_PLAYBACK_TAB reports idle or active playback tab with title', async () => {
+  const ctx = createMockChrome();
+  ctx.chromeMock.tabs.get = (tabId, cb) => cb({ id: tabId, title: '正在听的技术文章' });
+  const ctrl = background.createBackgroundController({ chrome: ctx.chromeMock });
+  await ctrl.ready;
+
+  const idleResp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.GET_ACTIVE_PLAYBACK_TAB });
+  assert.equal(idleResp.ok, true);
+  assert.equal(idleResp.active, false);
+
+  ctrl.claimActiveSession(77, { frameId: 0, utteranceId: 'u-77', engine: 'edge-direct' });
+  const activeResp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.GET_ACTIVE_PLAYBACK_TAB });
+  assert.equal(activeResp.ok, true);
+  assert.equal(activeResp.active, true);
+  assert.equal(activeResp.tabId, 77);
+  assert.equal(activeResp.title, '正在听的技术文章');
+
+  // Fallback when tabs.get sets runtime.lastError, throws, or is absent
+  ctx.chromeMock.tabs.get = (_tabId, cb) => {
+    ctx.chromeMock.runtime.lastError = { message: 'No tab with id' };
+    cb(undefined);
+    ctx.chromeMock.runtime.lastError = null;
+  };
+  const lastErrResp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.GET_ACTIVE_PLAYBACK_TAB });
+  assert.equal(lastErrResp.ok, true);
+  assert.equal(lastErrResp.title, '');
+
+  ctx.chromeMock.tabs.get = () => { throw new Error('tab gone'); };
+  const errResp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.GET_ACTIVE_PLAYBACK_TAB });
+  assert.equal(errResp.ok, true);
+  assert.equal(errResp.title, '');
+
+  delete ctx.chromeMock.tabs.get;
+  const noGetResp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.GET_ACTIVE_PLAYBACK_TAB });
+  assert.equal(noGetResp.ok, true);
+  assert.equal(noGetResp.title, '');
+});

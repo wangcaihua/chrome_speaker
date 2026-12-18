@@ -2172,4 +2172,51 @@ test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on
   });
   await hNonStream.controller.startSummaryReading({ scope: 'page' });
   assert.ok(hNonStream.uiCalls.showToast.some((t) => String(t.text).includes('Max Tokens')));
+
+  // Snapshot restore & remote control messages
+  // 1. Empty restore on fresh harness shows toast
+  const hFresh = createHarness({ initialSettings: { ttsEngine: 'edge-direct' } });
+  assert.equal(hFresh.controller.restoreLastSummary(), false);
+  assert.ok(hFresh.uiCalls.showToast.some((t) => String(t.text).includes('暂无可恢复')));
+
+  // 2. Stop active summary -> GET_PLAYBACK_STATUS reports hasLastSummary: true -> RESTORE_LAST_SUMMARY restores without re-calling LLM
+  hNonStream.controller.stopReading();
+  assert.equal(hNonStream.controller.getState().status, 'idle');
+
+  let statusResp = null;
+  hNonStream.mockChrome.runtime.onMessage.emit(
+    { type: defaults.MSG.GET_PLAYBACK_STATUS },
+    {},
+    (r) => { statusResp = r; }
+  );
+  assert.equal(statusResp.ok, true);
+  assert.equal(statusResp.status, 'idle');
+  assert.equal(statusResp.hasLastSummary, true);
+  assert.match(statusResp.lastSummaryTitle, /AI 全文重点/);
+
+  let restoreResp = null;
+  hNonStream.mockChrome.runtime.onMessage.emit(
+    { type: defaults.MSG.RESTORE_LAST_SUMMARY },
+    {},
+    (r) => { restoreResp = r; }
+  );
+  assert.equal(restoreResp.ok, true);
+  assert.equal(hNonStream.controller.getState().status, 'playing');
+  assert.equal(hNonStream.controller.getState().sentences[0].text, '非流式摘要。');
+
+  // 3. REMOTE_CONTROL togglePause and stop
+  let remoteResp = null;
+  hNonStream.mockChrome.runtime.onMessage.emit(
+    { type: defaults.MSG.REMOTE_CONTROL, action: 'togglePause' },
+    {},
+    (r) => { remoteResp = r; }
+  );
+  assert.equal(remoteResp.status, 'paused');
+
+  hNonStream.mockChrome.runtime.onMessage.emit(
+    { type: defaults.MSG.REMOTE_CONTROL, action: 'stop' },
+    {},
+    (r) => { remoteResp = r; }
+  );
+  assert.equal(remoteResp.status, 'idle');
 });

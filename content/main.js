@@ -206,6 +206,61 @@
     let activeLlmPort = null;
     let isLlmStreaming = false;
     let awaitingStreamMore = false;
+    let lastSummarySnapshot = null;
+    let currentSummaryTitle = '';
+
+    function saveSummarySnapshot() {
+      if (state.mode === 'summary' && Array.isArray(state.sentences) && state.sentences.length > 0) {
+        lastSummarySnapshot = {
+          title: currentSummaryTitle || 'AI 重点摘要',
+          sentences: state.sentences.map((s) => ({ ...s })),
+          currentIndex: Math.max(0, Math.min(state.currentIndex, state.sentences.length - 1))
+        };
+      }
+    }
+
+    function restoreLastSummary() {
+      if (!lastSummarySnapshot || !lastSummarySnapshot.sentences || lastSummarySnapshot.sentences.length === 0) {
+        ui.showToast('当前页暂无可恢复的摘要或译文', 2500);
+        return false;
+      }
+      disconnectActiveLlmPort();
+      edgePlayer.stop();
+      safeSendMessage({ type: MSG.STOP_SPEAK });
+      highlighter.clear();
+      ui.hideSelectionButton();
+      refreshUIVoices();
+      if (!voicesLoaded) {
+        voicesLoaded = true;
+        loadVoices();
+      }
+      const snap = lastSummarySnapshot;
+      currentSummaryTitle = snap.title;
+      state = {
+        status: 'playing',
+        mode: 'summary',
+        finished: false,
+        sentences: snap.sentences.map((s) => ({ ...s })),
+        segments: [],
+        skippedStats: null,
+        initialSelectionCount: snap.sentences.length,
+        noMoreFollowing: true,
+        currentIndex: Math.max(0, Math.min(snap.currentIndex, snap.sentences.length - 1)),
+        utteranceId: null
+      };
+      fallbackNoticeShown = false;
+      ui.syncSettings(settings);
+      ui.showPlayer();
+      if (typeof ui.showSummaryContent === 'function') {
+        ui.showSummaryContent({
+          title: snap.title,
+          sentences: state.sentences,
+          activeIndex: state.currentIndex
+        });
+      }
+      speakCurrentSentence({ forceScroll: false });
+      return true;
+    }
 
     function disconnectActiveLlmPort() {
       isLlmStreaming = false;
@@ -773,6 +828,7 @@
                 const titleText = modelName
                   ? `AI ${scopeLabel} · ${modelName}`
                   : `AI ${scopeLabel} · 生成中...`;
+                currentSummaryTitle = titleText;
                 if (typeof ui.showSummaryContent === 'function') {
                   ui.showSummaryContent({
                     title: titleText,
@@ -780,6 +836,7 @@
                     activeIndex: 0
                   });
                 }
+                saveSummarySnapshot();
                 emittedCount = ready.length;
                 speakCurrentSentence({ forceScroll: false });
               } else {
@@ -855,9 +912,11 @@
                 return;
               }
               const modelSuffix = msg.model ? ` · ${msg.model}` : '';
+              currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
               if (typeof ui.updateSummaryTitle === 'function') {
-                ui.updateSummaryTitle(`AI ${scopeLabel}${modelSuffix}`);
+                ui.updateSummaryTitle(currentSummaryTitle);
               }
+              saveSummarySnapshot();
               if (msg.truncated) {
                 ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
               }
@@ -973,13 +1032,15 @@
 
       fallbackNoticeShown = false;
       const modelSuffix = resp.model ? ` · ${resp.model}` : '';
+      currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
       if (typeof ui.showSummaryContent === 'function') {
         ui.showSummaryContent({
-          title: `AI ${scopeLabel}${modelSuffix}`,
+          title: currentSummaryTitle,
           sentences: summarySentences,
           activeIndex: 0
         });
       }
+      saveSummarySnapshot();
       if (resp.truncated) {
         ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
       }
@@ -1355,6 +1416,7 @@
     }
 
     function stopReading() {
+      saveSummarySnapshot();
       const wasLoading = state.status === 'loading';
       resetPlaybackState();
       if (wasLoading && MSG.CANCEL_LLM) {
@@ -1694,6 +1756,35 @@
         sendResponse({ ok: true });
         return false;
       }
+      if (message.type === MSG.GET_PLAYBACK_STATUS) {
+        if (win === win.top || state.status !== 'idle') {
+          sendResponse({
+            ok: true,
+            status: state.status,
+            mode: state.mode,
+            currentIndex: state.currentIndex,
+            total: state.sentences.length,
+            hasLastSummary: Boolean(lastSummarySnapshot && lastSummarySnapshot.sentences.length > 0),
+            lastSummaryTitle: lastSummarySnapshot ? lastSummarySnapshot.title : ''
+          });
+        }
+        return false;
+      }
+      if (message.type === MSG.RESTORE_LAST_SUMMARY) {
+        if (win === win.top) {
+          sendResponse({ ok: restoreLastSummary() });
+        }
+        return false;
+      }
+      if (message.type === MSG.REMOTE_CONTROL) {
+        if (message.action === 'togglePause') {
+          togglePause();
+        } else if (message.action === 'stop') {
+          stopReading();
+        }
+        sendResponse({ ok: true, status: state.status });
+        return false;
+      }
       if (message.type === MSG.TTS_EVENT) {
         handleTtsEvent(message);
         return false;
@@ -1726,6 +1817,7 @@
       startReadingCurrentSelection,
       startSummaryReading,
       startTranslateReading,
+      restoreLastSummary,
       getLiveRangesForSentence,
       tryAppendFollowingContent,
       speakCurrentSentence,

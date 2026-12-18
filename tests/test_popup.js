@@ -1032,3 +1032,129 @@ test('Popup #btn-test-edge runs real Edge WebSocket probe and updates status bad
   assert.match(env.elements['edge-status'].textContent, /握手失败/);
   assert.equal(env.elements['edge-status'].className, 'status-badge offline');
 });
+
+test('Popup voice preview, global playback control bar, and restore last summary button', async () => {
+  const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct', edgeVoiceName: 'zh-CN-YunxiNeural' } });
+  for (const id of [
+    'btn-preview-voice',
+    'btn-restore-summary',
+    'global-player-bar',
+    'global-player-title',
+    'btn-global-pause',
+    'btn-global-stop',
+    'btn-global-focus'
+  ]) {
+    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
+    el.id = id;
+    env.elements[id] = el;
+  }
+
+  let updatedTab = null;
+  env.chromeMock.tabs.update = (tabId, props) => { updatedTab = { tabId, props }; };
+  const origTabSend = env.chromeMock.tabs.sendMessage;
+  env.chromeMock.tabs.sendMessage = (tabId, payload) => {
+    if (payload.type === defaults.MSG.GET_PLAYBACK_STATUS) {
+      if (tabId === 99) {
+        return Promise.resolve({ ok: true, status: 'playing', mode: 'read', currentIndex: 1, total: 5 });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 'idle',
+        hasLastSummary: true,
+        lastSummaryTitle: 'AI 全文重点 · deepseek-chat'
+      });
+    }
+    if (payload.type === defaults.MSG.REMOTE_CONTROL) {
+      return Promise.resolve({ ok: true, status: payload.action === 'togglePause' ? 'paused' : 'idle' });
+    }
+    return origTabSend(tabId, payload);
+  };
+
+  const origRuntimeSend = env.chromeMock.runtime.sendMessage;
+  env.chromeMock.runtime.sendMessage = (msg, cb) => {
+    if (msg.type === defaults.MSG.GET_ACTIVE_PLAYBACK_TAB) {
+      cb({ ok: true, active: true, tabId: 99, frameId: 0, engine: 'edge-direct', title: '技术博客' });
+      return;
+    }
+    origRuntimeSend(msg, cb);
+  };
+
+  let createdBlobUrls = [];
+  let revokedBlobUrls = [];
+  let lastAudio = null;
+  class FakeAudio {
+    constructor(src) {
+      this.src = src;
+      this.volume = 1;
+      lastAudio = this;
+    }
+    play() { return Promise.resolve(); }
+    pause() {}
+  }
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults,
+    Audio: FakeAudio,
+    URL: {
+      createObjectURL: () => {
+        const u = `blob:preview-${createdBlobUrls.length + 1}`;
+        createdBlobUrls.push(u);
+        return u;
+      },
+      revokeObjectURL: (u) => revokedBlobUrls.push(u)
+    },
+    edgeDirect: {
+      createDirectEdgeClient: () => ({
+        synthesize: async () => ({ audioBytes: new Uint8Array([1, 2, 3]) }),
+        dispose: () => {}
+      })
+    }
+  });
+
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Global player bar & restore summary button are shown
+  assert.equal(env.elements['global-player-bar'].style.display, 'flex');
+  assert.match(env.elements['global-player-title'].textContent, /技术博客/);
+  assert.equal(env.elements['btn-restore-summary'].style.display, 'block');
+  assert.match(env.elements['btn-restore-summary'].textContent, /恢复上次/);
+
+  // Global pause -> switches button text to 继续
+  env.elements['btn-global-pause'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.elements['btn-global-pause'].textContent, '继续');
+
+  // Global focus -> activates tab 99
+  env.elements['btn-global-focus'].dispatch('click');
+  assert.deepEqual(updatedTab, { tabId: 99, props: { active: true } });
+
+  // Global stop -> hides bar
+  env.elements['btn-global-stop'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.elements['global-player-bar'].style.display, 'none');
+
+  // Voice preview plays and cleans up Blob URL on end
+  env.elements['btn-preview-voice'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(createdBlobUrls.length, 1);
+  assert.ok(lastAudio);
+  lastAudio.onended();
+  assert.deepEqual(revokedBlobUrls, ['blob:preview-1']);
+  assert.equal(env.elements['btn-preview-voice'].textContent, '🔊 试听');
+
+  // System TTS preview uses chrome.tts.speak
+  const ttsSpoken = [];
+  env.chromeMock.tts = {
+    stop: () => {},
+    speak: (text, opts) => ttsSpoken.push({ text, opts })
+  };
+  env.elements['engine-select'].value = 'system';
+  env.elements['engine-select'].dispatch('change');
+  env.elements['btn-preview-voice'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(ttsSpoken.length, 1);
+  assert.match(ttsSpoken[0].text, /试听效果/);
+});

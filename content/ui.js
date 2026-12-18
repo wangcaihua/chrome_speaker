@@ -1013,6 +1013,12 @@
           span.addEventListener('click', () => {
             this._markSummaryCursorSentence(idx);
           });
+          span.addEventListener('dblclick', () => {
+            this._markSummaryCursorSentence(idx);
+            if (this.callbacks.onSummaryPlayFrom) {
+              this.callbacks.onSummaryPlayFrom(idx);
+            }
+          });
           paraEl.appendChild(span);
           this._summarySpanEls[idx] = span;
         });
@@ -1071,6 +1077,12 @@
         });
         span.addEventListener('click', () => {
           this._markSummaryCursorSentence(idx);
+        });
+        span.addEventListener('dblclick', () => {
+          this._markSummaryCursorSentence(idx);
+          if (this.callbacks.onSummaryPlayFrom) {
+            this.callbacks.onSummaryPlayFrom(idx);
+          }
         });
         paraEl.appendChild(span);
         this._summarySpanEls[idx] = span;

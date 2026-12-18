@@ -1200,6 +1200,21 @@ test('Streaming UI: appendSummarySentences appends same/new paragraphs and updat
     ui.updateSummaryStreamingPreview('');
     assert.equal(ui._summaryPendingEl, null);
 
+    // Double-clicking any summary sentence (initial or appended) triggers onSummaryPlayFrom immediately
+    const playFromCalls = [];
+    const uiDbl = new ReaderUI({ onSummaryPlayFrom: (idx) => playFromCalls.push(idx) });
+    uiDbl.showPlayer();
+    uiDbl.showSummaryContent({
+      title: 'AI 重点',
+      sentences: [{ text: '首句。', paraIndex: 0 }],
+      activeIndex: 0
+    });
+    uiDbl.appendSummarySentences([{ text: '次句。', paraIndex: 0 }], 1);
+    uiDbl._summarySpanEls[0].dispatch('dblclick');
+    uiDbl._summarySpanEls[1].dispatch('dblclick');
+    assert.deepEqual(playFromCalls, [0, 1]);
+    uiDbl.dispose();
+
     ui.dispose();
   } finally {
     env.cleanup();

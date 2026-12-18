@@ -33,12 +33,19 @@
       summarySelBtn: doc.getElementById('btn-summary-sel'),
       translatePageBtn: doc.getElementById('btn-translate-page'),
       translateSelBtn: doc.getElementById('btn-translate-sel'),
+      restoreSummaryBtn: doc.getElementById('btn-restore-summary'),
+      globalPlayerBar: doc.getElementById('global-player-bar'),
+      globalPlayerTitle: doc.getElementById('global-player-title'),
+      globalPauseBtn: doc.getElementById('btn-global-pause'),
+      globalStopBtn: doc.getElementById('btn-global-stop'),
+      globalFocusBtn: doc.getElementById('btn-global-focus'),
       actionError: doc.getElementById('action-error'),
       engineSelect: doc.getElementById('engine-select'),
       edgeStatus: doc.getElementById('edge-status'),
       edgeTestBtn: doc.getElementById('btn-test-edge'),
       privacyHint: doc.getElementById('privacy-hint'),
       voiceSelect: doc.getElementById('voice-select'),
+      previewVoiceBtn: doc.getElementById('btn-preview-voice'),
       rateRange: doc.getElementById('rate-range'),
       rateValue: doc.getElementById('rate-value'),
       volumeRange: doc.getElementById('volume-range'),
@@ -696,8 +703,243 @@
       });
     }
 
+    let previewAudio = null;
+    let previewBlobUrl = null;
+    let previewClient = null;
+    const AudioImpl = deps.Audio || (typeof globalScope !== 'undefined' && globalScope.Audio) || null;
+    const UrlImpl = deps.URL || (typeof globalScope !== 'undefined' && globalScope.URL) || null;
+
+    function stopVoicePreview() {
+      if (previewAudio) {
+        try {
+          previewAudio.pause();
+          previewAudio.onended = null;
+          previewAudio.onerror = null;
+        } catch {
+          // ignore
+        }
+        previewAudio = null;
+      }
+      if (previewBlobUrl && UrlImpl && typeof UrlImpl.revokeObjectURL === 'function') {
+        try {
+          UrlImpl.revokeObjectURL(previewBlobUrl);
+        } catch {
+          // ignore
+        }
+        previewBlobUrl = null;
+      }
+      if (previewClient && typeof previewClient.dispose === 'function') {
+        previewClient.dispose();
+        previewClient = null;
+      }
+      if (els.previewVoiceBtn) {
+        els.previewVoiceBtn.disabled = false;
+        els.previewVoiceBtn.textContent = '🔊 试听';
+      }
+    }
+
+    async function previewSelectedVoice() {
+      if (!els.previewVoiceBtn) return;
+      stopVoicePreview();
+      const useEdge = isEdgeEngine(currentSettings.ttsEngine);
+      const voiceId = useEdge ? currentSettings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural' : currentSettings.voiceName || '';
+      const isEnglish = /^en-/i.test(voiceId);
+      const sampleText = isEnglish
+        ? 'Hello, this is a preview of the current voice and speed.'
+        : '你好，这是当前音色和语速的试听效果。';
+
+      if (!useEdge) {
+        if (chromeApi.tts && typeof chromeApi.tts.speak === 'function') {
+          try {
+            if (typeof chromeApi.tts.stop === 'function') chromeApi.tts.stop();
+            chromeApi.tts.speak(sampleText, {
+              voiceName: voiceId || undefined,
+              rate: currentSettings.rate,
+              volume: currentSettings.volume
+            });
+          } catch {
+            showActionError('系统语音试听失败');
+          }
+        }
+        return;
+      }
+
+      const edgeDirectApi =
+        deps.edgeDirect || (typeof globalScope !== 'undefined' && globalScope.ChromeReaderEdgeDirect);
+      if (!edgeDirectApi || typeof edgeDirectApi.createDirectEdgeClient !== 'function' || !AudioImpl || !UrlImpl) {
+        showActionError('当前环境不支持在线试听');
+        return;
+      }
+
+      els.previewVoiceBtn.disabled = true;
+      els.previewVoiceBtn.textContent = '合成中...';
+      const client = edgeDirectApi.createDirectEdgeClient({ chromeApi });
+      previewClient = client;
+      try {
+        const res = await client.synthesize({
+          text: sampleText,
+          voice: voiceId,
+          rate: currentSettings.rate,
+          pitch: currentSettings.pitch,
+          includeBase64: false
+        });
+        if (previewClient !== client) return;
+        if (!res || !res.audioBytes) {
+          throw new Error('未返回音频数据');
+        }
+        const blob = new Blob([res.audioBytes], { type: 'audio/mpeg' });
+        previewBlobUrl = UrlImpl.createObjectURL(blob);
+        const audio = new AudioImpl(previewBlobUrl);
+        const volNum = Number(currentSettings.volume);
+        audio.volume = Math.max(0, Math.min(1, Number.isFinite(volNum) ? volNum : 1));
+        previewAudio = audio;
+        els.previewVoiceBtn.textContent = '播放中...';
+        audio.onended = () => stopVoicePreview();
+        audio.onerror = () => stopVoicePreview();
+        await audio.play();
+      } catch {
+        stopVoicePreview();
+        showActionError('音色试听失败，请检查网络或点击“测通”验证 Edge 连接');
+      }
+    }
+
+    if (els.previewVoiceBtn) {
+      els.previewVoiceBtn.addEventListener('click', () => {
+        previewSelectedVoice();
+      });
+    }
+
+    let globalPlaybackTabId = null;
+    let globalPlaybackFrameId = 0;
+
+    async function refreshGlobalAndRestoreControls() {
+      // 1. Check active global playback tab from background
+      if (els.globalPlayerBar && MSG.GET_ACTIVE_PLAYBACK_TAB) {
+        chromeApi.runtime.sendMessage({ type: MSG.GET_ACTIVE_PLAYBACK_TAB }, (resp) => {
+          if (chromeApi.runtime && chromeApi.runtime.lastError) return;
+          if (!resp || !resp.ok || !resp.active || typeof resp.tabId !== 'number') {
+            els.globalPlayerBar.style.display = 'none';
+            globalPlaybackTabId = null;
+            globalPlaybackFrameId = 0;
+            return;
+          }
+          const targetTabId = resp.tabId;
+          const targetFrameId = typeof resp.frameId === 'number' ? resp.frameId : 0;
+          const sendPromise = chromeApi.tabs.sendMessage(
+            targetTabId,
+            { type: MSG.GET_PLAYBACK_STATUS },
+            { frameId: targetFrameId }
+          );
+          Promise.resolve(sendPromise)
+            .then((statusResp) => {
+              if (!statusResp || !statusResp.ok || statusResp.status === 'idle') {
+                els.globalPlayerBar.style.display = 'none';
+                globalPlaybackTabId = null;
+                globalPlaybackFrameId = 0;
+                return;
+              }
+              globalPlaybackTabId = targetTabId;
+              globalPlaybackFrameId = targetFrameId;
+              const prefix = statusResp.status === 'paused' ? '⏸ 已暂停：' : '🔊 正在朗读：';
+              if (els.globalPlayerTitle) {
+                els.globalPlayerTitle.textContent = `${prefix}${resp.title || '网页内容'}`;
+              }
+              if (els.globalPauseBtn) {
+                els.globalPauseBtn.textContent = statusResp.status === 'paused' ? '继续' : '暂停';
+              }
+              els.globalPlayerBar.style.display = 'flex';
+            })
+            .catch(() => {
+              els.globalPlayerBar.style.display = 'none';
+              globalPlaybackTabId = null;
+            });
+        });
+      }
+
+      // 2. Check if active tab has a restorable summary/translation snapshot
+      if (els.restoreSummaryBtn && MSG.GET_PLAYBACK_STATUS) {
+        chromeApi.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          const tab = tabs && tabs[0];
+          if (!tab || typeof tab.id !== 'number') return;
+          Promise.resolve(chromeApi.tabs.sendMessage(tab.id, { type: MSG.GET_PLAYBACK_STATUS }))
+            .then((statusResp) => {
+              if (statusResp && statusResp.ok && statusResp.hasLastSummary && statusResp.status === 'idle') {
+                els.restoreSummaryBtn.textContent = `↩ 恢复上次：${statusResp.lastSummaryTitle || '摘要 / 译读'}`;
+                els.restoreSummaryBtn.style.display = 'block';
+              } else {
+                els.restoreSummaryBtn.style.display = 'none';
+              }
+            })
+            .catch(() => {
+              els.restoreSummaryBtn.style.display = 'none';
+            });
+        });
+      }
+    }
+
+    if (els.restoreSummaryBtn) {
+      els.restoreSummaryBtn.addEventListener('click', () => {
+        sendActiveTabMessage({ type: MSG.RESTORE_LAST_SUMMARY });
+      });
+    }
+
+    if (els.globalPauseBtn) {
+      els.globalPauseBtn.addEventListener('click', () => {
+        if (typeof globalPlaybackTabId !== 'number') return;
+        Promise.resolve(
+          chromeApi.tabs.sendMessage(
+            globalPlaybackTabId,
+            {
+              type: MSG.REMOTE_CONTROL,
+              action: 'togglePause'
+            },
+            { frameId: globalPlaybackFrameId }
+          )
+        )
+          .then((r) => {
+            if (r && r.ok && els.globalPauseBtn) {
+              els.globalPauseBtn.textContent = r.status === 'paused' ? '继续' : '暂停';
+            }
+          })
+          .catch(() => {});
+      });
+    }
+
+    if (els.globalStopBtn) {
+      els.globalStopBtn.addEventListener('click', () => {
+        if (typeof globalPlaybackTabId !== 'number') return;
+        Promise.resolve(
+          chromeApi.tabs.sendMessage(
+            globalPlaybackTabId,
+            {
+              type: MSG.REMOTE_CONTROL,
+              action: 'stop'
+            },
+            { frameId: globalPlaybackFrameId }
+          )
+        )
+          .then(() => {
+            globalPlaybackTabId = null;
+            globalPlaybackFrameId = 0;
+            if (els.globalPlayerBar) els.globalPlayerBar.style.display = 'none';
+          })
+          .catch(() => {});
+      });
+    }
+
+    if (els.globalFocusBtn) {
+      els.globalFocusBtn.addEventListener('click', () => {
+        if (typeof globalPlaybackTabId !== 'number') return;
+        if (chromeApi.tabs && typeof chromeApi.tabs.update === 'function') {
+          chromeApi.tabs.update(globalPlaybackTabId, { active: true });
+        }
+        win.close();
+      });
+    }
+
     if (win && typeof win.addEventListener === 'function') {
       win.addEventListener('pagehide', () => {
+        stopVoicePreview();
         flushPendingSaves();
       });
     }
@@ -720,6 +962,7 @@
       syncUI(currentSettings);
       renderLlmPresets();
       loadVoices();
+      refreshGlobalAndRestoreControls();
     });
 
     const localStore = chromeApi.storage && chromeApi.storage.local;
@@ -743,6 +986,9 @@
       renderVoiceOptions,
       checkEdgeHealth,
       probeEdgeConnection,
+      previewSelectedVoice,
+      stopVoicePreview,
+      refreshGlobalAndRestoreControls,
       loadVoices,
       flushPendingSaves,
       renderLlmPresets,

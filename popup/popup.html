@@ -15,6 +15,14 @@
       </div>
     </header>
 
+    <div id="global-player-bar" class="global-player-bar" style="display:none;">
+      <span id="global-player-title" class="global-player-title">🔊 正在朗读</span>
+      <div class="global-player-actions">
+        <button id="btn-global-pause" class="mini-ctrl-btn" type="button">暂停</button>
+        <button id="btn-global-stop" class="mini-ctrl-btn" type="button">停止</button>
+        <button id="btn-global-focus" class="mini-ctrl-btn" type="button">切回</button>
+      </div>
+    </div>
     <div class="quick-actions">
       <button id="btn-read-now" class="primary-btn" type="button">朗读选中</button>
       <button id="btn-summary-page" class="summary-btn" type="button">✨ 全文说重点</button>
@@ -24,6 +32,7 @@
       <button id="btn-translate-page" class="summary-btn translate" type="button">🌐 全文译读</button>
       <button id="btn-translate-sel" class="summary-btn secondary" type="button">🌐 选中译读</button>
     </div>
+    <button id="btn-restore-summary" class="restore-btn" type="button" style="display:none;">↩ 恢复上次摘要 / 译读</button>
     <div id="action-error" class="hint-text" style="display:none;color:#f87171;"></div>
 
     <section class="card">
@@ -45,7 +54,10 @@
       </div>
 
       <div class="field">
-        <label for="voice-select">朗读声音</label>
+        <div class="label-row">
+          <label for="voice-select">朗读声音</label>
+          <button id="btn-preview-voice" class="secondary-btn" type="button" style="padding:2px 7px;">🔊 试听</button>
+        </div>
         <select id="voice-select"></select>
       </div>
 
