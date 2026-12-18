@@ -8,6 +8,7 @@
     const chromeApi = deps.chrome || (typeof chrome !== 'undefined' ? chrome : null);
     const defaults = deps.defaults || win.ChromeReaderDefaults;
     const extractor = deps.extractor || win.ChromeReaderExtractor;
+    const splitter = deps.splitter || win.ChromeReaderSplitter;
     const ReaderHighlighter = deps.Highlighter || win.ChromeReaderHighlighter;
     const EdgeAudioPlayer = deps.EdgeAudioPlayer || win.ChromeReaderEdgePlayer;
     const ReaderUI = deps.ReaderUI || win.ChromeReaderUI;
@@ -20,11 +21,20 @@
     const cancelTimeout = deps.clearTimeout || clearTimeout;
 
     const { DEFAULT_SETTINGS, EDGE_DEFAULT_VOICES, MSG } = defaults;
+    const normalizeSelectedText =
+      typeof defaults.normalizeSelectedText === 'function'
+        ? defaults.normalizeSelectedText
+        : (text) =>
+            String(text || '')
+              .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
     const {
       extractFromSelection,
       extractFromElements,
       extractFromPlainText,
       extractAfterPosition,
+      extractFullPageText,
       relocateSentenceSegments,
       buildDomRanges
     } = extractor;
@@ -59,6 +69,11 @@
       return true;
     }
 
+    function getElementText(el) {
+      if (!el) return '';
+      return el.textContent != null ? el.textContent : el.innerText || '';
+    }
+
     /**
      * Detect custom selected blocks in rich editors (e.g. Feishu Docs, Notion) when native Selection is collapsed.
      */
@@ -72,7 +87,7 @@
       ].join(',');
       try {
         const found = Array.from(doc.querySelectorAll(selectors)).filter(
-          (el) => el && el.isConnected && (el.innerText || '').trim().length > 0
+          (el) => el && el.isConnected && getElementText(el).trim().length > 0
         );
         // Filter out nested children if parent is already in list
         return found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
@@ -81,19 +96,7 @@
       }
     }
 
-    /**
-     * Find visual selection overlay rects (e.g. Feishu custom selection highlight layers) for positioning the floating button.
-     * Restricted to known rich document editors to avoid unnecessary DOM scans on normal pages.
-     */
-    function findCustomSelectionRect() {
-      if (!isRichDocSite()) return null;
-
-      const selectedEls = findCustomSelectedElements();
-      if (selectedEls.length > 0) {
-        const last = selectedEls[selectedEls.length - 1];
-        const rect = last.getBoundingClientRect();
-        if (rect && (rect.width > 0 || rect.height > 0)) return rect;
-      }
+    function findCustomSelectionOverlayRect() {
       try {
         const overlayRects = doc.querySelectorAll(
           '[class*="selection-rect"], [class*="selectionRect"], .docx-selection, .zone-selection'
@@ -111,6 +114,30 @@
       } catch {
         return null;
       }
+    }
+
+    /**
+     * Find visual selection overlay rects (e.g. Feishu custom selection highlight layers) for positioning the floating button.
+     * Restricted to known rich document editors to avoid unnecessary DOM scans on normal pages.
+     */
+    function findCustomSelectionInfo() {
+      if (!isRichDocSite()) return null;
+
+      const selectedEls = findCustomSelectedElements();
+      if (selectedEls.length > 0) {
+        const last = selectedEls[selectedEls.length - 1];
+        const rect = last.getBoundingClientRect();
+        if (rect && (rect.width > 0 || rect.height > 0)) {
+          return { rect, elements: selectedEls };
+        }
+      }
+      const best = findCustomSelectionOverlayRect();
+      return best ? { rect: best, elements: [] } : null;
+    }
+
+    function findCustomSelectionRect() {
+      const info = findCustomSelectionInfo();
+      return info ? info.rect : null;
     }
 
     async function tryCopySelectedTextFallback() {
@@ -175,7 +202,6 @@
     let voicesLoaded = false;
     let fallbackNoticeShown = false;
     let directEdgeOfflineUntil = 0;
-    let localEdgeOfflineUntil = 0;
 
     const edgePlayer = new EdgeAudioPlayer();
     const liveSegmentsCache = new WeakMap();
@@ -184,6 +210,8 @@
     // Playback state
     let state = {
       status: 'idle', // 'idle' | 'playing' | 'paused'
+      mode: 'read', // 'read' | 'summary'
+      finished: false,
       sentences: [],
       segments: [],
       skippedStats: null,
@@ -194,6 +222,7 @@
     };
 
     let utteranceCounter = 0;
+    let summaryRequestSeq = 0;
     let lastTriggerAt = 0;
     let isStarting = false;
 
@@ -201,6 +230,26 @@
       onReadSelection: () => {
         edgePlayer.unlock(settings.volume);
         startReadingCurrentSelection({ allowClipboardFallback: true });
+      },
+      onSummarizeSelection: () => {
+        edgePlayer.unlock(settings.volume);
+        startSummaryReading({ scope: 'selection', task: 'summary', allowClipboardFallback: true });
+      },
+      onTranslateSelection: () => {
+        edgePlayer.unlock(settings.volume);
+        startSummaryReading({ scope: 'selection', task: 'translate', allowClipboardFallback: true });
+      },
+      onSummaryReplay: () => {
+        edgePlayer.unlock(settings.volume);
+        replayFromIndex(0);
+      },
+      onSummaryPlayFrom: (idx) => {
+        edgePlayer.unlock(settings.volume);
+        if (typeof idx !== 'number' || idx < 0) {
+          ui.showToast('请先在摘要正文中点击或选中要开始朗读的位置');
+          return;
+        }
+        replayFromIndex(idx);
       },
       onTogglePause: () => {
         edgePlayer.unlock(settings.volume);
@@ -218,7 +267,7 @@
       onCenterNow: () => highlighter.resumeCenteringAndScrollNow(),
       onVoiceChange: (voiceValue) => {
         edgePlayer.unlock(settings.volume);
-        if (settings.ttsEngine === 'edge' || settings.ttsEngine === 'edge-direct') {
+        if (isEdgeEngine(settings.ttsEngine)) {
           applySettingsPatch({ edgeVoiceName: voiceValue }, { persist: false });
         } else {
           applySettingsPatch({ voiceName: voiceValue }, { persist: false });
@@ -249,9 +298,15 @@
       ui.setUserScrollPaused(isUserPaused);
     });
 
-    function isEdgeEngine(engine) {
-      return engine === 'edge' || engine === 'edge-direct';
-    }
+    const normalizeEngine =
+      typeof defaults.normalizeEngine === 'function'
+        ? defaults.normalizeEngine
+        : (engine) => (engine === 'system' ? 'system' : 'edge-direct');
+
+    const isEdgeEngine =
+      typeof defaults.isEdgeEngine === 'function'
+        ? defaults.isEdgeEngine
+        : (engine) => normalizeEngine(engine) === 'edge-direct';
 
     function refreshUIVoices() {
       if (isEdgeEngine(settings.ttsEngine)) {
@@ -266,6 +321,7 @@
         chromeApi.storage.sync.get(DEFAULT_SETTINGS, (stored) => {
           if (chromeApi.runtime && chromeApi.runtime.lastError) return;
           settings = { ...DEFAULT_SETTINGS, ...(stored || {}) };
+          settings.ttsEngine = normalizeEngine(settings.ttsEngine);
           highlighter.applyTheme(settings.highlightTheme);
           highlighter.setAutoCenter(settings.autoCenter);
           refreshUIVoices();
@@ -276,18 +332,11 @@
       }
     }
 
-    function loadVoices() {
-      safeSendMessage({ type: MSG.GET_VOICES }, (resp) => {
-        if (resp && resp.ok) {
-          systemVoices = resp.voices || [];
-          if (!isEdgeEngine(settings.ttsEngine)) refreshUIVoices();
-        }
-      });
+    function loadEdgeVoices() {
       safeSendMessage(
         {
           type: MSG.EDGE_GET_VOICES,
-          engine: settings.ttsEngine,
-          serverUrl: settings.edgeServerUrl
+          engine: 'edge-direct'
         },
         (resp) => {
           if (resp && resp.ok && resp.voices && resp.voices.length > 0) {
@@ -298,15 +347,30 @@
       );
     }
 
+    function loadVoices() {
+      safeSendMessage({ type: MSG.GET_VOICES }, (resp) => {
+        if (resp && resp.ok) {
+          systemVoices = resp.voices || [];
+          if (!isEdgeEngine(settings.ttsEngine)) refreshUIVoices();
+        }
+      });
+      loadEdgeVoices();
+    }
+
     function applySettingsPatch(patch, { persist = false } = {}) {
       if (!patch || typeof patch !== 'object') return;
       if (persist) {
-        chromeApi.storage.sync.set(patch);
+        try {
+          chromeApi.storage.sync.set(patch);
+        } catch {
+          // Ignore when extension context is invalidated on old tabs
+        }
       }
 
       const diff = {};
       let hasChanges = false;
-      for (const [k, val] of Object.entries(patch)) {
+      for (const [k, rawVal] of Object.entries(patch)) {
+        const val = k === 'ttsEngine' && rawVal !== undefined ? normalizeEngine(rawVal) : rawVal;
         if (val !== undefined && settings[k] !== val) {
           diff[k] = val;
           hasChanges = true;
@@ -316,9 +380,18 @@
 
       settings = { ...settings, ...diff };
 
-      if (diff.edgeServerUrl !== undefined || diff.ttsEngine !== undefined) {
+      if (diff.ttsEngine !== undefined) {
         directEdgeOfflineUntil = 0;
-        localEdgeOfflineUntil = 0;
+      }
+
+      if (
+        (diff.edgeVoiceName !== undefined ||
+          diff.rate !== undefined ||
+          diff.pitch !== undefined ||
+          diff.ttsEngine !== undefined) &&
+        typeof edgePlayer.clearPrefetchCache === 'function'
+      ) {
+        edgePlayer.clearPrefetchCache();
       }
 
       highlighter.applyTheme(settings.highlightTheme);
@@ -326,6 +399,9 @@
       edgePlayer.setVolume(settings.volume);
       if (diff.ttsEngine !== undefined) {
         refreshUIVoices();
+        if (isEdgeEngine(settings.ttsEngine)) {
+          loadEdgeVoices();
+        }
       }
       ui.syncSettings(settings);
 
@@ -378,6 +454,42 @@
       return 'en-US';
     }
 
+    async function extractSelectionWithFallback({
+      allowClipboardFallback = false,
+      clearNativeSelection = false
+    } = {}) {
+      let extracted = null;
+      const sel = win.getSelection();
+      const hasNativeSel = Boolean(
+        sel && !sel.isCollapsed && normalizeSelectedText(sel.toString()).length > 0
+      );
+
+      if (hasNativeSel) {
+        extracted = extractFromSelection(sel, settings);
+        if (clearNativeSelection) {
+          sel.removeAllRanges();
+          if (lastReportedSelectionState) {
+            lastReportedSelectionState = false;
+            safeSendMessage({ type: MSG.UPDATE_SELECTION_STATE, hasSelection: false });
+          }
+        }
+      } else {
+        // Tier 2: custom selected DOM blocks (Feishu / Notion)
+        const customEls = findCustomSelectedElements();
+        if (customEls.length > 0) {
+          extracted = extractFromElements(customEls, settings);
+        } else if (allowClipboardFallback) {
+          // Tier 3: trigger editor copy & locate text in DOM (Feishu Docs custom selection)
+          const copiedText = await tryCopySelectedTextFallback();
+          if (copiedText) {
+            extracted = extractFromPlainText(copiedText, settings);
+          }
+        }
+      }
+
+      return { extracted, selection: sel, hasNativeSel };
+    }
+
     async function startReadingCurrentSelection({
       allowClipboardFallback = false,
       silentIfEmpty = false
@@ -391,26 +503,10 @@
         // Unlock AudioContext synchronously before any await
         edgePlayer.unlock(settings.volume);
 
-        let extracted = null;
-        const sel = win.getSelection();
-        const hasNativeSel = Boolean(sel && !sel.isCollapsed && sel.toString().trim());
-
-        if (hasNativeSel) {
-          extracted = extractFromSelection(sel, settings);
-          sel.removeAllRanges();
-        } else {
-          // Tier 2: custom selected DOM blocks (Feishu / Notion)
-          const customEls = findCustomSelectedElements();
-          if (customEls.length > 0) {
-            extracted = extractFromElements(customEls, settings);
-          } else if (allowClipboardFallback) {
-            // Tier 3: trigger editor copy & locate text in DOM (Feishu Docs custom selection)
-            const copiedText = await tryCopySelectedTextFallback();
-            if (copiedText) {
-              extracted = extractFromPlainText(copiedText, settings);
-            }
-          }
-        }
+        const { extracted } = await extractSelectionWithFallback({
+          allowClipboardFallback,
+          clearNativeSelection: true
+        });
 
         if (!extracted) {
           if (!silentIfEmpty) {
@@ -438,6 +534,8 @@
 
         state = {
           status: 'playing',
+          mode: 'read',
+          finished: false,
           sentences: extracted.sentences,
           segments: extracted.segments,
           skippedStats: extracted.skippedStats,
@@ -447,6 +545,8 @@
           utteranceId: null
         };
 
+        summaryRequestSeq += 1;
+        if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
         fallbackNoticeShown = false;
         refreshUIVoices();
         if (!voicesLoaded) {
@@ -461,6 +561,181 @@
       } finally {
         isStarting = false;
       }
+    }
+
+    function splitSummaryToSentences(summaryText) {
+      const clean = (summaryText || '').trim();
+      if (!clean) return [];
+      const lines = clean.split(/\r?\n/).filter((l) => l.trim());
+      if (splitter && typeof splitter.splitBlocksToSentences === 'function') {
+        const result = [];
+        let cursor = 0;
+        lines.forEach((rawLine, paraIdx) => {
+          const text = rawLine.trim();
+          const lineSentences = splitter.splitBlocksToSentences([{ text, globalStart: cursor }]);
+          for (const s of lineSentences) {
+            result.push({ ...s, paraIndex: paraIdx });
+          }
+          cursor += text.length + 1;
+        });
+        return result;
+      }
+      let pos = 0;
+      return lines.map((line, paraIdx) => {
+        const text = line.trim();
+        const s = { text, globalStart: pos, globalEnd: pos + text.length, paraIndex: paraIdx };
+        pos += text.length + 1;
+        return s;
+      });
+    }
+
+    async function startSummaryReading({
+      scope = 'selection',
+      task = 'summary',
+      allowClipboardFallback = false,
+      silentIfEmpty = false
+    } = {}) {
+      if (isStarting) return;
+      isStarting = true;
+
+      const isTranslate = task === 'translate';
+      const actionNoun = isTranslate ? '翻译' : '提炼重点';
+      let sourceText = '';
+      let pageTitle = (doc && doc.title) || '';
+      let reqSeq = 0;
+      let scopeLabel = '';
+
+      try {
+        if (scope === 'page') {
+          const extractedPage =
+            typeof extractFullPageText === 'function' ? extractFullPageText(settings) : null;
+          if (extractedPage && extractedPage.text) {
+            sourceText = extractedPage.text;
+            if (extractedPage.title) pageTitle = extractedPage.title;
+          } else if (doc && doc.body) {
+            sourceText = (doc.body.innerText || doc.body.textContent || '').trim();
+          }
+          if (!sourceText) {
+            if (!silentIfEmpty) ui.showToast(`未检测到可供${actionNoun}的正文内容`);
+            return;
+          }
+        } else {
+          const { extracted, selection } = await extractSelectionWithFallback({
+            allowClipboardFallback,
+            clearNativeSelection: false
+          });
+          if (extracted && extracted.sentences && extracted.sentences.length > 0) {
+            sourceText = extracted.sentences.map((s) => s.text).join('\n');
+          } else if (selection && !selection.isCollapsed) {
+            sourceText = normalizeSelectedText(selection.toString());
+          }
+          if (!sourceText) {
+            if (!silentIfEmpty) ui.showToast(`请先选中需要${actionNoun}的文本`);
+            return;
+          }
+        }
+
+        reqSeq = ++summaryRequestSeq;
+        edgePlayer.stop();
+        safeSendMessage({ type: MSG.STOP_SPEAK });
+        highlighter.clear();
+        ui.hideSelectionButton();
+
+        state.status = 'loading';
+        state.utteranceId = null;
+
+        refreshUIVoices();
+        if (!voicesLoaded) {
+          voicesLoaded = true;
+          loadVoices();
+        }
+
+        scopeLabel = isTranslate
+          ? scope === 'page'
+            ? '全文译读'
+            : '选中译读'
+          : scope === 'page'
+            ? '全文重点'
+            : '选中重点';
+        const loadingLabel = isTranslate
+          ? scope === 'page'
+            ? '正在翻译全文...'
+            : '正在翻译选中内容...'
+          : `正在提炼${scopeLabel}...`;
+
+        ui.syncSettings(settings);
+        ui.showPlayer();
+        if (typeof ui.showSummaryLoading === 'function') {
+          ui.showSummaryLoading(loadingLabel);
+        } else {
+          ui.showToast(loadingLabel, 3000);
+        }
+      } finally {
+        isStarting = false;
+      }
+
+      const resp = await new Promise((resolve) => {
+        safeSendMessage(
+          {
+            type: isTranslate ? MSG.TRANSLATE_TEXT : MSG.SUMMARIZE_TEXT,
+            text: sourceText,
+            title: pageTitle,
+            scope
+          },
+          (r) => resolve(r)
+        );
+      });
+
+      if (reqSeq !== summaryRequestSeq) return;
+
+      const outputText = resp && (resp.translation || resp.summary);
+      if (!resp || !resp.ok || !outputText) {
+        state.status = 'idle';
+        if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+        ui.hidePlayer();
+        ui.showToast(
+          (resp && resp.error) || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
+          4000
+        );
+        return;
+      }
+
+      const summarySentences = splitSummaryToSentences(outputText);
+      if (summarySentences.length === 0) {
+        state.status = 'idle';
+        if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+        ui.hidePlayer();
+        ui.showToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
+        return;
+      }
+
+      state = {
+        status: 'playing',
+        mode: 'summary',
+        finished: false,
+        sentences: summarySentences,
+        segments: [],
+        skippedStats: null,
+        initialSelectionCount: summarySentences.length,
+        noMoreFollowing: true,
+        currentIndex: 0,
+        utteranceId: null
+      };
+
+      fallbackNoticeShown = false;
+      const modelSuffix = resp.model ? ` · ${resp.model}` : '';
+      if (typeof ui.showSummaryContent === 'function') {
+        ui.showSummaryContent({
+          title: `AI ${scopeLabel}${modelSuffix}`,
+          sentences: summarySentences,
+          activeIndex: 0
+        });
+      }
+      speakCurrentSentence({ forceScroll: false });
+    }
+
+    function startTranslateReading(opts = {}) {
+      return startSummaryReading({ ...opts, task: 'translate' });
     }
 
     function getLiveRangesForSentence(sentence, startOffset, endOffset, sentenceIndex) {
@@ -516,14 +791,22 @@
       }
     }
 
+    function sanitizeForTts(text) {
+      if (typeof defaults.sanitizeTextForTts === 'function') {
+        return defaults.sanitizeTextForTts(text);
+      }
+      return String(text || '').replace(/[_\uFF3F]/g, ' ');
+    }
+
     function speakViaSystemTts(sentence, utteranceId) {
       edgePlayer.stop();
+      const speakText = sanitizeForTts(sentence.text);
       safeSendMessage({
         type: MSG.SPEAK_CHUNK,
         utteranceId,
-        text: sentence.text,
+        text: speakText,
         voiceName: settings.voiceName || '',
-        lang: settings.voiceName ? '' : detectLangHint(sentence.text),
+        lang: settings.voiceName ? '' : detectLangHint(speakText),
         rate: settings.rate,
         pitch: settings.pitch,
         volume: settings.volume
@@ -609,37 +892,29 @@
     }
 
     function resolveActiveEngine() {
-      const t = now();
-      if (settings.ttsEngine === 'edge-direct') {
-        if (t >= directEdgeOfflineUntil) return 'edge-direct';
-        if (t >= localEdgeOfflineUntil) return 'edge';
-        return 'system';
-      }
-      if (settings.ttsEngine === 'edge') {
-        if (t >= localEdgeOfflineUntil) return 'edge';
-        return 'system';
+      if (isEdgeEngine(settings.ttsEngine)) {
+        return now() >= directEdgeOfflineUntil ? 'edge-direct' : 'system';
       }
       return 'system';
     }
 
     function speakWithEdgeEngine(engine, sentence, utteranceId) {
-      safeSendMessage({ type: MSG.STOP_SPEAK });
+      if (MSG.CLAIM_SESSION) {
+        safeSendMessage({ type: MSG.CLAIM_SESSION, engine, utteranceId });
+      } else {
+        safeSendMessage({ type: MSG.STOP_SPEAK });
+      }
 
       const edgeOpts = {
         engine,
-        serverUrl: settings.edgeServerUrl,
         voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
         rate: settings.rate,
         pitch: settings.pitch,
         volume: settings.volume
       };
 
-      const next1 = state.sentences[state.currentIndex + 1];
-      const next2 = state.sentences[state.currentIndex + 2];
-      if (next1) edgePlayer.prefetch(next1.text, edgeOpts);
-      if (next2) edgePlayer.prefetch(next2.text, edgeOpts);
-
-      edgePlayer.speak(sentence.text, edgeOpts, {
+      const speakText = sanitizeForTts(sentence.text);
+      edgePlayer.speak(speakText, edgeOpts, {
         onWord: (charIndex, length) => {
           if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
           highlightWordAt(sentence, charIndex, length);
@@ -651,27 +926,36 @@
         onError: (err) => {
           if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
 
-          if (engine === 'edge-direct') {
+          const baseErrTag = (err && err.code) || (err && err.message) || 'unknown';
+          const errTag =
+            err && err.closeCode ? `${baseErrTag} closeCode=${err.closeCode}` : baseErrTag;
+
+          if (!(err && err.offline === false)) {
             directEdgeOfflineUntil = now() + edgeOfflineCooldownMs;
-            if (now() >= localEdgeOfflineUntil) {
-              speakWithEdgeEngine('edge', sentence, utteranceId);
-              return;
-            }
-          } else if (engine === 'edge' && err && err.offline) {
-            localEdgeOfflineUntil = now() + edgeOfflineCooldownMs;
+          }
+
+          if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+            console.debug('[ChromeReader]', `TTS fallback (${engine} -> system):`, errTag);
           }
 
           if (!fallbackNoticeShown) {
             fallbackNoticeShown = true;
             const reason =
-              err && err.offline
-                ? '本地 Edge 语音服务未启动，已临时回退系统语音'
-                : `Edge 语音出错，已回退系统语音：${(err && err.message) || ''}`;
+              err && err.offline === false
+                ? `Edge 语音出错，已回退系统语音：${(err && err.message) || ''}`
+                : 'Edge 直连服务暂不可用，已临时回退系统语音';
             ui.showToast(reason, 3600);
           }
           speakViaSystemTts(sentence, utteranceId);
         }
       });
+
+      const next1 = state.sentences[state.currentIndex + 1];
+      const next2 = state.sentences[state.currentIndex + 2];
+      const next1Text = next1 ? sanitizeForTts(next1.text) : '';
+      const next2Text = next2 ? sanitizeForTts(next2.text) : '';
+      if (next1Text.trim()) edgePlayer.prefetch(next1Text, edgeOpts);
+      if (next2Text.trim()) edgePlayer.prefetch(next2Text, edgeOpts);
     }
 
     function speakCurrentSentence({ forceScroll = false } = {}) {
@@ -681,21 +965,31 @@
       }
 
       const sentence = state.sentences[state.currentIndex];
+      if (!sanitizeForTts(sentence.text).trim()) {
+        advanceToNextSentence();
+        return;
+      }
       const utteranceId = `cr-${now()}-${++utteranceCounter}`;
       state.utteranceId = utteranceId;
       state.status = 'playing';
 
-      const sentenceRanges = getLiveRangesForSentence(
-        sentence,
-        sentence.globalStart,
-        sentence.globalEnd,
-        state.currentIndex
-      );
-      highlighter.highlightSentence(sentenceRanges, { scroll: true, forceScroll });
+      if (state.mode === 'summary') {
+        if (typeof ui.updateSummaryActiveSentence === 'function') {
+          ui.updateSummaryActiveSentence(state.currentIndex);
+        }
+      } else {
+        const sentenceRanges = getLiveRangesForSentence(
+          sentence,
+          sentence.globalStart,
+          sentence.globalEnd,
+          state.currentIndex
+        );
+        highlighter.highlightSentence(sentenceRanges, { scroll: true, forceScroll });
 
-      // Proactively append following body text when approaching the end so prefetching is seamless
-      if (settings.continueReading && state.currentIndex >= state.sentences.length - 2) {
-        tryAppendFollowingContent();
+        // Proactively append following body text when approaching the end so prefetching is seamless
+        if (settings.continueReading && state.currentIndex >= state.sentences.length - 2) {
+          tryAppendFollowingContent();
+        }
       }
 
       ui.updatePlaybackState({
@@ -706,7 +1000,7 @@
       });
 
       const activeEngine = resolveActiveEngine();
-      if (activeEngine === 'edge-direct' || activeEngine === 'edge') {
+      if (activeEngine === 'edge-direct') {
         speakWithEdgeEngine(activeEngine, sentence, utteranceId);
       } else {
         speakViaSystemTts(sentence, utteranceId);
@@ -727,25 +1021,46 @@
           skippedStats: state.skippedStats
         });
       } else if (state.status === 'paused') {
+        if (state.finished) {
+          state.finished = false;
+          state.currentIndex = 0;
+        }
         speakCurrentSentence({ forceScroll: true });
       }
     }
 
+    function replayFromIndex(targetIndex) {
+      if (state.sentences.length === 0) return;
+      const clamped = Math.max(0, Math.min(state.sentences.length - 1, targetIndex));
+      state.finished = false;
+      state.currentIndex = clamped;
+      edgePlayer.stop();
+      safeSendMessage({ type: MSG.STOP_SPEAK });
+      speakCurrentSentence({ forceScroll: state.mode !== 'summary' });
+    }
+
     function jumpSentence(delta) {
-      if (state.status === 'idle' || state.sentences.length === 0) return;
+      if (state.status === 'idle' || state.status === 'loading' || state.sentences.length === 0) return;
+      state.finished = false;
       const nextIdx = Math.max(0, Math.min(state.sentences.length - 1, state.currentIndex + delta));
       state.currentIndex = nextIdx;
       if (state.status === 'playing') {
         speakCurrentSentence({ forceScroll: true });
       } else {
-        const sentence = state.sentences[state.currentIndex];
-        const ranges = getLiveRangesForSentence(
-          sentence,
-          sentence.globalStart,
-          sentence.globalEnd,
-          state.currentIndex
-        );
-        highlighter.highlightSentence(ranges, { scroll: true, forceScroll: true });
+        if (state.mode === 'summary') {
+          if (typeof ui.updateSummaryActiveSentence === 'function') {
+            ui.updateSummaryActiveSentence(state.currentIndex);
+          }
+        } else {
+          const sentence = state.sentences[state.currentIndex];
+          const ranges = getLiveRangesForSentence(
+            sentence,
+            sentence.globalStart,
+            sentence.globalEnd,
+            state.currentIndex
+          );
+          highlighter.highlightSentence(ranges, { scroll: true, forceScroll: true });
+        }
         ui.updatePlaybackState({
           isPlaying: false,
           currentIndex: state.currentIndex,
@@ -756,7 +1071,10 @@
     }
 
     function resetPlaybackState() {
+      summaryRequestSeq += 1;
       state.status = 'idle';
+      state.mode = 'read';
+      state.finished = false;
       state.utteranceId = null;
       state.sentences = [];
       state.segments = [];
@@ -772,22 +1090,62 @@
         edgePlayer.suspend();
       }
       highlighter.clear();
+      if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
       ui.hidePlayer();
     }
 
     function stopReading() {
+      const wasLoading = state.status === 'loading';
       resetPlaybackState();
+      if (wasLoading && MSG.CANCEL_LLM) {
+        safeSendMessage({ type: MSG.CANCEL_LLM });
+      }
       safeSendMessage({ type: MSG.STOP_SPEAK });
     }
 
     function finishReading() {
-      resetPlaybackState();
+      state.status = 'paused';
+      state.finished = true;
+      state.utteranceId = null;
+      if (state.sentences.length > 0) {
+        state.currentIndex = Math.min(state.currentIndex, state.sentences.length - 1);
+      }
+      edgePlayer.stop();
+      if (typeof edgePlayer.clearPrefetchCache === 'function') {
+        edgePlayer.clearPrefetchCache();
+      }
+      if (typeof edgePlayer.suspend === 'function') {
+        edgePlayer.suspend();
+      }
+      highlighter.clear();
+      ui.updatePlaybackState({
+        isPlaying: false,
+        currentIndex: state.currentIndex,
+        total: state.sentences.length,
+        skippedStats: state.skippedStats
+      });
       ui.showToast('朗读完成');
     }
 
     function handleTtsEvent(msg) {
-      if (!state.utteranceId || msg.utteranceId !== state.utteranceId) return;
       if (state.status !== 'playing') return;
+
+      if (msg.eventType === 'interrupted' || msg.eventType === 'cancelled') {
+        if (msg.utteranceId != null && msg.utteranceId !== state.utteranceId) return;
+        // Interrupted by another tab or external stop
+        edgePlayer.stop();
+        state.status = 'paused';
+        state.utteranceId = null;
+        ui.updatePlaybackState({
+          isPlaying: false,
+          currentIndex: state.currentIndex,
+          total: state.sentences.length,
+          skippedStats: state.skippedStats
+        });
+        return;
+      }
+
+      if (!state.utteranceId || msg.utteranceId !== state.utteranceId) return;
 
       const sentence = state.sentences[state.currentIndex];
       if (!sentence) return;
@@ -805,24 +1163,56 @@
       if (msg.eventType === 'error') {
         ui.showToast(`语音朗读出错：${msg.errorMessage || '请尝试切换其他声音'}`);
         stopReading();
-        return;
-      }
-
-      if (msg.eventType === 'interrupted' || msg.eventType === 'cancelled') {
-        // Interrupted by another tab or external stop
-        state.status = 'paused';
-        state.utteranceId = null;
-        ui.updatePlaybackState({
-          isPlaying: false,
-          currentIndex: state.currentIndex,
-          total: state.sentences.length,
-          skippedStats: state.skippedStats
-        });
       }
     }
 
-    // Selection floating button handling
+    // Selection floating button & context menu visibility handling
     let selectionTimer = null;
+    let lastReportedSelectionState = false;
+
+    function hasValidSelection() {
+      // 1. Native DOM selection
+      const sel = typeof win.getSelection === 'function' ? win.getSelection() : null;
+      if (sel && !sel.isCollapsed && (typeof sel.rangeCount !== 'number' || sel.rangeCount > 0)) {
+        if (normalizeSelectedText(sel.toString()).length > 0) {
+          return true;
+        }
+      }
+
+      // 2. Visible form input selection (<input> / <textarea>)
+      const activeEl = doc && doc.activeElement;
+      if (isVisibleFormInput(activeEl)) {
+        const start = activeEl.selectionStart;
+        const end = activeEl.selectionEnd;
+        if (typeof start === 'number' && typeof end === 'number' && end > start) {
+          const inputSel = String(activeEl.value || '').slice(start, end);
+          if (normalizeSelectedText(inputSel).length > 0) {
+            return true;
+          }
+        }
+      }
+
+      // 3. Rich doc editor custom selection (e.g. Feishu Docs / Notion)
+      const customEls = findCustomSelectedElements();
+      if (customEls.length > 0) {
+        const customText = customEls.map((el) => getElementText(el)).join(' ');
+        if (normalizeSelectedText(customText).length > 0) {
+          return true;
+        }
+      } else if (isRichDocSite() && findCustomSelectionOverlayRect()) {
+        return true;
+      }
+
+      return false;
+    }
+
+    function syncSelectionContextMenu({ force = false } = {}) {
+      const hasSelection = hasValidSelection();
+      if (!force && hasSelection === lastReportedSelectionState) return hasSelection;
+      lastReportedSelectionState = hasSelection;
+      safeSendMessage({ type: MSG.UPDATE_SELECTION_STATE, hasSelection });
+      return hasSelection;
+    }
 
     function checkSelectionButton() {
       if (!settings.showSelectionButton) {
@@ -835,21 +1225,52 @@
         return;
       }
 
+      const hasForeignText = (text) => {
+        const clean = (text || '').replace(/\s+/g, '');
+        if (clean.length < 3) return false;
+        const kanaCount = (clean.match(/[\u3040-\u30FF]/g) || []).length;
+        if (kanaCount >= 2) return true;
+        const hangulCount = (clean.match(/[\uAC00-\uD7AF]/g) || []).length;
+        if (hangulCount >= 2) return true;
+        const foreignCount = (clean.match(/[A-Za-z\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]/g) || [])
+          .length;
+        const cjkCount = (clean.match(/[\u4E00-\u9FFF]/g) || []).length;
+        return foreignCount >= 3 && cjkCount / clean.length < 0.5;
+      };
+
       const sel = win.getSelection();
-      if (sel && !sel.isCollapsed && sel.rangeCount > 0 && sel.toString().trim().length >= 2) {
+      const rawSelText =
+        sel && !sel.isCollapsed && sel.rangeCount > 0 ? normalizeSelectedText(sel.toString()) : '';
+      if (rawSelText.length >= 2) {
         const range = sel.getRangeAt(sel.rangeCount - 1);
         const rects = range.getClientRects();
         const lastRect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
         if (lastRect && (lastRect.width > 0 || lastRect.height > 0)) {
-          ui.showSelectionButton(lastRect.right + 8, lastRect.bottom + 8);
+          const nonWsLen = rawSelText.replace(/\s+/g, '').length;
+          ui.showSelectionButton(lastRect.right + 8, lastRect.bottom + 8, {
+            showSummary: nonWsLen >= 20,
+            showTranslate: hasForeignText(rawSelText)
+          });
           return;
         }
       }
 
       // Fallback for custom-selection editors (Feishu Docs, Notion, etc.)
-      const customRect = findCustomSelectionRect();
-      if (customRect) {
-        ui.showSelectionButton(customRect.right + 8, customRect.bottom + 8);
+      const customInfo = findCustomSelectionInfo();
+      if (customInfo) {
+        const { rect: customRect, elements: customEls } = customInfo;
+        const customText = normalizeSelectedText(
+          customEls.map((el) => getElementText(el)).join(' ')
+        );
+        if (customEls.length > 0 && !customText) {
+          ui.hideSelectionButton();
+          return;
+        }
+        const customTextLen = customText.replace(/\s+/g, '').length;
+        ui.showSelectionButton(customRect.right + 8, customRect.bottom + 8, {
+          showSummary: customEls.length === 0 ? true : customTextLen >= 20,
+          showTranslate: customEls.length === 0 ? true : hasForeignText(customText)
+        });
         return;
       }
 
@@ -861,6 +1282,8 @@
       'mouseup',
       (e) => {
         if (e.target && e.target.id === 'chrome-reader-host') return;
+        syncSelectionContextMenu();
+        if (!settings.showSelectionButton) return;
         if (selectionTimer) cancelTimeout(selectionTimer);
         selectionTimer = scheduleTimeout(checkSelectionButton, 80);
       },
@@ -868,14 +1291,43 @@
     );
 
     doc.addEventListener('selectionchange', () => {
+      syncSelectionContextMenu();
+      if (!settings.showSelectionButton) return;
       if (selectionTimer) cancelTimeout(selectionTimer);
       selectionTimer = scheduleTimeout(checkSelectionButton, 180);
     });
 
     win.addEventListener(
+      'contextmenu',
+      () => {
+        syncSelectionContextMenu();
+      },
+      true
+    );
+
+    win.addEventListener(
+      'keyup',
+      () => {
+        syncSelectionContextMenu();
+      },
+      true
+    );
+
+    win.addEventListener(
+      'focus',
+      () => {
+        syncSelectionContextMenu();
+      },
+      true
+    );
+
+    win.addEventListener(
       'mousedown',
       (e) => {
         if (e.target && e.target.id === 'chrome-reader-host') return;
+        if (e && e.button === 2) {
+          syncSelectionContextMenu();
+        }
         ui.hideSelectionButton();
       },
       true
@@ -915,8 +1367,28 @@
     );
 
     win.addEventListener('pagehide', () => {
+      if (selectionTimer) {
+        cancelTimeout(selectionTimer);
+        selectionTimer = null;
+      }
+      if (lastReportedSelectionState) {
+        lastReportedSelectionState = false;
+        safeSendMessage({ type: MSG.UPDATE_SELECTION_STATE, hasSelection: false });
+      }
+      if (state.status !== 'idle') {
+        stopReading();
+      }
       if (typeof edgePlayer.dispose === 'function') {
         edgePlayer.dispose();
+      }
+      if (typeof ui.dispose === 'function') {
+        ui.dispose();
+      }
+    });
+
+    win.addEventListener('pageshow', (e) => {
+      if (e && e.persisted) {
+        loadSettings();
       }
     });
 
@@ -927,11 +1399,55 @@
         // When all_frames is true, only let the focused frame (or top frame) handle & show empty toast
         const isFocusedFrame = doc.hasFocus();
         const isTopFrame = win === win.top;
+        const allowClipboardFallback = isFocusedFrame || (Boolean(message.fromPopup) && isTopFrame);
         if (isFocusedFrame || isTopFrame) {
           startReadingCurrentSelection({
-            allowClipboardFallback: isFocusedFrame,
-            silentIfEmpty: !isFocusedFrame
+            allowClipboardFallback,
+            silentIfEmpty: !allowClipboardFallback
           });
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+      if (message.type === MSG.START_SUMMARY_SELECTION) {
+        const isFocusedFrame = doc.hasFocus();
+        const isTopFrame = win === win.top;
+        const allowClipboardFallback = isFocusedFrame || (Boolean(message.fromPopup) && isTopFrame);
+        if (isFocusedFrame || isTopFrame) {
+          startSummaryReading({
+            scope: 'selection',
+            allowClipboardFallback,
+            silentIfEmpty: !allowClipboardFallback
+          });
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+      if (message.type === MSG.START_SUMMARY_PAGE) {
+        if (win === win.top) {
+          startSummaryReading({ scope: 'page', task: 'summary', silentIfEmpty: false });
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+      if (message.type === MSG.START_TRANSLATE_SELECTION) {
+        const isFocusedFrame = doc.hasFocus();
+        const isTopFrame = win === win.top;
+        const allowClipboardFallback = isFocusedFrame || (Boolean(message.fromPopup) && isTopFrame);
+        if (isFocusedFrame || isTopFrame) {
+          startSummaryReading({
+            scope: 'selection',
+            task: 'translate',
+            allowClipboardFallback,
+            silentIfEmpty: !allowClipboardFallback
+          });
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+      if (message.type === MSG.START_TRANSLATE_PAGE) {
+        if (win === win.top) {
+          startSummaryReading({ scope: 'page', task: 'translate', silentIfEmpty: false });
         }
         sendResponse({ ok: true });
         return false;
@@ -953,7 +1469,7 @@
       if (areaName !== 'sync') return;
       const patch = {};
       for (const [k, v] of Object.entries(changes)) {
-        patch[k] = v.newValue;
+        patch[k] = v.newValue === undefined ? DEFAULT_SETTINGS[k] : v.newValue;
       }
       applySettingsPatch(patch, { persist: false });
     });
@@ -971,15 +1487,20 @@
       loadVoices,
       updateSettings,
       startReadingCurrentSelection,
+      startSummaryReading,
+      startTranslateReading,
       getLiveRangesForSentence,
       tryAppendFollowingContent,
       speakCurrentSentence,
       togglePause,
+      replayFromIndex,
       jumpSentence,
       stopReading,
       finishReading,
       handleTtsEvent,
-      checkSelectionButton
+      checkSelectionButton,
+      hasValidSelection,
+      syncSelectionContextMenu
     };
   }
 

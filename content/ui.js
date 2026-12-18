@@ -72,6 +72,8 @@
     center: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><line x1="12" y1="2" x2="12" y2="6"></line><line x1="12" y1="18" x2="12" y2="22"></line><line x1="2" y1="12" x2="6" y2="12"></line><line x1="18" y1="12" x2="22" y2="12"></line></svg>`,
     continue: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 13 12 18 17 13"></polyline><polyline points="7 6 12 11 17 6"></polyline></svg>`,
     filter: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon></svg>`,
+    sparkle: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.5l-1.9-5.4L5 10.2l5.1-1.9L12 3z"></path></svg>`,
+    translate: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="3" y1="12" x2="21" y2="12"></line><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg>`,
     close: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`
   };
 
@@ -83,23 +85,36 @@
     * {
       box-sizing: border-box;
     }
-    .cr-sel-btn {
+    .cr-sel-group {
       position: fixed;
       z-index: 2147483647;
       display: none;
       align-items: center;
-      gap: 5px;
-      padding: 6px 11px;
+      gap: 4px;
+      padding: 3px;
       border: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 999px;
       background: rgba(17, 24, 39, 0.94);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+      backdrop-filter: blur(8px);
+      user-select: none;
+    }
+    .cr-sel-group.visible {
+      display: inline-flex;
+    }
+    .cr-sel-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 10px;
+      border: none;
+      border-radius: 999px;
+      background: transparent;
       color: #f9fafb;
       font-size: 12px;
       font-weight: 500;
       line-height: 1;
       cursor: pointer;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
-      backdrop-filter: blur(8px);
       transition: transform 0.12s ease, background 0.15s ease;
       user-select: none;
     }
@@ -107,21 +122,131 @@
       background: #2563eb;
       transform: translateY(-1px);
     }
-    .cr-sel-btn.visible {
+    .cr-sel-btn.summary:hover {
+      background: #7c3aed;
+    }
+    .cr-sel-btn.translate:hover {
+      background: #0d9488;
+    }
+
+    .cr-summary-card {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      width: 100%;
+      padding: 6px 12px 10px;
+      margin-bottom: 4px;
+      border-radius: 10px;
+      background: rgba(30, 41, 59, 0.92);
+      border: 1px solid rgba(139, 92, 246, 0.35);
+      color: #e2e8f0;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .cr-summary-card.visible {
+      display: flex;
+    }
+    .cr-summary-card.collapsed .cr-summary-body,
+    .cr-summary-card.collapsed .cr-summary-resizer {
+      display: none;
+    }
+    .cr-summary-card.collapsed {
+      padding: 7px 12px;
+      gap: 0;
+    }
+    .cr-summary-resizer {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 10px;
+      margin: -2px 0 2px;
+      cursor: ns-resize;
+    }
+    .cr-summary-resizer::after {
+      content: '';
+      width: 38px;
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.38);
+      transition: background 0.15s ease, width 0.15s ease;
+    }
+    .cr-summary-resizer:hover::after {
+      width: 52px;
+      background: rgba(167, 139, 250, 0.85);
+    }
+    .cr-summary-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #c4b5fd;
+      cursor: grab;
+    }
+    .cr-summary-head:active {
+      cursor: grabbing;
+    }
+    .cr-summary-actions {
       display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .cr-summary-copy {
+      padding: 2px 7px;
+      border: 1px solid rgba(196, 181, 253, 0.35);
+      border-radius: 6px;
+      background: transparent;
+      color: #ddd6fe;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .cr-summary-copy:hover {
+      background: rgba(139, 92, 246, 0.25);
+    }
+    .cr-summary-body {
+      max-height: calc(85vh - 108px);
+      overflow-y: auto;
+      padding-right: 4px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+      cursor: text;
+    }
+    .cr-sum-para {
+      margin: 0 0 7px;
+    }
+    .cr-sum-para:last-child {
+      margin-bottom: 0;
+    }
+    .cr-sum-sent {
+      border-radius: 4px;
+      padding: 1px 2px;
+      transition: background 0.15s ease, box-shadow 0.15s ease;
+    }
+    .cr-sum-sent.cursor-selected {
+      background: rgba(56, 189, 248, 0.24);
+      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55);
+      color: #f8fafc;
+    }
+    .cr-sum-sent.active {
+      background: rgba(139, 92, 246, 0.42);
+      color: #ffffff;
     }
 
     .cr-player {
       position: fixed;
-      left: 50%;
+      right: 20px;
       bottom: 20px;
-      transform: translateX(-50%);
       z-index: 2147483647;
       display: none;
       flex-direction: column;
       gap: 6px;
-      max-width: calc(100vw - 24px);
-      padding: 8px 12px;
+      width: max-content;
+      max-width: min(490px, calc(100vw - 24px));
+      padding: 8px 10px;
       border: 1px solid rgba(255, 255, 255, 0.14);
       border-radius: 14px;
       background: rgba(15, 23, 42, 0.92);
@@ -131,27 +256,54 @@
       backdrop-filter: blur(12px);
       user-select: none;
     }
+    .cr-player.summary-open {
+      width: min(480px, calc(100vw - 24px));
+    }
+    .cr-player.dragging {
+      cursor: grabbing;
+    }
+    .cr-drag-handle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 28px;
+      color: #64748b;
+      cursor: grab;
+      font-size: 13px;
+      letter-spacing: -2px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+    .cr-drag-handle:hover {
+      color: #cbd5e1;
+    }
+    .cr-drag-handle:active {
+      cursor: grabbing;
+    }
     .cr-player.visible {
       display: flex;
     }
     .cr-row {
       display: flex;
       align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
+      gap: 5px;
+      flex-wrap: nowrap;
+      width: 100%;
     }
     .cr-icon-btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 30px;
-      height: 30px;
+      width: 28px;
+      height: 28px;
       padding: 0;
       border: none;
       border-radius: 8px;
       background: rgba(255, 255, 255, 0.08);
       color: #f8fafc;
       cursor: pointer;
+      flex-shrink: 0;
       transition: background 0.15s ease, color 0.15s ease;
     }
     .cr-icon-btn:hover {
@@ -164,32 +316,55 @@
     .cr-icon-btn.primary:hover {
       background: #2563eb;
     }
-    .cr-pill-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      height: 30px;
-      padding: 0 9px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 8px;
-      background: rgba(255, 255, 255, 0.07);
-      color: #e2e8f0;
-      font-size: 12px;
-      cursor: pointer;
-      transition: background 0.15s ease;
-    }
-    .cr-pill-btn:hover {
-      background: rgba(255, 255, 255, 0.16);
-    }
-    .cr-pill-btn.active {
-      border-color: #60a5fa;
+    .cr-icon-btn.active {
+      border: 1px solid #60a5fa;
       background: rgba(59, 130, 246, 0.28);
       color: #ffffff;
     }
+    .cr-voice-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      height: 28px;
+      padding: 0 7px;
+      gap: 3px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 8px;
+      background: rgba(30, 41, 59, 0.95);
+      color: #f8fafc;
+      font-size: 12px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .cr-voice-wrap:hover {
+      border-color: rgba(255, 255, 255, 0.3);
+    }
+    .cr-voice-label {
+      max-width: 52px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .cr-voice-caret {
+      font-size: 10px;
+      color: #94a3b8;
+      pointer-events: none;
+    }
+    .cr-voice-wrap .cr-select {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0;
+      padding: 0;
+      border: none;
+      cursor: pointer;
+    }
     .cr-select {
-      height: 30px;
-      max-width: 170px;
-      padding: 0 8px;
+      height: 28px;
+      max-width: 60px;
+      padding: 0 5px;
       border: 1px solid rgba(255, 255, 255, 0.14);
       border-radius: 8px;
       background: rgba(30, 41, 59, 0.95);
@@ -197,17 +372,20 @@
       font-size: 12px;
       outline: none;
       cursor: pointer;
+      flex-shrink: 0;
     }
     .cr-select:hover {
       border-color: rgba(255, 255, 255, 0.3);
     }
     .cr-progress {
-      min-width: 48px;
+      min-width: 36px;
       text-align: center;
       font-variant-numeric: tabular-nums;
       color: #cbd5e1;
       font-size: 12px;
       padding: 0 2px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .cr-divider {
       width: 1px;
@@ -299,6 +477,38 @@
       this._pendingSettings = null;
       this._pendingPlaybackState = null;
       this._pendingUserScrollPaused = null;
+      this._activeDragCleanup = null;
+      this._activeResizeCleanup = null;
+    }
+
+    _cleanupActivePointerInteractions() {
+      if (typeof this._activeDragCleanup === 'function') {
+        const cleanup = this._activeDragCleanup;
+        this._activeDragCleanup = null;
+        cleanup();
+      }
+      if (typeof this._activeResizeCleanup === 'function') {
+        const cleanup = this._activeResizeCleanup;
+        this._activeResizeCleanup = null;
+        cleanup();
+      }
+    }
+
+    _clampPlayerTopToViewport() {
+      if (!this.host || !this.els || !this.els.player) return;
+      const player = this.els.player;
+      if (!player.style.top || player.style.top === 'auto') return;
+      const currentTop = parseFloat(player.style.top);
+      if (!Number.isFinite(currentTop)) return;
+      const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
+      const rect = typeof player.getBoundingClientRect === 'function' ? player.getBoundingClientRect() : null;
+      const playerHeight =
+        rect && typeof rect.height === 'number' && rect.height > 0
+          ? rect.height
+          : (parseFloat(this.els.summaryBody && this.els.summaryBody.style.height) || 0) + 108;
+      const maxTop = Math.max(8, Math.round(winHeight - playerHeight - 8));
+      const clampedTop = Math.max(8, Math.min(maxTop, Math.round(currentTop)));
+      player.style.top = `${clampedTop}px`;
     }
 
     _ensureMounted() {
@@ -333,7 +543,10 @@
       styleEl.textContent = STYLES;
       this.shadow.appendChild(styleEl);
 
-      // 1. Selection trigger button
+      // 1. Selection trigger pill group (朗读 | 说重点)
+      const selGroup = document.createElement('div');
+      selGroup.className = 'cr-sel-group';
+
       const selBtn = document.createElement('button');
       selBtn.className = 'cr-sel-btn';
       selBtn.type = 'button';
@@ -348,7 +561,41 @@
         this.hideSelectionButton();
         this.callbacks.onReadSelection && this.callbacks.onReadSelection();
       });
-      this.shadow.appendChild(selBtn);
+
+      const selSummaryBtn = document.createElement('button');
+      selSummaryBtn.className = 'cr-sel-btn summary';
+      selSummaryBtn.type = 'button';
+      selSummaryBtn.innerHTML = `${ICONS.sparkle}<span>说重点</span>`;
+      selSummaryBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      selSummaryBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.hideSelectionButton();
+        this.callbacks.onSummarizeSelection && this.callbacks.onSummarizeSelection();
+      });
+
+      const selTranslateBtn = document.createElement('button');
+      selTranslateBtn.className = 'cr-sel-btn translate';
+      selTranslateBtn.type = 'button';
+      selTranslateBtn.innerHTML = `${ICONS.translate}<span>译读</span>`;
+      selTranslateBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      selTranslateBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.hideSelectionButton();
+        this.callbacks.onTranslateSelection && this.callbacks.onTranslateSelection();
+      });
+
+      selGroup.appendChild(selBtn);
+      selGroup.appendChild(selTranslateBtn);
+      selGroup.appendChild(selSummaryBtn);
+      this.shadow.appendChild(selGroup);
 
       // 2. Floating mini player
       const skipCheckboxesHtml = this.skipSpecs
@@ -366,17 +613,35 @@
           ${skipCheckboxesHtml}
           <label class="cr-check"><input type="checkbox" id="cr-opt-center" />自动居中高亮</label>
         </div>
+        <div class="cr-summary-card" id="cr-summary-card">
+          <div class="cr-summary-resizer" id="cr-summary-resizer" title="向上拖拽扩大文本显示区"></div>
+          <div class="cr-summary-head">
+            <span id="cr-summary-title">AI 重点摘要</span>
+            <div class="cr-summary-actions" id="cr-summary-actions">
+              <button class="cr-summary-copy" id="cr-summary-replay" type="button" title="从头重听摘要">重听</button>
+              <button class="cr-summary-copy" id="cr-summary-cursor" type="button" title="从摘要中光标/点击位置开始朗读">从光标开始</button>
+              <button class="cr-summary-copy" id="cr-summary-copy" type="button" title="复制摘要文本">复制</button>
+              <button class="cr-summary-copy" id="cr-summary-toggle" type="button" title="收起或展开摘要正文">收起</button>
+            </div>
+          </div>
+          <div class="cr-summary-body" id="cr-summary-body"></div>
+        </div>
         <div class="cr-row">
+          <span class="cr-drag-handle" id="cr-drag-handle" title="按住拖拽移动">⋮⋮</span>
           <button class="cr-icon-btn" id="cr-prev" title="上一句">${ICONS.prev}</button>
           <button class="cr-icon-btn primary" id="cr-toggle" title="暂停 / 继续">${ICONS.pause}</button>
           <button class="cr-icon-btn" id="cr-next" title="下一句">${ICONS.next}</button>
           <span class="cr-progress" id="cr-progress">0 / 0</span>
           <div class="cr-divider"></div>
-          <select class="cr-select" id="cr-voice" title="临时切换当前页声音（不改全局默认）"></select>
-          <select class="cr-select" id="cr-rate" title="临时调整当前页语速（不改全局默认）" style="max-width:74px;"></select>
-          <button class="cr-pill-btn" id="cr-continue" title="开启后：读完选中内容会继续向后朗读正文直到全文结束">${ICONS.continue}<span>连读</span></button>
-          <button class="cr-pill-btn" id="cr-center" title="将当前朗读文字居中">${ICONS.center}<span>居中</span></button>
-          <button class="cr-pill-btn" id="cr-filter" title="智能跳过设置">${ICONS.filter}<span>过滤</span></button>
+          <div class="cr-voice-wrap" title="临时切换当前页声音（不改全局默认）">
+            <span class="cr-voice-label" id="cr-voice-label">声音</span>
+            <span class="cr-voice-caret">▾</span>
+            <select class="cr-select" id="cr-voice" title="临时切换当前页声音（不改全局默认）"></select>
+          </div>
+          <select class="cr-select" id="cr-rate" title="临时调整当前页语速（不改全局默认）" style="max-width:62px;"></select>
+          <button class="cr-icon-btn" id="cr-continue" title="连读全文：读完选中内容后继续朗读正文">${ICONS.continue}</button>
+          <button class="cr-icon-btn" id="cr-center" title="将当前朗读文字居中">${ICONS.center}</button>
+          <button class="cr-icon-btn" id="cr-filter" title="智能跳过设置">${ICONS.filter}</button>
           <button class="cr-icon-btn" id="cr-stop" title="停止并关闭">${ICONS.close}</button>
         </div>
         <div class="cr-meta-row" id="cr-meta-row">
@@ -395,9 +660,22 @@
 
       const q = (sel) => this.shadow.querySelector(sel);
       this.els = {
+        selGroup,
         selBtn,
+        selTranslateBtn,
+        selSummaryBtn,
         player,
         toast,
+        summaryCard: q('#cr-summary-card'),
+        summaryResizer: q('#cr-summary-resizer'),
+        summaryTitle: q('#cr-summary-title'),
+        summaryActions: q('#cr-summary-actions'),
+        summaryReplayBtn: q('#cr-summary-replay'),
+        summaryCursorBtn: q('#cr-summary-cursor'),
+        summaryCopyBtn: q('#cr-summary-copy'),
+        summaryToggleBtn: q('#cr-summary-toggle'),
+        summaryBody: q('#cr-summary-body'),
+        voiceLabel: q('#cr-voice-label'),
         popover: q('#cr-popover'),
         prevBtn: q('#cr-prev'),
         toggleBtn: q('#cr-toggle'),
@@ -451,6 +729,7 @@
       });
 
       els.voiceSelect.addEventListener('change', () => {
+        this._syncVoiceShortLabel();
         callbacks.onVoiceChange && callbacks.onVoiceChange(els.voiceSelect.value);
       });
 
@@ -473,13 +752,189 @@
         bindToggle(els[spec.prop], spec.key);
       }
       bindToggle(els.optCenter, 'autoCenter');
+
+      if (els.summaryReplayBtn) {
+        els.summaryReplayBtn.addEventListener('click', () => {
+          callbacks.onSummaryReplay && callbacks.onSummaryReplay();
+        });
+      }
+
+      if (els.summaryCursorBtn) {
+        els.summaryCursorBtn.addEventListener('mousedown', (e) => {
+          if (e && e.preventDefault) e.preventDefault();
+        });
+        els.summaryCursorBtn.addEventListener('click', () => {
+          const idx = this.getSummaryCursorIndex();
+          callbacks.onSummaryPlayFrom && callbacks.onSummaryPlayFrom(idx);
+        });
+      }
+
+      if (els.summaryToggleBtn) {
+        els.summaryToggleBtn.addEventListener('click', () => {
+          const hasExplicitTop = Boolean(els.player.style.top && els.player.style.top !== 'auto');
+          const prevRect =
+            hasExplicitTop && typeof els.player.getBoundingClientRect === 'function'
+              ? els.player.getBoundingClientRect()
+              : null;
+
+          const nextCollapsed = !els.summaryCard.classList.contains('collapsed');
+          els.summaryCard.classList.toggle('collapsed', nextCollapsed);
+          els.summaryToggleBtn.textContent = nextCollapsed ? '展开' : '收起';
+
+          if (prevRect && typeof els.player.getBoundingClientRect === 'function') {
+            const nextRect = els.player.getBoundingClientRect();
+            const prevBottom =
+              typeof prevRect.bottom === 'number' ? prevRect.bottom : prevRect.top + prevRect.height;
+            const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
+            const maxTop = Math.max(8, Math.round(winHeight - nextRect.height - 8));
+            const nextTop = Math.max(8, Math.min(maxTop, Math.round(prevBottom - nextRect.height)));
+            els.player.style.top = `${nextTop}px`;
+          }
+        });
+      }
+
+      if (els.summaryCopyBtn) {
+        els.summaryCopyBtn.addEventListener('click', () => {
+          const text = this._summaryPlainText || '';
+          if (!text) return;
+          try {
+            if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+              Promise.resolve(navigator.clipboard.writeText(text))
+                .then(() => this.showToast('已复制重点摘要'))
+                .catch(() => this.showToast('复制失败，请手动选中复制'));
+            }
+          } catch {
+            this.showToast('复制失败，请手动选中复制');
+          }
+        });
+      }
+
+      // Upward resize handle on top of summary card
+      if (els.summaryResizer) {
+        els.summaryResizer.addEventListener('mousedown', (e) => {
+          if (e && typeof e.button === 'number' && e.button !== 0) return;
+          if (e && e.preventDefault) e.preventDefault();
+          if (e && e.stopPropagation) e.stopPropagation();
+
+          const body = els.summaryBody;
+          if (!body) return;
+          this._cleanupActivePointerInteractions();
+          const bodyRect =
+            typeof body.getBoundingClientRect === 'function'
+              ? body.getBoundingClientRect()
+              : { height: 180 };
+          const startY = e.clientY;
+          const startHeight = bodyRect.height || parseInt(body.style.height, 10) || 180;
+          const hasExplicitTop = Boolean(els.player.style.top && els.player.style.top !== 'auto');
+          const startPlayerTop = hasExplicitTop ? parseFloat(els.player.style.top) : null;
+
+          const onResizeMove = (moveEv) => {
+            const maxH = Math.max(180, (window.innerHeight || 800) - 140);
+            const deltaUp = startY - moveEv.clientY;
+            const nextH = Math.max(90, Math.min(maxH, Math.round(startHeight + deltaUp)));
+            body.style.height = `${nextH}px`;
+            body.style.maxHeight = `${nextH}px`;
+            if (hasExplicitTop && Number.isFinite(startPlayerTop)) {
+              const actualDelta = nextH - startHeight;
+              els.player.style.top = `${Math.max(8, Math.round(startPlayerTop - actualDelta))}px`;
+            }
+          };
+
+          const onResizeUp = () => {
+            if (this._activeResizeCleanup === onResizeUp) {
+              this._activeResizeCleanup = null;
+            }
+            window.removeEventListener('mousemove', onResizeMove);
+            window.removeEventListener('mouseup', onResizeUp);
+            window.removeEventListener('blur', onResizeUp);
+          };
+
+          this._activeResizeCleanup = onResizeUp;
+          window.addEventListener('mousemove', onResizeMove);
+          window.addEventListener('mouseup', onResizeUp);
+          window.addEventListener('blur', onResizeUp);
+        });
+      }
+
+      // Draggable floating player (initially anchored at bottom-right)
+      const isInteractiveTarget = (target) => {
+        if (!target) return false;
+        if (typeof target.closest === 'function') {
+          return Boolean(
+            target.closest(
+              'button, select, input, label, textarea, .cr-summary-body, .cr-summary-resizer, .cr-popover'
+            )
+          );
+        }
+        const tag = (target.tagName || '').toUpperCase();
+        return ['BUTTON', 'SELECT', 'INPUT', 'LABEL', 'TEXTAREA'].includes(tag);
+      };
+
+      els.player.addEventListener('mousedown', (e) => {
+        if (e && typeof e.button === 'number' && e.button !== 0) return;
+        if (isInteractiveTarget(e && e.target)) return;
+        if (typeof els.player.getBoundingClientRect !== 'function') return;
+        this._cleanupActivePointerInteractions();
+
+        const rect = els.player.getBoundingClientRect();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const startLeft = rect.left;
+        const startTop = rect.top;
+        const width = rect.width || 320;
+        const height = rect.height || 48;
+
+        els.player.style.left = `${startLeft}px`;
+        els.player.style.top = `${startTop}px`;
+        els.player.style.right = 'auto';
+        els.player.style.bottom = 'auto';
+        els.player.classList.add('dragging');
+        if (e.preventDefault) e.preventDefault();
+
+        const onMove = (moveEv) => {
+          const maxLeft = Math.max(8, (window.innerWidth || 1280) - width - 8);
+          const maxTop = Math.max(8, (window.innerHeight || 800) - height - 8);
+          const nextLeft = Math.max(8, Math.min(maxLeft, startLeft + (moveEv.clientX - startX)));
+          const nextTop = Math.max(8, Math.min(maxTop, startTop + (moveEv.clientY - startY)));
+          els.player.style.left = `${Math.round(nextLeft)}px`;
+          els.player.style.top = `${Math.round(nextTop)}px`;
+        };
+
+        const onUp = () => {
+          if (this._activeDragCleanup === onUp) {
+            this._activeDragCleanup = null;
+          }
+          els.player.classList.remove('dragging');
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          window.removeEventListener('blur', onUp);
+        };
+
+        this._activeDragCleanup = onUp;
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        window.addEventListener('blur', onUp);
+      });
     }
 
-    showSelectionButton(x, y) {
+    showSelectionButton(x, y, { showSummary = true, showTranslate = true } = {}) {
       this._ensureMounted();
+      const group = this.els.selGroup;
       const btn = this.els.selBtn;
-      const clampedX = Math.max(12, Math.min(window.innerWidth - 96, x));
+      if (this.els.selTranslateBtn) {
+        this.els.selTranslateBtn.style.display = showTranslate ? '' : 'none';
+      }
+      if (this.els.selSummaryBtn) {
+        this.els.selSummaryBtn.style.display = showSummary ? '' : 'none';
+      }
+      const estWidth = 90 + (showTranslate ? 64 : 0) + (showSummary ? 74 : 0);
+      const clampedX = Math.max(12, Math.min(window.innerWidth - estWidth, x));
       const clampedY = Math.max(12, Math.min(window.innerHeight - 44, y));
+      if (group) {
+        group.style.left = `${clampedX}px`;
+        group.style.top = `${clampedY}px`;
+        group.classList.add('visible');
+      }
       btn.style.left = `${clampedX}px`;
       btn.style.top = `${clampedY}px`;
       btn.classList.add('visible');
@@ -487,7 +942,182 @@
 
     hideSelectionButton() {
       if (!this.host) return;
+      if (this.els.selGroup) this.els.selGroup.classList.remove('visible');
       this.els.selBtn.classList.remove('visible');
+    }
+
+    showSummaryLoading(label = '正在提炼重点...') {
+      this._ensureMounted();
+      this._summaryPlainText = '';
+      this._summarySpanEls = [];
+      this._lastClickedSummaryIdx = -1;
+      this.els.summaryTitle.textContent = label;
+      this.els.summaryBody.textContent = 'AI 正在阅读并提炼核心要点，请稍候...';
+      this.els.summaryBody.style.height = '';
+      this.els.summaryBody.style.maxHeight = '';
+      if (this.els.summaryActions) this.els.summaryActions.style.display = 'none';
+      if (this.els.summaryCopyBtn) this.els.summaryCopyBtn.style.display = 'none';
+      this.els.summaryCard.classList.remove('collapsed');
+      if (this.els.summaryToggleBtn) this.els.summaryToggleBtn.textContent = '收起';
+      this.els.summaryCard.classList.add('visible');
+      this.els.player.classList.add('summary-open');
+      this._clampPlayerTopToViewport();
+    }
+
+    showSummaryContent({ title = 'AI 重点摘要', sentences = [], activeIndex = 0 } = {}) {
+      this._ensureMounted();
+      const paraMap = new Map();
+      sentences.forEach((s, idx) => {
+        const pIdx = s && typeof s.paraIndex === 'number' ? s.paraIndex : 0;
+        if (!paraMap.has(pIdx)) paraMap.set(pIdx, []);
+        paraMap.get(pIdx).push({ sentence: s, idx });
+      });
+      this._summaryPlainText = [...paraMap.values()]
+        .map((items) =>
+          items.map(({ sentence }) => (typeof sentence === 'string' ? sentence : sentence.text)).join(' ')
+        )
+        .join('\n\n');
+      this._summarySpanEls = [];
+      this._lastClickedSummaryIdx = -1;
+      this.els.summaryTitle.textContent = title;
+      const body = this.els.summaryBody;
+      while (body.firstChild) body.removeChild(body.firstChild);
+      for (const items of paraMap.values()) {
+        const paraEl = document.createElement('div');
+        paraEl.className = 'cr-sum-para';
+        items.forEach(({ sentence, idx }, localIdx) => {
+          const span = document.createElement('span');
+          span.className = `cr-sum-sent${idx === activeIndex ? ' active' : ''}`;
+          if (typeof span.setAttribute === 'function') {
+            span.setAttribute('data-sum-idx', String(idx));
+          }
+          const txt = typeof sentence === 'string' ? sentence : sentence.text;
+          span.textContent = localIdx < items.length - 1 ? `${txt} ` : txt;
+          span.addEventListener('mousedown', () => {
+            this._markSummaryCursorSentence(idx);
+          });
+          span.addEventListener('click', () => {
+            this._markSummaryCursorSentence(idx);
+          });
+          paraEl.appendChild(span);
+          this._summarySpanEls[idx] = span;
+        });
+        body.appendChild(paraEl);
+      }
+      if (this.els.summaryActions) this.els.summaryActions.style.display = '';
+      if (this.els.summaryCopyBtn) this.els.summaryCopyBtn.style.display = '';
+      this.els.summaryCard.classList.remove('collapsed');
+      if (this.els.summaryToggleBtn) this.els.summaryToggleBtn.textContent = '收起';
+      const defaultBodyHeight = Math.max(
+        140,
+        Math.round(((window && window.innerHeight) || 800) * 0.618 - 108)
+      );
+      body.style.height = `${defaultBodyHeight}px`;
+      body.style.maxHeight = `${defaultBodyHeight}px`;
+      this.els.summaryCard.classList.add('visible');
+      this.els.player.classList.add('summary-open');
+      this._clampPlayerTopToViewport();
+      if (body && typeof body.scrollTop === 'number') body.scrollTop = 0;
+      this._scrollSummaryToActive(activeIndex);
+    }
+
+    getSummaryCursorIndex() {
+      const findIdxFromNode = (node) => {
+        let cur = node;
+        while (cur) {
+          if (this._summarySpanEls) {
+            const found = this._summarySpanEls.indexOf(cur);
+            if (found >= 0) return found;
+          }
+          if (typeof cur.getAttribute === 'function') {
+            const attr = cur.getAttribute('data-sum-idx');
+            if (attr !== null && attr !== '') {
+              const parsed = parseInt(attr, 10);
+              if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+            }
+          }
+          cur = cur.parentNode || cur.parentElement || null;
+        }
+        return -1;
+      };
+
+      const trySel = (sel) => {
+        if (!sel || !sel.anchorNode) return -1;
+        return findIdxFromNode(sel.anchorNode);
+      };
+
+      try {
+        if (this.shadow && typeof this.shadow.getSelection === 'function') {
+          const idx = trySel(this.shadow.getSelection());
+          if (idx >= 0) return idx;
+        }
+      } catch {
+        // Ignore
+      }
+      try {
+        if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+          const idx = trySel(window.getSelection());
+          if (idx >= 0) return idx;
+        }
+      } catch {
+        // Ignore
+      }
+      return typeof this._lastClickedSummaryIdx === 'number' ? this._lastClickedSummaryIdx : -1;
+    }
+
+    _scrollSummaryToActive(activeIndex) {
+      const activeSpan = this._summarySpanEls && this._summarySpanEls[activeIndex];
+      const container = this.els && this.els.summaryBody;
+      if (!activeSpan || !container) return;
+      if (
+        typeof activeSpan.getBoundingClientRect === 'function' &&
+        typeof container.getBoundingClientRect === 'function'
+      ) {
+        const spanRect = activeSpan.getBoundingClientRect();
+        const boxRect = container.getBoundingClientRect();
+        const currentTop = Number(container.scrollTop) || 0;
+        const targetTop = Math.max(
+          0,
+          currentTop + (spanRect.top - boxRect.top) - (boxRect.height - spanRect.height) / 2
+        );
+        if (typeof container.scrollTo === 'function') {
+          container.scrollTo({ top: targetTop, behavior: 'smooth' });
+        } else {
+          container.scrollTop = targetTop;
+        }
+      } else if (typeof activeSpan.scrollIntoView === 'function') {
+        activeSpan.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      }
+    }
+
+    _markSummaryCursorSentence(cursorIdx) {
+      this._lastClickedSummaryIdx = cursorIdx;
+      if (!this._summarySpanEls || this._summarySpanEls.length === 0) return;
+      this._summarySpanEls.forEach((span, idx) => {
+        span.classList.toggle('cursor-selected', idx === cursorIdx);
+      });
+    }
+
+    updateSummaryActiveSentence(activeIndex) {
+      if (!this.host || !this._summarySpanEls || this._summarySpanEls.length === 0) return;
+      this._summarySpanEls.forEach((span, idx) => {
+        span.classList.toggle('active', idx === activeIndex);
+        if (idx === activeIndex) {
+          span.classList.remove('cursor-selected');
+        }
+      });
+      this._scrollSummaryToActive(activeIndex);
+    }
+
+    hideSummaryCard() {
+      this._cleanupActivePointerInteractions();
+      this._summaryPlainText = '';
+      this._summarySpanEls = [];
+      this._lastClickedSummaryIdx = -1;
+      if (!this.host || !this.els.summaryCard) return;
+      this.els.summaryCard.classList.remove('visible');
+      if (this.els.summaryBody) this.els.summaryBody.textContent = '';
+      if (this.els.player) this.els.player.classList.remove('summary-open');
     }
 
     showPlayer() {
@@ -496,11 +1126,26 @@
     }
 
     hidePlayer() {
+      this._cleanupActivePointerInteractions();
       this.popoverOpen = false;
       if (!this.host) return;
       this.els.player.classList.remove('visible');
       this.els.popover.classList.remove('visible');
       this.els.filterBtn.classList.remove('active');
+      this.hideSummaryCard();
+    }
+
+    dispose() {
+      if (this.toastTimer) {
+        clearTimeout(this.toastTimer);
+        this.toastTimer = null;
+      }
+      this._cleanupActivePointerInteractions();
+      this.hideSelectionButton();
+      this.hidePlayer();
+      if (this.host && this.els && this.els.toast) {
+        this.els.toast.classList.remove('visible');
+      }
     }
 
     setVoices(voices, selectedVoiceName, opts = {}) {
@@ -537,6 +1182,22 @@
       } else if (select.options.length > 0) {
         select.selectedIndex = 0;
       }
+      this._syncVoiceShortLabel();
+    }
+
+    _syncVoiceShortLabel() {
+      if (!this.els || !this.els.voiceLabel || !this.els.voiceSelect) return;
+      const select = this.els.voiceSelect;
+      const opts = [...(select.options || [])];
+      const matched =
+        opts.find((o) => o.value === select.value) || opts[select.selectedIndex] || opts[0];
+      const raw = matched ? (matched.textContent || matched.value || '').trim() : '';
+      if (!raw || raw.startsWith('系统默认')) {
+        this.els.voiceLabel.textContent = '默认';
+        return;
+      }
+      const shortName = raw.split(/\s*[·[\]()（）]\s*/)[0].trim();
+      this.els.voiceLabel.textContent = shortName.slice(0, 6) || '声音';
     }
 
     syncSettings(settings) {
@@ -547,7 +1208,10 @@
     }
 
     _applySettings(settings) {
-      const isEdge = settings.ttsEngine === 'edge' || settings.ttsEngine === 'edge-direct';
+      const isEdge =
+        globalScope.ChromeReaderDefaults && typeof globalScope.ChromeReaderDefaults.isEdgeEngine === 'function'
+          ? globalScope.ChromeReaderDefaults.isEdgeEngine(settings.ttsEngine)
+          : settings.ttsEngine !== 'system';
       const activeVoice = isEdge ? settings.edgeVoiceName || '' : settings.voiceName || '';
       if (
         this.els.voiceSelect.options.length > 0 &&
@@ -555,6 +1219,7 @@
       ) {
         this.els.voiceSelect.value = activeVoice;
       }
+      this._syncVoiceShortLabel();
       const rateStr = String(settings.rate || 1.0);
       if ([...this.els.rateSelect.options].some((o) => o.value === rateStr)) {
         this.els.rateSelect.value = rateStr;

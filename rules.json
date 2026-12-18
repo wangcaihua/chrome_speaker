@@ -44,7 +44,7 @@
       ]
     },
     "condition": {
-      "urlFilter": "||speech.platform.bing.com/",
+      "urlFilter": "||speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1",
       "resourceTypes": ["websocket", "xmlhttprequest", "other"]
     }
   }

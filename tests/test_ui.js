@@ -34,6 +34,7 @@ function createClassList() {
 function createMockNode(tagName, id = '') {
   const listeners = {};
   const children = [];
+  const attrs = {};
   let _innerHTML = '';
   const node = {
     tagName: String(tagName || 'div').toUpperCase(),
@@ -43,6 +44,7 @@ function createMockNode(tagName, id = '') {
     value: '',
     checked: false,
     selectedIndex: -1,
+    parentNode: null,
     style: {},
     classList: createClassList(),
     _className: '',
@@ -57,6 +59,9 @@ function createMockNode(tagName, id = '') {
     },
     textContent: '',
     children,
+    get firstChild() {
+      return children[0] || null;
+    },
     get options() {
       return children.filter((c) => c.tagName === 'OPTION');
     },
@@ -72,11 +77,27 @@ function createMockNode(tagName, id = '') {
       let match;
       while ((match = idRe.exec(_innerHTML))) {
         const child = createMockNode(match[1], match[3]);
+        child.parentNode = node;
         children.push(child);
       }
     },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    },
     appendChild(child) {
+      child.parentNode = node;
       children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) {
+        children.splice(idx, 1);
+        child.parentNode = null;
+      }
       return child;
     },
     remove() {
@@ -458,6 +479,689 @@ test('updatePlaybackState, setUserScrollPaused, syncSettings (system engine), an
     // Unpause scroll hides metaRow when skipBadge is empty
     ui.setUserScrollPaused(false);
     assert.equal(ui.els.metaRow.classList.contains('visible'), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Summary UI: selection summary button, loading card, active sentence highlight, copy button, and hide', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    let summarizeClicked = 0;
+    let replayClicked = 0;
+    const playFromCalls = [];
+    const ui = new ReaderUI({
+      onSummarizeSelection: () => {
+        summarizeClicked += 1;
+      },
+      onSummaryReplay: () => {
+        replayClicked += 1;
+      },
+      onSummaryPlayFrom: (idx) => {
+        playFromCalls.push(idx);
+      }
+    });
+
+    ui.showSelectionButton(200, 120, { showSummary: false });
+    assert.equal(ui.els.selGroup.classList.contains('visible'), true);
+    assert.equal(ui.els.selSummaryBtn.style.display, 'none');
+
+    ui.showSelectionButton(200, 120, { showSummary: true });
+    assert.equal(ui.els.selSummaryBtn.style.display, '');
+    ui.els.selSummaryBtn.dispatch('mousedown', { preventDefault() {}, stopPropagation() {} });
+    ui.els.selSummaryBtn.dispatch('click', { preventDefault() {}, stopPropagation() {} });
+    assert.equal(summarizeClicked, 1);
+    assert.equal(ui.els.selGroup.classList.contains('visible'), false);
+
+    ui.showPlayer();
+    ui.showSummaryLoading('正在提炼全文重点...');
+    assert.equal(ui.els.summaryCard.classList.contains('visible'), true);
+    assert.equal(ui.els.summaryTitle.textContent, '正在提炼全文重点...');
+    assert.equal(ui.els.summaryCopyBtn.style.display, 'none');
+
+    ui.showSummaryContent({
+      title: 'AI 全文重点 · gpt-4o-mini',
+      sentences: [{ text: '第一要点。' }, { text: '第二要点。' }],
+      activeIndex: 0
+    });
+    assert.equal(ui.els.summaryTitle.textContent, 'AI 全文重点 · gpt-4o-mini');
+    assert.equal(ui.els.summaryCopyBtn.style.display, '');
+    assert.equal(ui._summarySpanEls.length, 2);
+    assert.equal(ui._summarySpanEls[0].classList.contains('active'), true);
+    assert.equal(ui._summarySpanEls[1].classList.contains('active'), false);
+
+    const scrolled = [];
+    ui.els.summaryBody.scrollTop = 20;
+    ui.els.summaryBody.getBoundingClientRect = () => ({ top: 100, height: 180 });
+    ui.els.summaryBody.scrollTo = (opts) => scrolled.push(opts);
+    ui._summarySpanEls[1].getBoundingClientRect = () => ({ top: 260, height: 20 });
+
+    ui.updateSummaryActiveSentence(1);
+    assert.equal(ui._summarySpanEls[0].classList.contains('active'), false);
+    assert.equal(ui._summarySpanEls[1].classList.contains('active'), true);
+    assert.equal(scrolled.length, 1);
+    assert.equal(scrolled[0].top, 100);
+    assert.equal(scrolled[0].behavior, 'smooth');
+
+    // Summary Replay & Play-from-cursor buttons
+    ui.els.summaryReplayBtn.dispatch('click');
+    assert.equal(replayClicked, 1);
+
+    // Before clicking any sentence, cursor index is -1
+    ui.els.summaryCursorBtn.dispatch('click');
+    assert.equal(playFromCalls.at(-1), -1);
+
+    // After clicking sentence 1, it gets cursor-selected highlight and cursor index resolves to 1
+    ui._summarySpanEls[1].dispatch('click');
+    assert.equal(ui._summarySpanEls[1].classList.contains('cursor-selected'), true);
+    assert.equal(ui._summarySpanEls[0].classList.contains('cursor-selected'), false);
+    ui.els.summaryCursorBtn.dispatch('click');
+    assert.equal(playFromCalls.at(-1), 1);
+
+    // Collapse & expand summary card keeps bottom control bar anchored when player has explicit top
+    ui.els.player.style.top = '100px';
+    let mockHeight = 400;
+    ui.els.player.getBoundingClientRect = () => ({
+      top: parseFloat(ui.els.player.style.top) || 100,
+      height: mockHeight,
+      bottom: (parseFloat(ui.els.player.style.top) || 100) + mockHeight
+    });
+    assert.equal(ui.els.summaryCard.classList.contains('collapsed'), false);
+    assert.equal(ui.els.summaryToggleBtn.textContent, '收起');
+    // Simulate height shrinking from 400 -> 90 on collapse: bottom stays at 500 -> top becomes 410px
+    const origToggle = ui.els.summaryCard.classList.toggle.bind(ui.els.summaryCard.classList);
+    ui.els.summaryCard.classList.toggle = (cls, force) => {
+      const res = origToggle(cls, force);
+      if (cls === 'collapsed') mockHeight = res ? 90 : 400;
+      return res;
+    };
+    ui.els.summaryToggleBtn.dispatch('click');
+    assert.equal(ui.els.summaryCard.classList.contains('collapsed'), true);
+    assert.equal(ui.els.summaryToggleBtn.textContent, '展开');
+    assert.equal(ui.els.player.style.top, '410px');
+    ui.els.summaryToggleBtn.dispatch('click');
+    assert.equal(ui.els.summaryCard.classList.contains('collapsed'), false);
+    assert.equal(ui.els.summaryToggleBtn.textContent, '收起');
+    assert.equal(ui.els.player.style.top, '100px');
+
+    ui.hidePlayer();
+    assert.equal(ui.els.summaryCard.classList.contains('visible'), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Floating player is initially bottom-right and supports clamped drag movement', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showPlayer();
+
+    // Verify stylesheet anchors .cr-player at bottom-right (no left: 50% centering)
+    const styleEl = ui.shadow.children[0];
+    assert.ok(styleEl.textContent.includes('right: 20px;'));
+    assert.ok(styleEl.textContent.includes('bottom: 20px;'));
+
+    // Simulate dragging from (800, 600) by (-150, -120)
+    const winListeners = {};
+    global.window.addEventListener = (type, fn) => {
+      winListeners[type] = fn;
+    };
+    global.window.removeEventListener = (type, fn) => {
+      if (winListeners[type] === fn) delete winListeners[type];
+    };
+    ui.els.player.getBoundingClientRect = () => ({ left: 600, top: 500, width: 400, height: 120 });
+
+    ui.els.player.dispatch('mousedown', {
+      button: 0,
+      clientX: 800,
+      clientY: 600,
+      target: { tagName: 'DIV' },
+      preventDefault() {}
+    });
+    assert.equal(ui.els.player.classList.contains('dragging'), true);
+    assert.equal(ui.els.player.style.right, 'auto');
+    assert.equal(ui.els.player.style.bottom, 'auto');
+
+    winListeners.mousemove({ clientX: 650, clientY: 480 });
+    assert.equal(ui.els.player.style.left, '450px');
+    assert.equal(ui.els.player.style.top, '380px');
+
+    // Clamp to viewport minimum (8px)
+    winListeners.mousemove({ clientX: -500, clientY: -500 });
+    assert.equal(ui.els.player.style.left, '8px');
+    assert.equal(ui.els.player.style.top, '8px');
+
+    winListeners.mouseup();
+    assert.equal(ui.els.player.classList.contains('dragging'), false);
+    assert.equal(winListeners.mousemove, undefined);
+
+    // Compact voice short label ('云希 · 阳光流畅男声 (推荐)' -> '云希')
+    ui.setVoices(
+      [{ voiceName: 'zh-CN-YunxiNeural', label: '云希 · 阳光流畅男声 (推荐)' }],
+      'zh-CN-YunxiNeural',
+      { includeDefaultOption: false }
+    );
+    assert.equal(ui.els.voiceLabel.textContent, '云希');
+
+    // Summary top resizer drags upward to expand height
+    ui.showSummaryContent({ title: 'AI 重点', sentences: [{ text: '一句。' }] });
+    assert.equal(ui.els.player.classList.contains('summary-open'), true);
+    ui.els.summaryBody.getBoundingClientRect = () => ({ height: 180 });
+    ui.els.summaryResizer.dispatch('mousedown', {
+      button: 0,
+      clientY: 400,
+      preventDefault() {},
+      stopPropagation() {}
+    });
+    winListeners.mousemove({ clientY: 280 }); // drag up 120px -> 300px
+    assert.equal(ui.els.summaryBody.style.height, '300px');
+    assert.equal(ui.els.summaryBody.style.maxHeight, '300px');
+    winListeners.mouseup();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P2-2: window.blur and hidePlayer/hideSummaryCard clean up active drag and resize listeners', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showPlayer();
+
+    const winListeners = {};
+    global.window.addEventListener = (type, fn) => {
+      if (!winListeners[type]) winListeners[type] = new Set();
+      winListeners[type].add(fn);
+    };
+    global.window.removeEventListener = (type, fn) => {
+      if (winListeners[type]) winListeners[type].delete(fn);
+    };
+
+    const countListeners = (type) => (winListeners[type] ? winListeners[type].size : 0);
+
+    ui.els.player.getBoundingClientRect = () => ({ left: 500, top: 400, width: 400, height: 120 });
+
+    // 1. Start drag -> blur cleans up mousemove, mouseup, blur and removes .dragging
+    ui.els.player.dispatch('mousedown', {
+      button: 0,
+      clientX: 600,
+      clientY: 450,
+      target: { tagName: 'DIV' }
+    });
+    assert.equal(ui.els.player.classList.contains('dragging'), true);
+    assert.equal(countListeners('mousemove'), 1);
+    assert.equal(countListeners('mouseup'), 1);
+    assert.equal(countListeners('blur'), 1);
+
+    for (const fn of [...winListeners.blur]) fn();
+    assert.equal(ui.els.player.classList.contains('dragging'), false);
+    assert.equal(countListeners('mousemove'), 0);
+    assert.equal(countListeners('mouseup'), 0);
+    assert.equal(countListeners('blur'), 0);
+
+    // 2. Start drag -> hidePlayer() cleans up active drag listeners
+    ui.els.player.dispatch('mousedown', {
+      button: 0,
+      clientX: 600,
+      clientY: 450,
+      target: { tagName: 'DIV' }
+    });
+    assert.equal(countListeners('mousemove'), 1);
+    assert.equal(countListeners('blur'), 1);
+    ui.hidePlayer();
+    assert.equal(ui.els.player.classList.contains('dragging'), false);
+    assert.equal(countListeners('mousemove'), 0);
+    assert.equal(countListeners('mouseup'), 0);
+    assert.equal(countListeners('blur'), 0);
+
+    // 3. Start summary resize -> blur cleans up listeners
+    ui.showPlayer();
+    ui.showSummaryContent({ title: 'AI 重点', sentences: [{ text: '一句。' }] });
+    ui.els.summaryBody.getBoundingClientRect = () => ({ height: 180 });
+    ui.els.summaryResizer.dispatch('mousedown', { button: 0, clientY: 400 });
+    assert.equal(countListeners('mousemove'), 1);
+    assert.equal(countListeners('mouseup'), 1);
+    assert.equal(countListeners('blur'), 1);
+
+    for (const fn of [...winListeners.blur]) fn();
+    assert.equal(countListeners('mousemove'), 0);
+    assert.equal(countListeners('mouseup'), 0);
+    assert.equal(countListeners('blur'), 0);
+
+    // 4. Start summary resize -> hideSummaryCard() cleans up active resize listeners
+    ui.els.summaryResizer.dispatch('mousedown', { button: 0, clientY: 400 });
+    assert.equal(countListeners('mousemove'), 1);
+    ui.hideSummaryCard();
+    assert.equal(countListeners('mousemove'), 0);
+    assert.equal(countListeners('mouseup'), 0);
+    assert.equal(countListeners('blur'), 0);
+
+    // 5. Starting a second drag without releasing first does not leak listeners
+    ui.showPlayer();
+    ui.els.player.dispatch('mousedown', { button: 0, clientX: 600, clientY: 450, target: { tagName: 'DIV' } });
+    ui.els.player.dispatch('mousedown', { button: 0, clientX: 610, clientY: 460, target: { tagName: 'DIV' } });
+    assert.equal(countListeners('mousemove'), 1);
+    assert.equal(countListeners('mouseup'), 1);
+    assert.equal(countListeners('blur'), 1);
+    ui.hidePlayer();
+    assert.equal(countListeners('mousemove'), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P2-2: explicit top clamps to viewport when showing or expanding summary content after drag', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showPlayer();
+
+    // Player was dragged near bottom of 800px viewport (top = 680px)
+    ui.els.player.style.top = '680px';
+    ui.els.player.style.bottom = 'auto';
+    ui.els.player.getBoundingClientRect = () => ({
+      top: parseFloat(ui.els.player.style.top),
+      height: 500,
+      bottom: parseFloat(ui.els.player.style.top) + 500
+    });
+
+    ui.showSummaryContent({
+      title: 'AI 重点',
+      sentences: [{ text: '第一句。' }, { text: '第二句。' }]
+    });
+
+    // maxTop = 800 - 500 - 8 = 292 -> bottom control bar stays within viewport
+    assert.equal(ui.els.player.style.top, '292px');
+
+    // Expanding collapsed summary near bottom also clamps top so bottom <= innerHeight - 8
+    ui.els.summaryCard.classList.add('collapsed');
+    ui.els.summaryToggleBtn.textContent = '展开';
+    ui.els.player.style.top = '750px';
+    let mockHeight = 90;
+    ui.els.player.getBoundingClientRect = () => ({
+      top: parseFloat(ui.els.player.style.top),
+      height: mockHeight,
+      bottom: parseFloat(ui.els.player.style.top) + mockHeight
+    });
+    const origToggle = ui.els.summaryCard.classList.toggle.bind(ui.els.summaryCard.classList);
+    ui.els.summaryCard.classList.toggle = (cls, force) => {
+      const res = origToggle(cls, force);
+      if (cls === 'collapsed') mockHeight = res ? 90 : 500;
+      return res;
+    };
+
+    ui.els.summaryToggleBtn.dispatch('click');
+    assert.equal(ui.els.summaryCard.classList.contains('collapsed'), false);
+    assert.equal(ui.els.player.style.top, '292px');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P3-1 & P3-3: dead .cr-pill-btn CSS removed, hideSummaryCard clears summaryBody, dispose() cleans up lifecycle', async () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+
+    const winListeners = {};
+    global.window.addEventListener = (type, fn) => {
+      if (!winListeners[type]) winListeners[type] = new Set();
+      winListeners[type].add(fn);
+    };
+    global.window.removeEventListener = (type, fn) => {
+      if (winListeners[type]) winListeners[type].delete(fn);
+    };
+
+    ui.showPlayer();
+    const styleEl = ui.shadow.children.find((c) => c.tagName === 'STYLE');
+    assert.equal(styleEl.textContent.includes('.cr-pill-btn'), false);
+
+    ui.showSummaryContent({
+      title: 'AI 重点',
+      sentences: [{ text: '第一句。' }]
+    });
+    ui.els.summaryBody.textContent = 'non-empty';
+    ui.hideSummaryCard();
+    assert.equal(ui.els.summaryBody.textContent, '');
+    assert.equal(ui._lastClickedSummaryIdx, -1);
+
+    // dispose() clears toastTimer, cleans up active pointer listeners, and hides overlays
+    ui.showSelectionButton(100, 100);
+    ui.showPlayer();
+    ui.showToast('测试提示', 5000);
+    assert.ok(ui.toastTimer !== null);
+
+    ui.els.player.getBoundingClientRect = () => ({ left: 400, top: 300, width: 320, height: 80 });
+    ui.els.player.dispatch('mousedown', { button: 0, clientX: 450, clientY: 320, target: { tagName: 'DIV' } });
+    assert.equal(winListeners.mousemove.size, 1);
+
+    ui.dispose();
+    assert.equal(ui.toastTimer, null);
+    assert.equal(winListeners.mousemove.size, 0);
+    assert.equal(winListeners.blur.size, 0);
+    assert.equal(ui.els.player.classList.contains('visible'), false);
+    assert.equal(ui.els.player.classList.contains('dragging'), false);
+    assert.equal(ui.els.selGroup.classList.contains('visible'), false);
+    assert.equal(ui.els.toast.classList.contains('visible'), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P1-6: selTranslateBtn, summaryCopyBtn (success/failure/empty), and getSummaryCursorIndex', async () => {
+  const env = setupDomEnv();
+  const origNavigator = Object.getOwnPropertyDescriptor(global, 'navigator');
+  try {
+    const ReaderUI = loadReaderUI();
+    let translateClicked = 0;
+    const ui = new ReaderUI({
+      onTranslateSelection: () => {
+        translateClicked += 1;
+      }
+    });
+
+    // 1. selTranslateBtn visibility & mousedown/click
+    ui.showSelectionButton(120, 140, { showTranslate: false, showSummary: true });
+    assert.equal(ui.els.selTranslateBtn.style.display, 'none');
+
+    ui.showSelectionButton(120, 140, { showTranslate: true, showSummary: false });
+    assert.equal(ui.els.selTranslateBtn.style.display, '');
+    const mdEv = ui.els.selTranslateBtn.dispatch('mousedown');
+    assert.equal(mdEv.defaultPrevented, true);
+    assert.equal(mdEv.propagationStopped, true);
+
+    const clkEv = ui.els.selTranslateBtn.dispatch('click');
+    assert.equal(clkEv.defaultPrevented, true);
+    assert.equal(clkEv.propagationStopped, true);
+    assert.equal(translateClicked, 1);
+    assert.equal(ui.els.selGroup.classList.contains('visible'), false);
+
+    // 2. summaryCopyBtn: empty text is no-op
+    ui.showPlayer();
+    ui.els.summaryCopyBtn.dispatch('click');
+    assert.equal(ui.els.toast.classList.contains('visible'), false);
+
+    // Populate summary with multi-paragraph and string sentences
+    ui.showSummaryContent({
+      title: '译文',
+      sentences: [
+        { text: '段落一第一句。', paraIndex: 0 },
+        { text: '段落一第二句。', paraIndex: 0 },
+        '段落二字符串句。'
+      ],
+      activeIndex: 0
+    });
+
+    // Clipboard write success
+    let copiedText = '';
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async (t) => {
+            copiedText = t;
+          }
+        }
+      }
+    });
+    ui.els.summaryCopyBtn.dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(copiedText.includes('段落一第一句。'));
+    assert.equal(ui.els.toast.textContent, '已复制重点摘要');
+
+    // Clipboard write rejected promise
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: () => Promise.reject(new Error('denied'))
+        }
+      }
+    });
+    ui.els.summaryCopyBtn.dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ui.els.toast.textContent, '复制失败，请手动选中复制');
+
+    // Clipboard write synchronous throw
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: () => {
+            throw new Error('sync fail');
+          }
+        }
+      }
+    });
+    ui.els.summaryCopyBtn.dispatch('click');
+    assert.equal(ui.els.toast.textContent, '复制失败，请手动选中复制');
+
+    // 3. getSummaryCursorIndex(): shadow.getSelection() traversing parentNode to [data-sum-idx]
+    const span2 = ui._summarySpanEls[2];
+    const fakeTextNode = { parentNode: span2 };
+    ui.shadow.getSelection = () => ({ anchorNode: fakeTextNode });
+    assert.equal(ui.getSummaryCursorIndex(), 2);
+
+    // Detached node with data-sum-idx attribute only (not in _summarySpanEls)
+    const attrNode = {
+      getAttribute: (k) => (k === 'data-sum-idx' ? '1' : null),
+      parentNode: null
+    };
+    ui.shadow.getSelection = () => ({ anchorNode: { parentNode: attrNode } });
+    assert.equal(ui.getSummaryCursorIndex(), 1);
+
+    // shadow.getSelection throws -> falls back to window.getSelection()
+    ui.shadow.getSelection = () => {
+      throw new Error('unsupported');
+    };
+    global.window.getSelection = () => ({ anchorNode: { parentNode: ui._summarySpanEls[0] } });
+    assert.equal(ui.getSummaryCursorIndex(), 0);
+
+    // window.getSelection returns non-matching node -> falls back to _lastClickedSummaryIdx
+    global.window.getSelection = () => ({ anchorNode: { parentNode: null } });
+    ui._summarySpanEls[1].dispatch('mousedown');
+    assert.equal(ui.getSummaryCursorIndex(), 1);
+
+    // window.getSelection throws -> still returns _lastClickedSummaryIdx
+    global.window.getSelection = () => {
+      throw new Error('boom');
+    };
+    assert.equal(ui.getSummaryCursorIndex(), 1);
+
+    // summaryCursorBtn mousedown calls preventDefault
+    const curMd = ui.els.summaryCursorBtn.dispatch('mousedown');
+    assert.equal(curMd.defaultPrevented, true);
+
+    ui.dispose();
+  } finally {
+    if (origNavigator) {
+      Object.defineProperty(global, 'navigator', origNavigator);
+    } else {
+      delete global.navigator;
+    }
+    env.cleanup();
+  }
+});
+
+test('P1-6: isInteractiveTarget closest() filtering, summaryResizer with explicit top, onRateChange, and scroll fallbacks', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const rateCalls = [];
+    const ui = new ReaderUI({
+      onRateChange: (r) => rateCalls.push(r)
+    });
+
+    const winListeners = {};
+    global.window.addEventListener = (type, fn) => {
+      winListeners[type] = fn;
+    };
+    global.window.removeEventListener = (type, fn) => {
+      if (winListeners[type] === fn) delete winListeners[type];
+    };
+
+    ui.showPlayer();
+    ui.els.player.getBoundingClientRect = () => ({ left: 500, top: 300, width: 400, height: 120 });
+
+    // onRateChange callback branch
+    ui.els.rateSelect.value = '1.5';
+    ui.els.rateSelect.dispatch('change');
+    assert.deepEqual(rateCalls, [1.5]);
+
+    // Non-left mouse button does not start drag
+    ui.els.player.dispatch('mousedown', { button: 2, clientX: 500, clientY: 300, target: { tagName: 'DIV' } });
+    assert.equal(ui.els.player.classList.contains('dragging'), false);
+
+    // target.closest() matching interactive selector blocks drag
+    ui.els.player.dispatch('mousedown', {
+      button: 0,
+      clientX: 500,
+      clientY: 300,
+      target: { closest: (sel) => (sel.includes('button') ? {} : null) }
+    });
+    assert.equal(ui.els.player.classList.contains('dragging'), false);
+
+    // target.closest() returning null allows drag
+    ui.els.player.dispatch('mousedown', {
+      button: 0,
+      clientX: 500,
+      clientY: 300,
+      target: { closest: () => null }
+    });
+    assert.equal(ui.els.player.classList.contains('dragging'), true);
+    winListeners.mouseup();
+
+    // Tag fallback blocks BUTTON target without closest()
+    ui.els.player.dispatch('mousedown', {
+      button: 0,
+      clientX: 500,
+      clientY: 300,
+      target: { tagName: 'BUTTON' }
+    });
+    assert.equal(ui.els.player.classList.contains('dragging'), false);
+
+    // summaryResizer with explicit top updates player.style.top upward and clamps at 8px
+    ui.showSummaryContent({ title: 'AI 重点', sentences: [{ text: '第一句。' }, { text: '第二句。' }] });
+    ui.els.player.style.top = '250px';
+    ui.els.summaryBody.getBoundingClientRect = () => ({ height: 180 });
+    // Right-click ignored
+    ui.els.summaryResizer.dispatch('mousedown', { button: 2, clientY: 400 });
+    assert.equal(winListeners.mousemove, undefined);
+
+    ui.els.summaryResizer.dispatch('mousedown', { button: 0, clientY: 400 });
+    winListeners.mousemove({ clientY: 300 }); // drag up 100px -> height 280px, top 250 - 100 = 150px
+    assert.equal(ui.els.summaryBody.style.height, '280px');
+    assert.equal(ui.els.player.style.top, '150px');
+    winListeners.mousemove({ clientY: -200 }); // extreme drag up -> top clamped to 8px
+    assert.equal(ui.els.player.style.top, '8px');
+    winListeners.mouseup();
+
+    // _scrollSummaryToActive fallback when scrollTo is absent (sets scrollTop directly)
+    delete ui.els.summaryBody.scrollTo;
+    ui.els.summaryBody.scrollTop = 10;
+    ui.els.summaryBody.getBoundingClientRect = () => ({ top: 100, height: 160 });
+    ui._summarySpanEls[1].getBoundingClientRect = () => ({ top: 240, height: 20 });
+    ui.updateSummaryActiveSentence(1);
+    assert.equal(ui.els.summaryBody.scrollTop, 80);
+
+    // _scrollSummaryToActive fallback to scrollIntoView when getBoundingClientRect is absent
+    let scrolledIntoView = false;
+    delete ui.els.summaryBody.getBoundingClientRect;
+    delete ui._summarySpanEls[0].getBoundingClientRect;
+    ui._summarySpanEls[0].scrollIntoView = () => {
+      scrolledIntoView = true;
+    };
+    ui.updateSummaryActiveSentence(0);
+    assert.equal(scrolledIntoView, true);
+
+    // Voice label defaults to '默认' for system default option
+    ui.setVoices([], '', { includeDefaultOption: true });
+    assert.equal(ui.els.voiceLabel.textContent, '默认');
+
+    // syncSettings with legacy 'edge' engine still uses defaults.isEdgeEngine -> edgeVoiceName
+    ui.setVoices(
+      [{ voiceName: 'zh-CN-YunxiNeural', label: '云希' }],
+      '',
+      { includeDefaultOption: false }
+    );
+    ui.syncSettings({
+      ...defaults.DEFAULT_SETTINGS,
+      ttsEngine: 'edge',
+      edgeVoiceName: 'zh-CN-YunxiNeural'
+    });
+    assert.equal(ui.els.voiceSelect.value, 'zh-CN-YunxiNeural');
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P1-6: edge-case branches (fallback specs without defaults, unmounted guards, empty skippedStats, clamp fallback)', () => {
+  const env = setupDomEnv();
+  try {
+    // Load without global ChromeReaderDefaults to exercise fallback specs & engine check
+    global.ChromeReaderDefaults = undefined;
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI();
+
+    // Unmounted guards
+    assert.equal(ui.getSummaryCursorIndex(), -1);
+    ui.updateSummaryActiveSentence(0);
+    ui.hideSummaryCard();
+    ui.dispose();
+
+    ui.showPlayer();
+    ui.setVoices(
+      [{ voiceName: 'zh-CN-XiaoxiaoNeural', label: '晓晓' }],
+      'zh-CN-XiaoxiaoNeural',
+      { includeDefaultOption: false }
+    );
+    ui.syncSettings({
+      ttsEngine: 'edge-direct',
+      edgeVoiceName: 'zh-CN-XiaoxiaoNeural',
+      rate: 1.0
+    });
+    assert.equal(ui.els.voiceSelect.value, 'zh-CN-XiaoxiaoNeural');
+
+    // updatePlaybackState with empty skippedStats and empty statusHint hides metaRow
+    ui.els.metaRow.classList.add('visible');
+    ui.els.statusHint.textContent = '';
+    ui.updatePlaybackState({ isPlaying: true, currentIndex: 0, total: 1, skippedStats: null });
+    assert.equal(ui.els.metaRow.classList.contains('visible'), false);
+
+    // summaryToggleBtn without explicit top toggles collapsed cleanly
+    ui.showSummaryContent({ title: 'AI 重点', sentences: [{ text: '一句。' }] });
+    ui.els.player.style.top = '';
+    ui.els.summaryToggleBtn.dispatch('click');
+    assert.equal(ui.els.summaryCard.classList.contains('collapsed'), true);
+    ui.els.summaryToggleBtn.dispatch('click');
+    assert.equal(ui.els.summaryCard.classList.contains('collapsed'), false);
+
+    // _clampPlayerTopToViewport fallback when getBoundingClientRect is absent
+    delete ui.els.player.getBoundingClientRect;
+    ui.els.player.style.top = '700px';
+    ui.els.summaryBody.style.height = '350px';
+    ui._clampPlayerTopToViewport();
+    // winHeight(800) - (350 + 108) - 8 = 334
+    assert.equal(ui.els.player.style.top, '334px');
+
+    // Non-numeric top is ignored safely
+    ui.els.player.style.top = 'invalid';
+    ui._clampPlayerTopToViewport();
+    assert.equal(ui.els.player.style.top, 'invalid');
+
+    // Empty options in voice select -> voiceLabel falls back to '默认'
+    ui.setVoices([], '', { includeDefaultOption: false });
+    assert.equal(ui.els.voiceLabel.textContent, '默认');
+
+    ui.dispose();
   } finally {
     env.cleanup();
   }

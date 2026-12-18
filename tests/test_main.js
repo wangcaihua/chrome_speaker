@@ -77,13 +77,18 @@ function createHarness(overrides = {}) {
   };
 
   const storedSettings = { ...defaults.DEFAULT_SETTINGS, ...(overrides.initialSettings || {}) };
+  let storageGetCalls = 0;
   const mockChrome = {
     storage: {
       sync: {
         get(_defaults, cb) {
+          storageGetCalls += 1;
           cb({ ...storedSettings });
         },
         set(patch) {
+          if (overrides.onStorageSet) {
+            overrides.onStorageSet(patch);
+          }
           storageSetCalls.push(patch);
           Object.assign(storedSettings, patch);
         }
@@ -137,15 +142,20 @@ function createHarness(overrides = {}) {
     syncSettings: [],
     updatePlaybackState: [],
     setUserScrollPaused: [],
-    showToast: []
+    showToast: [],
+    showSummaryLoading: [],
+    showSummaryContent: [],
+    updateSummaryActiveSentence: [],
+    hideSummaryCard: 0,
+    dispose: 0
   };
   let uiCallbacks = null;
   class MockUI {
     constructor(cbs) {
       uiCallbacks = cbs;
     }
-    showSelectionButton(x, y) {
-      uiCalls.showSelectionButton.push({ x, y });
+    showSelectionButton(x, y, opts) {
+      uiCalls.showSelectionButton.push({ x, y, opts });
     }
     hideSelectionButton() {
       uiCalls.hideSelectionButton += 1;
@@ -170,6 +180,21 @@ function createHarness(overrides = {}) {
     }
     showToast(text, duration) {
       uiCalls.showToast.push({ text, duration });
+    }
+    showSummaryLoading(label) {
+      uiCalls.showSummaryLoading.push(label);
+    }
+    showSummaryContent(payload) {
+      uiCalls.showSummaryContent.push(payload);
+    }
+    updateSummaryActiveSentence(idx) {
+      uiCalls.updateSummaryActiveSentence.push(idx);
+    }
+    hideSummaryCard() {
+      uiCalls.hideSummaryCard += 1;
+    }
+    dispose() {
+      uiCalls.dispose += 1;
     }
   }
 
@@ -215,6 +240,7 @@ function createHarness(overrides = {}) {
     setVolume: [],
     prefetch: [],
     speak: [],
+    order: [],
     stop: 0,
     clearPrefetchCache: 0,
     suspend: 0,
@@ -228,9 +254,11 @@ function createHarness(overrides = {}) {
       edgeCalls.setVolume.push(v);
     }
     prefetch(text, opts) {
+      edgeCalls.order.push('prefetch');
       edgeCalls.prefetch.push({ text, opts });
     }
     speak(text, opts, cbs) {
+      edgeCalls.order.push('speak');
       edgeCalls.speak.push({ text, opts, cbs });
       if (overrides.onEdgeSpeak) overrides.onEdgeSpeak(text, opts, cbs);
     }
@@ -238,6 +266,7 @@ function createHarness(overrides = {}) {
       edgeCalls.stop += 1;
     }
     clearPrefetchCache() {
+      edgeCalls.order.push('clearPrefetchCache');
       edgeCalls.clearPrefetchCache += 1;
     }
     suspend() {
@@ -253,6 +282,7 @@ function createHarness(overrides = {}) {
     extractAfterPosition: []
   };
   const mockExtractor = {
+    extractFullPageText: overrides.extractFullPageText || (() => null),
     extractFromSelection:
       overrides.extractFromSelection ||
       (() => ({
@@ -301,8 +331,9 @@ function createHarness(overrides = {}) {
     document: mockDocument,
     navigator: mockNavigator,
     chrome: mockChrome,
-    defaults,
+    defaults: overrides.defaults || defaults,
     extractor: mockExtractor,
+    splitter: overrides.splitter,
     Highlighter: MockHighlighter,
     EdgeAudioPlayer: MockEdgePlayer,
     ReaderUI: MockUI,
@@ -331,10 +362,13 @@ function createHarness(overrides = {}) {
     extractorCalls,
     sentMessages,
     storageSetCalls,
+    storedSettings,
+    getStorageGetCalls: () => storageGetCalls,
     clipboardWrites,
     getUiCallbacks: () => uiCallbacks,
     getHlScrollCb: () => hlScrollCb,
     getQuerySelectorAllCalls: () => querySelectorAllCalls,
+    getPendingTimersCount: () => timers.filter((t) => !t.cleared).length,
     advanceTime: (ms) => {
       currentTime += ms;
     },
@@ -557,7 +591,7 @@ test('P1-7, P1-9, P2-1: WeakMap relocation cache, 800ms failure cooldown, and co
   assert.equal(h.extractorCalls.relocateSentenceSegments.length, 2);
 });
 
-test('P1-11: 3-level fallback (edge-direct -> python edge -> system TTS) with 30s circuit breakers', async () => {
+test('P1-11: 2-level fallback (edge-direct -> system TTS) with 30s circuit breaker', async () => {
   const h = createHarness({
     edgeOfflineCooldownMs: 30000,
     getSelection: () => ({
@@ -572,21 +606,17 @@ test('P1-11: 3-level fallback (edge-direct -> python edge -> system TTS) with 30
   assert.equal(h.edgeCalls.speak[0].opts.engine, 'edge-direct');
   assert.equal(h.edgeCalls.prefetch.length, 2);
 
-  // 1. Direct Chrome Edge fails (e.g. 403) -> immediately falls back to local Python server ('edge')
+  // 1. Direct Chrome Edge fails (e.g. 403 / offline) -> immediately falls back to system TTS
   h.edgeCalls.speak[0].cbs.onError({ offline: true, message: 'HTTP 403' });
-  assert.equal(h.edgeCalls.speak.length, 2);
-  assert.equal(h.edgeCalls.speak[1].opts.engine, 'edge');
-  assert.equal(h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK).length, 0);
-
-  // 2. Local Python server ALSO offline -> falls back to system TTS
-  h.edgeCalls.speak[1].cbs.onError({ offline: true, message: 'ECONNREFUSED' });
+  assert.equal(h.edgeCalls.speak.length, 1);
   const sysSpeak0 = h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK);
   assert.equal(sysSpeak0.length, 1);
+  assert.equal(h.uiCalls.showToast.at(-1).text, 'Edge 直连服务暂不可用，已临时回退系统语音');
 
   const speakCountBeforeBreaker = h.edgeCalls.speak.length;
   const prefetchCountBeforeBreaker = h.edgeCalls.prefetch.length;
 
-  // 3. Advance to sentence 1 within 30s -> both circuit breakers active: NO edgePlayer.speak / NO prefetch
+  // 2. Advance to sentence 1 within 30s -> circuit breaker active: NO edgePlayer.speak / NO prefetch
   h.advanceTime(5000);
   h.controller.handleTtsEvent({
     utteranceId: h.controller.getState().utteranceId,
@@ -599,7 +629,7 @@ test('P1-11: 3-level fallback (edge-direct -> python edge -> system TTS) with 30
     2
   );
 
-  // 4. Advance past 30s cooldown -> sentence 2 tries edge-direct again
+  // 3. Advance past 30s cooldown -> sentence 2 tries edge-direct again
   h.advanceTime(26000);
   h.controller.handleTtsEvent({
     utteranceId: h.controller.getState().utteranceId,
@@ -664,7 +694,7 @@ test('P2-8: chrome.storage.onChanged applies popup changes immediately without d
 
   // External change to ttsEngine -> refreshes voices and switches to system TTS
   h.mockChrome.storage.onChanged.emit(
-    { ttsEngine: { oldValue: 'edge', newValue: 'system' } },
+    { ttsEngine: { oldValue: 'edge-direct', newValue: 'system' } },
     'sync'
   );
   assert.equal(
@@ -728,23 +758,29 @@ test('P2-9 & P3-2: initial state, noMoreFollowing guard, finish/stop memory clea
   assert.equal(relocateCount, 1);
   assert.equal(h.hlCalls.highlightSentence.at(-1).ranges.length, 1);
 
-  // finishReading cleans up memory & edgePlayer cache/suspend
+  // finishReading keeps player/sentences open (user closes manually) while clearing prefetch & suspending audio
   h.controller.finishReading();
   const st = h.controller.getState();
-  assert.equal(st.status, 'idle');
-  assert.deepEqual(st.sentences, []);
-  assert.deepEqual(st.segments, []);
-  assert.equal(st.skippedStats, null);
+  assert.equal(st.status, 'paused');
+  assert.equal(st.finished, true);
+  assert.equal(st.sentences.length, 3);
+  assert.equal(h.uiCalls.hidePlayer, 0);
   assert.equal(h.edgeCalls.clearPrefetchCache, 1);
   assert.equal(h.edgeCalls.suspend, 1);
 
-  // stopReading also cleans up memory & edgePlayer cache/suspend
-  h.advanceTime(500);
-  await h.controller.startReadingCurrentSelection();
+  // Clicking togglePause after finishReading replays from sentence 0
+  h.controller.togglePause();
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.controller.getState().finished, false);
+  assert.equal(h.controller.getState().currentIndex, 0);
+
+  // stopReading cleans up memory & hides player
   h.controller.stopReading();
+  assert.equal(h.controller.getState().status, 'idle');
   assert.deepEqual(h.controller.getState().sentences, []);
   assert.deepEqual(h.controller.getState().segments, []);
   assert.equal(h.controller.getState().skippedStats, null);
+  assert.equal(h.uiCalls.hidePlayer, 1);
   assert.equal(h.edgeCalls.clearPrefetchCache, 2);
   assert.equal(h.edgeCalls.suspend, 2);
 });
@@ -952,7 +988,7 @@ test('edge cases: empty selection toast, all-skipped toast, visible form input i
   });
   assert.equal(prevented, false);
 
-  // 5. Non-offline local edge error does NOT activate 30s circuit breaker
+  // 5. Legacy 'edge' setting migrates to 'edge-direct' and non-offline error does NOT activate 30s circuit breaker
   const h5 = createHarness({
     getSelection: () => ({
       isCollapsed: false,
@@ -961,7 +997,9 @@ test('edge cases: empty selection toast, all-skipped toast, visible form input i
     })
   });
   h5.controller.updateSettings({ ttsEngine: 'edge' });
+  assert.equal(h5.controller.getSettings().ttsEngine, 'edge-direct');
   await h5.controller.startReadingCurrentSelection();
+  assert.equal(h5.edgeCalls.speak[0].opts.engine, 'edge-direct');
   h5.edgeCalls.speak[0].cbs.onError({ offline: false, message: 'timeout' });
   assert.match(h5.uiCalls.showToast.at(-1).text, /Edge 语音出错/);
   h5.controller.handleTtsEvent({
@@ -970,6 +1008,7 @@ test('edge cases: empty selection toast, all-skipped toast, visible form input i
   });
   // Next sentence still tries Edge TTS because error was not offline
   assert.equal(h5.edgeCalls.speak.length, 2);
+  assert.equal(h5.edgeCalls.speak[1].opts.engine, 'edge-direct');
 });
 
 test('resilience & edge paths: hidden IME textarea, Tier 2 custom elements, clipboard/DOM errors, end-of-playback', async () => {
@@ -1020,16 +1059,20 @@ test('resilience & edge paths: hidden IME textarea, Tier 2 custom elements, clip
   h.controller.checkSelectionButton();
   assert.ok(h.uiCalls.hideSelectionButton >= 1);
 
-  // Tier 2 extractFromElements starts playback, then onEnd finishes reading
+  // Tier 2 extractFromElements starts playback, then onEnd finishes reading (stays open until user closes)
   await h.controller.startReadingCurrentSelection();
   assert.equal(h.controller.getState().status, 'playing');
   h.edgeCalls.speak[0].cbs.onEnd();
-  assert.equal(h.controller.getState().status, 'idle');
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.controller.getState().finished, true);
   assert.match(h.uiCalls.showToast.at(-1).text, /朗读完成/);
 
   // Out-of-bounds speakCurrentSentence finishes cleanly
-  h.controller.speakCurrentSentence();
+  h.controller.stopReading();
   assert.equal(h.controller.getState().status, 'idle');
+  h.controller.speakCurrentSentence();
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.controller.getState().finished, true);
 
   // 2. DOM querySelectorAll / clipboard / execCommand / runtime.sendMessage error resilience
   let readAttempt = 0;
@@ -1076,4 +1119,891 @@ test('resilience & edge paths: hidden IME textarea, Tier 2 custom elements, clip
     }
   });
   assert.equal(await hAfterFail.controller.tryCopySelectedTextFallback(), '');
+});
+
+test('P0-1: speakWithEdgeEngine sends CLAIM_SESSION (with STOP_SPEAK fallback) and interrupted/cancelled stops edgePlayer even with null utteranceId', async () => {
+  // 1. Sends MSG.CLAIM_SESSION with engine & utteranceId
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '跨标签页测试句。',
+      removeAllRanges() {}
+    })
+  });
+  await h.controller.startReadingCurrentSelection();
+  const uid = h.controller.getState().utteranceId;
+  const claimMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.CLAIM_SESSION);
+  assert.equal(claimMsgs.length, 1);
+  assert.deepEqual(claimMsgs[0], {
+    type: defaults.MSG.CLAIM_SESSION,
+    engine: 'edge-direct',
+    utteranceId: uid
+  });
+
+  // 2. Stale non-null utteranceId on interrupted is ignored
+  const stopBefore = h.edgeCalls.stop;
+  h.controller.handleTtsEvent({
+    utteranceId: 'stale-other-utterance',
+    eventType: 'interrupted'
+  });
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.edgeCalls.stop, stopBefore);
+
+  // 3. null utteranceId on interrupted pauses playback AND immediately calls edgePlayer.stop()
+  h.controller.handleTtsEvent({
+    utteranceId: null,
+    eventType: 'interrupted'
+  });
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.controller.getState().utteranceId, null);
+  assert.equal(h.edgeCalls.stop, stopBefore + 1);
+  assert.equal(h.uiCalls.updatePlaybackState.at(-1).isPlaying, false);
+
+  // 4. Resume and test cancelled with undefined utteranceId
+  h.controller.togglePause();
+  assert.equal(h.controller.getState().status, 'playing');
+  const stopBeforeCancel = h.edgeCalls.stop;
+  h.controller.handleTtsEvent({
+    eventType: 'cancelled'
+  });
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.edgeCalls.stop, stopBeforeCancel + 1);
+
+  // 5. Backward compatibility: when MSG.CLAIM_SESSION is unavailable, falls back to MSG.STOP_SPEAK
+  const legacyDefaults = {
+    ...defaults,
+    MSG: { ...defaults.MSG, CLAIM_SESSION: undefined }
+  };
+  const hLegacy = createHarness({
+    defaults: legacyDefaults,
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '兼容测试。',
+      removeAllRanges() {}
+    })
+  });
+  await hLegacy.controller.startReadingCurrentSelection();
+  assert.equal(
+    hLegacy.sentMessages.some((m) => m.type === defaults.MSG.STOP_SPEAK),
+    true
+  );
+});
+
+test('P1-6 & P3-6: granular circuit breaker, legacy edge -> edge-direct migration, accurate toast, sanitized console.debug', async () => {
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args.join(' '));
+  try {
+    const h = createHarness({
+      edgeOfflineCooldownMs: 30000,
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => '机密段落句子',
+        removeAllRanges() {}
+      }),
+      extractFromSelection: () => ({
+        sentences: [
+          { text: 'SECRET_SENTENCE_ALPHA', globalStart: 0, globalEnd: 21 },
+          { text: 'SECRET_SENTENCE_BETA', globalStart: 21, globalEnd: 41 },
+          { text: 'SECRET_SENTENCE_GAMMA', globalStart: 41, globalEnd: 62 }
+        ],
+        segments: [{ textStart: 0, textEnd: 62, node: { isConnected: true }, nodeStart: 0, nodeEnd: 62 }],
+        skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+      })
+    });
+
+    await h.controller.startReadingCurrentSelection();
+    assert.equal(h.edgeCalls.speak.length, 1);
+    assert.equal(h.edgeCalls.speak[0].opts.engine, 'edge-direct');
+    // Initial edge-direct prefetches next1 and next2
+    assert.equal(h.edgeCalls.prefetch.length, 2);
+
+    // 1. Single-sentence non-offline error (NO_AUDIO, offline: false) on edge-direct:
+    //    - MUST NOT trip directEdgeOfflineUntil
+    //    - Immediately falls back to system TTS with error-specific toast
+    h.edgeCalls.speak[0].cbs.onError({ offline: false, code: 'NO_AUDIO', message: 'No audio' });
+    assert.equal(h.edgeCalls.speak.length, 1);
+    assert.equal(h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK).length, 1);
+    assert.equal(h.uiCalls.showToast.at(-1).text, 'Edge 语音出错，已回退系统语音：No audio');
+
+    // Sanitized console.debug logged without leaking sentence text
+    assert.ok(debugLogs.some((line) => line.includes('[ChromeReader]') && line.includes('edge-direct -> system')));
+    assert.equal(
+      debugLogs.some((line) => line.includes('SECRET_SENTENCE_ALPHA')),
+      false
+    );
+
+    // 2. Advance to sentence 1 within 30s -> because directEdgeOfflineUntil was NOT set,
+    //    it tries edge-direct again!
+    h.advanceTime(1000);
+    h.controller.handleTtsEvent({
+      utteranceId: h.controller.getState().utteranceId,
+      eventType: 'end'
+    });
+    assert.equal(h.edgeCalls.speak.length, 2);
+    assert.equal(h.edgeCalls.speak[1].opts.engine, 'edge-direct');
+
+    // 3. Separate harness with legacy stored ttsEngine: 'edge' -> automatically migrates to 'edge-direct'
+    //    and shows edge-direct offline toast on offline error
+    const hLegacy = createHarness({
+      initialSettings: { ttsEngine: 'edge' },
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => '旧配置迁移测试。',
+        removeAllRanges() {}
+      })
+    });
+    assert.equal(hLegacy.controller.getSettings().ttsEngine, 'edge-direct');
+    await hLegacy.controller.startReadingCurrentSelection();
+    assert.equal(hLegacy.edgeCalls.speak[0].opts.engine, 'edge-direct');
+    hLegacy.edgeCalls.speak[0].cbs.onError({ offline: true, message: 'WS_CLOSED' });
+    assert.equal(hLegacy.uiCalls.showToast.at(-1).text, 'Edge 直连服务暂不可用，已临时回退系统语音');
+  } finally {
+    console.debug = origDebug;
+  }
+});
+
+test('P2-22: storage.onChanged refreshes edge voices and normalizes legacy edge -> edge-direct', () => {
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'system' },
+    onSendMessage: (payload, cb) => {
+      if (payload.type === defaults.MSG.EDGE_GET_VOICES) {
+        cb &&
+          cb({
+            ok: true,
+            voices: [{ voiceName: 'zh-CN-YunxiNeural', label: '云希', lang: 'zh-CN' }]
+          });
+      } else {
+        cb && cb({ ok: true });
+      }
+    }
+  });
+
+  // Switch from system -> legacy 'edge' via storage.onChanged -> normalized to 'edge-direct'
+  h.mockChrome.storage.onChanged.emit(
+    { ttsEngine: { oldValue: 'system', newValue: 'edge' } },
+    'sync'
+  );
+  assert.equal(h.controller.getSettings().ttsEngine, 'edge-direct');
+  const edgeVoiceMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.EDGE_GET_VOICES);
+  assert.equal(edgeVoiceMsgs.length, 1);
+  assert.equal(edgeVoiceMsgs[0].engine, 'edge-direct');
+  assert.equal(h.uiCalls.setVoices.at(-1).v[0].voiceName, 'zh-CN-YunxiNeural');
+});
+
+test('P3-4: pagehide clears pending selectionTimer and resets active/paused playback UI state', async () => {
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => '页面隐藏清理测试。',
+      removeAllRanges() {},
+      getRangeAt: () => ({
+        getClientRects: () => [{ right: 200, bottom: 100, width: 100, height: 20 }],
+        getBoundingClientRect: () => ({ right: 200, bottom: 100, width: 100, height: 20 })
+      })
+    })
+  });
+
+  // Start reading so status is 'playing'
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().status, 'playing');
+
+  // Schedule a selectionTimer via mouseup
+  h.mockWindow.dispatch('mouseup', { target: { id: 'page' } });
+
+  // Dispatch pagehide -> must cancel selectionTimer, reset playback state, and dispose edgePlayer
+  const hidePlayerBefore = h.uiCalls.hidePlayer;
+  const clearBefore = h.hlCalls.clear;
+  h.mockWindow.dispatch('pagehide');
+
+  assert.equal(h.controller.getState().status, 'idle');
+  assert.equal(h.uiCalls.hidePlayer, hidePlayerBefore + 1);
+  assert.equal(h.hlCalls.clear, clearBefore + 1);
+  assert.equal(h.edgeCalls.dispose, 1);
+
+  // Running pending timers must NOT trigger showSelectionButton because selectionTimer was cleared
+  h.runTimers();
+  assert.equal(h.uiCalls.showSelectionButton.length, 0);
+});
+
+test('R2 P2-1: speakWithEdgeEngine invokes speak before prefetch and applySettingsPatch clears prefetch cache on voice/rate/pitch/engine change', async () => {
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '第一句话。第二句话。第三句话。',
+      removeAllRanges() {}
+    })
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  // Main sentence speak MUST precede prefetch calls
+  assert.deepEqual(h.edgeCalls.order, ['speak', 'prefetch', 'prefetch']);
+
+  // Changing edgeVoiceName clears prefetch cache BEFORE re-speaking
+  h.edgeCalls.order.length = 0;
+  h.controller.updateSettings({ edgeVoiceName: 'zh-CN-YunxiNeural' });
+  assert.equal(h.edgeCalls.order[0], 'clearPrefetchCache');
+  assert.equal(h.edgeCalls.order[1], 'speak');
+
+  const clearAfterVoice = h.edgeCalls.clearPrefetchCache;
+
+  // Changing rate clears prefetch cache
+  h.controller.updateSettings({ rate: 1.5 });
+  assert.equal(h.edgeCalls.clearPrefetchCache, clearAfterVoice + 1);
+
+  // Changing pitch clears prefetch cache
+  h.controller.updateSettings({ pitch: 1.2 });
+  assert.equal(h.edgeCalls.clearPrefetchCache, clearAfterVoice + 2);
+
+  // Legacy 'edge' while already on 'edge-direct' is a normalized no-op
+  h.controller.updateSettings({ ttsEngine: 'edge' });
+  assert.equal(h.edgeCalls.clearPrefetchCache, clearAfterVoice + 2);
+
+  // Changing ttsEngine ('edge-direct' -> 'system') clears prefetch cache
+  h.controller.updateSettings({ ttsEngine: 'system' });
+  assert.equal(h.edgeCalls.clearPrefetchCache, clearAfterVoice + 3);
+
+  // Changing unrelated setting (highlightTheme) does NOT clear prefetch cache
+  h.controller.updateSettings({ highlightTheme: 'sky' });
+  assert.equal(h.edgeCalls.clearPrefetchCache, clearAfterVoice + 3);
+});
+
+test('R2 P2-7: pagehide sends MSG.STOP_SPEAK when active (playing or paused) and skips it when idle', async () => {
+  // 1. Playing state -> sends MSG.STOP_SPEAK and disposes
+  const hPlaying = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '测试句。',
+      removeAllRanges() {}
+    })
+  });
+  await hPlaying.controller.startReadingCurrentSelection();
+  const stopBefore = hPlaying.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK).length;
+  hPlaying.mockWindow.dispatch('pagehide');
+  const stopAfter = hPlaying.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK).length;
+  assert.equal(stopAfter, stopBefore + 1);
+  assert.equal(hPlaying.controller.getState().status, 'idle');
+  assert.equal(hPlaying.edgeCalls.dispose, 1);
+
+  // 2. Paused state -> also sends MSG.STOP_SPEAK and disposes
+  const hPaused = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '测试句。',
+      removeAllRanges() {}
+    })
+  });
+  await hPaused.controller.startReadingCurrentSelection();
+  hPaused.controller.togglePause();
+  assert.equal(hPaused.controller.getState().status, 'paused');
+  const stopBeforePaused = hPaused.sentMessages.filter(
+    (m) => m.type === defaults.MSG.STOP_SPEAK
+  ).length;
+  hPaused.mockWindow.dispatch('pagehide');
+  const stopAfterPaused = hPaused.sentMessages.filter(
+    (m) => m.type === defaults.MSG.STOP_SPEAK
+  ).length;
+  assert.equal(stopAfterPaused, stopBeforePaused + 1);
+  assert.equal(hPaused.edgeCalls.dispose, 1);
+
+  // 3. Idle state -> does NOT send MSG.STOP_SPEAK, still disposes
+  const hIdle = createHarness();
+  hIdle.mockWindow.dispatch('pagehide');
+  assert.equal(
+    hIdle.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK).length,
+    0
+  );
+  assert.equal(hIdle.edgeCalls.dispose, 1);
+});
+
+test('R2 P2-9: applySettingsPatch catches chrome.storage.sync.set errors (Extension context invalidated) and updates local state', () => {
+  const h = createHarness({
+    onStorageSet: () => {
+      throw new Error('Extension context invalidated.');
+    }
+  });
+
+  assert.doesNotThrow(() => {
+    h.controller.updateSettings({ rate: 1.5, autoCenter: false });
+  });
+  assert.equal(h.controller.getSettings().rate, 1.5);
+  assert.equal(h.controller.getSettings().autoCenter, false);
+  assert.equal(h.uiCalls.syncSettings.at(-1).rate, 1.5);
+  assert.equal(h.uiCalls.syncSettings.at(-1).autoCenter, false);
+});
+
+test('R2 P3-5: pageshow with persisted=true reloads settings from storage, persisted=false does not', () => {
+  const h = createHarness();
+  const initialGetCalls = h.getStorageGetCalls();
+  assert.equal(initialGetCalls, 1);
+
+  // Simulate settings changed while page was in BFCache
+  h.storedSettings.rate = 1.75;
+  h.storedSettings.highlightTheme = 'sky';
+
+  // Non-persisted pageshow does NOT reload settings
+  h.mockWindow.dispatch('pageshow', { persisted: false });
+  assert.equal(h.getStorageGetCalls(), initialGetCalls);
+  assert.notEqual(h.controller.getSettings().rate, 1.75);
+
+  // Persisted pageshow (BFCache restore) reloads settings
+  h.mockWindow.dispatch('pageshow', { persisted: true });
+  assert.equal(h.getStorageGetCalls(), initialGetCalls + 1);
+  assert.equal(h.controller.getSettings().rate, 1.75);
+  assert.equal(h.controller.getSettings().highlightTheme, 'sky');
+});
+
+test('R2 P3-6: fallback console.debug includes closeCode when present without leaking user text', async () => {
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args.join(' '));
+  try {
+    const h = createHarness({
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => 'TOP_SECRET_TEXT_999',
+        removeAllRanges() {}
+      }),
+      extractFromSelection: () => ({
+        sentences: [{ text: 'TOP_SECRET_TEXT_999', globalStart: 0, globalEnd: 19 }],
+        segments: [
+          { textStart: 0, textEnd: 19, node: { isConnected: true }, nodeStart: 0, nodeEnd: 19 }
+        ],
+        skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+      })
+    });
+
+    await h.controller.startReadingCurrentSelection();
+    // 1. edge-direct fails with closeCode=1006 -> falls back directly to system
+    h.edgeCalls.speak[0].cbs.onError({
+      offline: false,
+      code: 'WS_CLOSED',
+      closeCode: 1006,
+      message: 'WebSocket closed'
+    });
+    assert.ok(debugLogs.some((l) => l.includes('closeCode=1006') && l.includes('edge-direct -> system')));
+
+    // 2. Restart and fail with closeCode=4003 -> also logged cleanly
+    h.advanceTime(500);
+    await h.controller.startReadingCurrentSelection();
+    h.edgeCalls.speak[1].cbs.onError({
+      offline: true,
+      code: 'WS_FORBIDDEN',
+      closeCode: 4003,
+      message: 'Forbidden'
+    });
+    assert.ok(debugLogs.some((l) => l.includes('closeCode=4003') && l.includes('edge-direct -> system')));
+
+    // Must NEVER leak user sentence text
+    assert.equal(
+      debugLogs.some((l) => l.includes('TOP_SECRET_TEXT_999')),
+      false
+    );
+  } finally {
+    console.debug = origDebug;
+  }
+});
+
+test('Summary-TTS: startSummaryReading supports page & selection scopes, renders summary card, and handles errors', async () => {
+  const summaryCalls = [];
+  const h = createHarness({
+    extractFullPageText: () => ({
+      text: '这是整篇文章的正文内容，包含很多技术细节。',
+      title: '技术长文'
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+        summaryCalls.push(msg);
+        cb({ ok: true, summary: '核心结论在此。第二点补充。', model: 'gpt-4o-mini' });
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+
+  // 1. Full-page summary + replayFromIndex (重听 & 从光标开始)
+  await h.controller.startSummaryReading({ scope: 'page' });
+  assert.equal(summaryCalls.length, 1);
+  assert.equal(summaryCalls[0].scope, 'page');
+  assert.equal(summaryCalls[0].title, '技术长文');
+  assert.equal(h.controller.getState().mode, 'summary');
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.ok(h.edgeCalls.speak.length >= 1);
+
+  h.controller.replayFromIndex(0);
+  assert.equal(h.controller.getState().currentIndex, 0);
+  assert.equal(h.controller.getState().status, 'playing');
+
+  // 1b. Translate-read reuses the same summary card UI via MSG.TRANSLATE_TEXT
+  const translateCalls = [];
+  const hTrans = createHarness({
+    extractFullPageText: () => ({
+      text: 'Ray Train scales distributed deep learning workloads easily.',
+      title: 'Ray Train'
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.TRANSLATE_TEXT) {
+        translateCalls.push(msg);
+        cb({ ok: true, translation: 'Ray Train 可以轻松扩展分布式深度学习任务。', model: 'gpt-4o-mini' });
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+  await hTrans.controller.startTranslateReading({ scope: 'page' });
+  assert.equal(translateCalls.length, 1);
+  assert.equal(translateCalls[0].scope, 'page');
+  assert.equal(hTrans.controller.getState().mode, 'summary');
+  assert.equal(hTrans.controller.getState().status, 'playing');
+  assert.equal(hTrans.controller.getState().sentences[0].text, 'Ray Train 可以轻松扩展分布式深度学习任务。');
+
+  // 2. Selection summary error -> shows toast and hides player
+  h.controller.stopReading();
+  const hErr = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => 'FAIL_CASE text',
+      removeAllRanges() {}
+    }),
+    extractFromSelection: () => ({
+      sentences: [{ text: 'FAIL_CASE text', globalStart: 0, globalEnd: 14 }],
+      segments: [],
+      skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+        cb({ ok: false, error: '请先在插件弹窗中配置 API Key' });
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+  await hErr.controller.startSummaryReading({ scope: 'selection' });
+  assert.ok(hErr.uiCalls.showToast.some((t) => String(t && t.text ? t.text : t).includes('配置 API Key')));
+});
+
+test('TTS sanitization: strips ASCII and full-width underscores before Edge/System synthesis and skips underscore-only sentences', async () => {
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct' },
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '____\nhello_world 测试＿文本。',
+      removeAllRanges() {}
+    }),
+    extractFromSelection: () => ({
+      sentences: [
+        { text: '____', globalStart: 0, globalEnd: 4 },
+        { text: 'hello_world 测试＿文本。', globalStart: 5, globalEnd: 23 },
+        { text: 'next_item_2', globalStart: 24, globalEnd: 35 }
+      ],
+      segments: [],
+      skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+    })
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  // Underscore-only first sentence is skipped automatically
+  assert.equal(h.controller.getState().currentIndex, 1);
+  assert.equal(h.edgeCalls.speak.length, 1);
+  assert.equal(h.edgeCalls.speak[0].text, 'hello world 测试 文本。');
+  assert.ok(!h.edgeCalls.speak[0].text.includes('_'));
+  assert.ok(!h.edgeCalls.speak[0].text.includes('＿'));
+  // Prefetched next sentence also has underscores removed
+  assert.equal(h.edgeCalls.prefetch.length, 1);
+  assert.equal(h.edgeCalls.prefetch[0].text, 'next item 2');
+
+  // System TTS also receives sanitized text without underscores
+  const sysSent = [];
+  const hSys = createHarness({
+    initialSettings: { ttsEngine: 'system' },
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => 'foo_bar_baz',
+      removeAllRanges() {}
+    }),
+    extractFromSelection: () => ({
+      sentences: [{ text: 'foo_bar_baz', globalStart: 0, globalEnd: 11 }],
+      segments: [],
+      skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SPEAK_CHUNK) sysSent.push(msg.text);
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+  await hSys.controller.startReadingCurrentSelection();
+  assert.deepEqual(sysSent, ['foo bar baz']);
+});
+
+test('Selection state sync: hides selection context menus when empty or normalized-empty, shows on valid selection', () => {
+  let currentSel = { isCollapsed: true, rangeCount: 0, toString: () => '' };
+  const h = createHarness({
+    getSelection: () => currentSel
+  });
+
+  // 1. No selection -> false, no redundant IPC
+  assert.equal(h.controller.hasValidSelection(), false);
+  h.mockDocument.dispatch('selectionchange');
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).length,
+    0
+  );
+
+  // 2. Whitespace / invisible / zero-width selection -> normalized empty -> still false
+  currentSel = {
+    isCollapsed: false,
+    rangeCount: 1,
+    toString: () => '  \n\t\u00A0\u3000\u200B\uFEFF\u00AD  '
+  };
+  assert.equal(h.controller.hasValidSelection(), false);
+  h.mockWindow.dispatch('contextmenu');
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).length,
+    0
+  );
+
+  // 3. Valid selection -> reports hasSelection: true
+  currentSel = { isCollapsed: false, rangeCount: 1, toString: () => ' \u200B你好世界\n ' };
+  assert.equal(h.controller.hasValidSelection(), true);
+  h.mockDocument.dispatch('selectionchange');
+  let stateMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE);
+  assert.deepEqual(stateMsgs, [{ type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true }]);
+
+  // 4. Selection cleared / normalized empty -> reports hasSelection: false
+  currentSel = { isCollapsed: false, rangeCount: 1, toString: () => '\u200B   ' };
+  h.mockWindow.dispatch('contextmenu');
+  stateMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE);
+  assert.deepEqual(stateMsgs, [
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true },
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: false }
+  ]);
+
+  // 5. Visible textarea selection: whitespace-only is false, real text is true, pagehide resets to false
+  currentSel = { isCollapsed: true, rangeCount: 0, toString: () => '' };
+  h.mockDocument.activeElement = {
+    nodeType: 1,
+    tagName: 'TEXTAREA',
+    value: '   abc  ',
+    selectionStart: 0,
+    selectionEnd: 3,
+    getBoundingClientRect: () => ({ width: 200, height: 80 })
+  };
+  assert.equal(h.controller.hasValidSelection(), false);
+
+  h.mockDocument.activeElement.selectionStart = 2;
+  h.mockDocument.activeElement.selectionEnd = 6;
+  assert.equal(h.controller.hasValidSelection(), true);
+  h.mockWindow.dispatch('mouseup', {});
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).at(-1).hasSelection,
+    true
+  );
+
+  h.mockWindow.dispatch('pagehide');
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.UPDATE_SELECTION_STATE).at(-1).hasSelection,
+    false
+  );
+});
+
+test('Selection state sync: custom selected blocks with normalized-empty text do not enable selection menus', () => {
+  const customBlocks = [{ isConnected: true, innerText: '\u200B \uFEFF  ', contains: () => false }];
+  const h = createHarness({
+    hostname: 'bytedance.feishu.cn',
+    getSelection: () => ({ isCollapsed: true, rangeCount: 0, toString: () => '' }),
+    querySelectorAll: (sel) => (sel.includes('.block-selected') ? customBlocks : [])
+  });
+
+  // Zero-width/space-only custom block -> false
+  assert.equal(h.controller.hasValidSelection(), false);
+
+  // Real text in custom block -> true
+  customBlocks[0].innerText = '飞书文档选中段落';
+  assert.equal(h.controller.hasValidSelection(), true);
+});
+
+test('P1-1: LLM loading state, isStarting release before network wait, Escape/stopReading/pagehide sends CANCEL_LLM, ignores stale TTS_EVENT', async () => {
+  let resolveLlm;
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '一段需要提炼重点的长文本内容。',
+      removeAllRanges() {}
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+        resolveLlm = cb;
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+
+  // Start regular reading first to establish an active utteranceId
+  await h.controller.startReadingCurrentSelection();
+  const staleUtteranceId = h.controller.getState().utteranceId;
+  assert.ok(staleUtteranceId);
+  assert.equal(h.controller.getState().finished, false);
+
+  // Start summary while previous playback was active
+  const summaryPromise = h.controller.startSummaryReading({ scope: 'selection', task: 'summary' });
+  await Promise.resolve();
+
+  // State must be 'loading' with utteranceId cleared
+  assert.equal(h.controller.getState().status, 'loading');
+  assert.equal(h.controller.getState().utteranceId, null);
+  assert.equal(h.uiCalls.showSummaryLoading.length, 1);
+
+  // Stale TTS_EVENT from prior playback MUST be ignored while loading
+  h.controller.handleTtsEvent({ utteranceId: staleUtteranceId, eventType: 'end' });
+  assert.equal(h.controller.getState().status, 'loading');
+
+  // Escape key cancels loading and sends MSG.CANCEL_LLM
+  h.mockWindow.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.controller.getState().status, 'idle');
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length,
+    1
+  );
+
+  // Starting a new read immediately MUST NOT be blocked by isStarting from the in-flight summary
+  h.advanceTime(500);
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().status, 'playing');
+
+  // Late response from cancelled LLM request is ignored
+  resolveLlm({ ok: true, summary: '迟到的旧摘要。', model: 'gpt-4o-mini' });
+  await summaryPromise;
+  assert.equal(h.controller.getState().mode, 'read');
+
+  // pagehide during loading sends MSG.CANCEL_LLM and calls ui.dispose()
+  const p2 = h.controller.startSummaryReading({ scope: 'selection', task: 'summary' });
+  await Promise.resolve();
+  assert.equal(h.controller.getState().status, 'loading');
+  h.mockWindow.dispatch('pagehide');
+  assert.equal(h.controller.getState().status, 'idle');
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length,
+    2
+  );
+  assert.equal(h.uiCalls.dispose, 1);
+  resolveLlm({ ok: true, summary: 'ignored' });
+  await p2;
+});
+
+test('P1-4: fromPopup enables clipboard fallback on top frame even when doc.hasFocus() is false', async () => {
+  for (const msgType of [
+    defaults.MSG.START_READ_SELECTION,
+    defaults.MSG.START_SUMMARY_SELECTION,
+    defaults.MSG.START_TRANSLATE_SELECTION
+  ]) {
+    let clip = '';
+    const h = createHarness({
+      hostname: 'bytedance.feishu.cn',
+      isTopFrame: true,
+      hasFocus: () => false,
+      clipboard: {
+        readText: async () => clip,
+        writeText: async () => {}
+      },
+      execCommand: () => {
+        clip = '飞书弹窗触发的选中内容。';
+        return true;
+      },
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+          cb({ ok: true, summary: '飞书重点。', model: 'gpt-4o-mini' });
+          return;
+        }
+        if (msg.type === defaults.MSG.TRANSLATE_TEXT) {
+          cb({ ok: true, translation: 'Feishu translated.', model: 'gpt-4o-mini' });
+          return;
+        }
+        if (cb) cb({ ok: true, voices: [] });
+      }
+    });
+
+    h.mockChrome.runtime.onMessage.emit({ type: msgType, fromPopup: true });
+    // Flush async clipboard + LLM promises
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      h.controller.getState().status,
+      'playing',
+      `Expected playing for ${msgType} with fromPopup: true`
+    );
+  }
+});
+
+test('P2-5: rich doc selection perf (no double DOM scan, textContent preferred over innerText, early return when showSelectionButton=false)', () => {
+  let innerTextGets = 0;
+  const fakeBlock = {
+    isConnected: true,
+    textContent: '这是一段足够长的飞书文档块文本用于测试性能。',
+    get innerText() {
+      innerTextGets += 1;
+      return 'should-not-access';
+    },
+    contains: () => false,
+    getBoundingClientRect: () => ({ width: 200, height: 24, top: 100, bottom: 124, right: 300 })
+  };
+  let blockQueryCount = 0;
+  const h = createHarness({
+    hostname: 'bytedance.feishu.cn',
+    querySelectorAll: (sel) => {
+      if (sel.includes('.block-selected')) {
+        blockQueryCount += 1;
+        return [fakeBlock];
+      }
+      return [];
+    }
+  });
+
+  h.controller.checkSelectionButton();
+  assert.equal(blockQueryCount, 1, 'checkSelectionButton must not scan custom blocks twice');
+  assert.equal(innerTextGets, 0, 'findCustomSelectedElements & checkSelectionButton must use textContent, not innerText');
+  assert.equal(h.uiCalls.showSelectionButton.length, 1);
+
+  // When showSelectionButton is false, mouseup & selectionchange must NOT schedule timers
+  h.controller.updateSettings({ showSelectionButton: false });
+  h.runTimers(); // clear any existing
+  h.mockWindow.dispatch('mouseup', { target: { id: 'page' } });
+  h.mockDocument.dispatch('selectionchange');
+  assert.equal(h.getPendingTimersCount(), 0);
+});
+
+test('P2-9: hasForeignText detects Japanese kana and Korean Hangul even with high Kanji/CJK ratio', () => {
+  let selText = '';
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => selText,
+      getRangeAt: () => ({
+        getClientRects: () => [{ right: 200, bottom: 100, width: 100, height: 20 }],
+        getBoundingClientRect: () => ({ right: 200, bottom: 100, width: 100, height: 20 })
+      })
+    })
+  });
+
+  // Japanese with >= 50% Kanji + >= 2 kana -> showTranslate: true
+  selText = '日本語の漢字比率が高い文章';
+  h.controller.checkSelectionButton();
+  assert.equal(h.uiCalls.showSelectionButton.at(-1).opts.showTranslate, true);
+
+  // Korean Hangul -> showTranslate: true
+  selText = '한국어 테스트 문장';
+  h.controller.checkSelectionButton();
+  assert.equal(h.uiCalls.showSelectionButton.at(-1).opts.showTranslate, true);
+
+  // Pure Chinese -> showTranslate: false
+  selText = '这是一段纯中文测试文本';
+  h.controller.checkSelectionButton();
+  assert.equal(h.uiCalls.showSelectionButton.at(-1).opts.showTranslate, false);
+});
+
+test('P2-11: storage.onChanged with newValue=undefined restores DEFAULT_SETTINGS[k]', () => {
+  const h = createHarness({
+    initialSettings: { rate: 1.75, highlightTheme: 'sky', ttsEngine: 'system' }
+  });
+  assert.equal(h.controller.getSettings().rate, 1.75);
+  assert.equal(h.controller.getSettings().highlightTheme, 'sky');
+  assert.equal(h.controller.getSettings().ttsEngine, 'system');
+
+  h.mockChrome.storage.onChanged.emit(
+    {
+      rate: { oldValue: 1.75, newValue: undefined },
+      highlightTheme: { oldValue: 'sky', newValue: undefined },
+      ttsEngine: { oldValue: 'system', newValue: undefined }
+    },
+    'sync'
+  );
+
+  assert.equal(h.controller.getSettings().rate, defaults.DEFAULT_SETTINGS.rate);
+  assert.equal(h.controller.getSettings().highlightTheme, defaults.DEFAULT_SETTINGS.highlightTheme);
+  assert.equal(h.controller.getSettings().ttsEngine, defaults.DEFAULT_SETTINGS.ttsEngine);
+});
+
+test('P1-5: splitter integration, all 4 AI runtime messages, and summary UI callbacks', async () => {
+  const realSplitter = require('../content/splitter.js');
+  const h = createHarness({
+    splitter: realSplitter,
+    extractFullPageText: () => ({
+      text: 'Full page article text for testing AI summary and translation.',
+      title: 'Test Page'
+    }),
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => 'Selected paragraph for testing AI summary and translation.',
+      removeAllRanges() {}
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+        cb({
+          ok: true,
+          summary: '第一点总结。第二点补充！\n第二段内容。',
+          model: 'gpt-4o-mini'
+        });
+        return;
+      }
+      if (msg.type === defaults.MSG.TRANSLATE_TEXT) {
+        cb({
+          ok: true,
+          translation: '第一句译文。第二句译文。',
+          model: 'gpt-4o-mini'
+        });
+        return;
+      }
+      if (cb) cb({ ok: true, voices: [] });
+    }
+  });
+
+  // 1. All 4 AI runtime messages
+  for (const msgType of [
+    defaults.MSG.START_SUMMARY_SELECTION,
+    defaults.MSG.START_SUMMARY_PAGE,
+    defaults.MSG.START_TRANSLATE_SELECTION,
+    defaults.MSG.START_TRANSLATE_PAGE
+  ]) {
+    let resp = null;
+    h.mockChrome.runtime.onMessage.emit({ type: msgType }, {}, (r) => {
+      resp = r;
+    });
+    assert.deepEqual(resp, { ok: true });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(h.controller.getState().mode, 'summary');
+    assert.equal(h.controller.getState().status, 'playing');
+  }
+
+  // Real splitter split multi-sentence summary into multiple sentences with paraIndex
+  const cbs = h.getUiCallbacks();
+  cbs.onSummarizeSelection();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.controller.getState().sentences.length, 3);
+  assert.equal(h.controller.getState().sentences[0].paraIndex, 0);
+  assert.equal(h.controller.getState().sentences[2].paraIndex, 1);
+  assert.ok(h.uiCalls.showSummaryContent.length >= 1);
+  assert.ok(h.uiCalls.updateSummaryActiveSentence.length >= 1);
+
+  // Summary UI callbacks: onSummaryReplay, onSummaryPlayFrom (valid & invalid), onTranslateSelection
+  cbs.onSummaryPlayFrom(-1);
+  assert.match(h.uiCalls.showToast.at(-1).text, /请先在摘要正文中点击或选中/);
+
+  cbs.onSummaryPlayFrom(2);
+  assert.equal(h.controller.getState().currentIndex, 2);
+
+  cbs.onSummaryReplay();
+  assert.equal(h.controller.getState().currentIndex, 0);
+
+  // Paused jumpSentence in summary mode updates summary active sentence
+  h.controller.togglePause();
+  const activeBefore = h.uiCalls.updateSummaryActiveSentence.length;
+  h.controller.jumpSentence(1);
+  assert.equal(h.uiCalls.updateSummaryActiveSentence.length, activeBefore + 1);
+  assert.equal(h.uiCalls.updateSummaryActiveSentence.at(-1), 1);
+
+  cbs.onTranslateSelection();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.controller.getState().sentences.length, 2);
+  assert.equal(h.controller.getState().sentences[0].text, '第一句译文。');
 });

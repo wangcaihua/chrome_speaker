@@ -13,8 +13,18 @@
         <h1>Chrome Reader</h1>
         <span class="subtitle">智能网页朗读助手</span>
       </div>
-      <button id="btn-read-now" class="primary-btn" type="button">朗读选中文本</button>
     </header>
+
+    <div class="quick-actions">
+      <button id="btn-read-now" class="primary-btn" type="button">朗读选中</button>
+      <button id="btn-summary-page" class="summary-btn" type="button">✨ 全文说重点</button>
+      <button id="btn-summary-sel" class="summary-btn secondary" type="button">✨ 选中说重点</button>
+    </div>
+    <div class="quick-actions two-col">
+      <button id="btn-translate-page" class="summary-btn translate" type="button">🌐 全文译读</button>
+      <button id="btn-translate-sel" class="summary-btn secondary" type="button">🌐 选中译读</button>
+    </div>
+    <div id="action-error" class="hint-text" style="display:none;color:#f87171;"></div>
 
     <section class="card">
       <div class="field">
@@ -23,12 +33,11 @@
           <span id="edge-status" class="status-badge">检测中...</span>
         </div>
         <select id="engine-select">
-          <option value="edge-direct">微软 Edge Neural · 插件内置直连（免 Python · 推荐）</option>
-          <option value="edge">微软 Edge Neural · 本地代理服务（tts_server）</option>
+          <option value="edge-direct">微软 Edge Neural · 插件内置直连（推荐）</option>
           <option value="system">系统内置语音（chrome.tts · 纯离线）</option>
         </select>
-        <div id="edge-hint" class="edge-hint" style="display:none;">
-          本地服务未启动，终端运行：<code>./tts_server/start.sh</code>
+        <div id="privacy-hint" class="edge-hint" style="display:none;">
+          选中文本将发送至微软云端语音服务，涉密内容可切换纯离线系统语音
         </div>
       </div>
 
@@ -57,6 +66,46 @@
         <label>高亮配色</label>
         <div class="theme-group" id="theme-group"></div>
       </div>
+    </section>
+
+    <section class="card">
+      <div class="label-row">
+        <div class="section-title">AI 说重点（OpenAI 兼容）</div>
+        <span class="status-badge">Key 仅存本机</span>
+      </div>
+      <div class="field">
+        <label for="llm-base-url">API Base URL</label>
+        <input id="llm-base-url" class="text-input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="llm-api-key">API Key</label>
+        <input id="llm-api-key" class="text-input" type="password" placeholder="sk-...（本地 Ollama 可留空）" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="llm-model">模型名称（Model）</label>
+        <input id="llm-model" class="text-input" type="text" placeholder="gpt-4o-mini / deepseek-chat" autocomplete="off" />
+      </div>
+      <details class="advanced-box">
+        <summary>高级参数（Temperature / Max Tokens / 提示词）</summary>
+        <div class="advanced-grid">
+          <div class="field">
+            <label for="llm-temp">Temperature</label>
+            <input id="llm-temp" class="text-input" type="number" min="0" max="2" step="0.1" value="0.3" />
+          </div>
+          <div class="field">
+            <label for="llm-max-tokens">Max Tokens</label>
+            <input id="llm-max-tokens" class="text-input" type="number" min="64" max="8192" step="50" value="800" />
+          </div>
+        </div>
+        <div class="field" style="margin-top:8px;">
+          <label for="llm-prompt">自定义「说重点」提示词（留空用默认摘要提示词）</label>
+          <textarea id="llm-prompt" class="text-area" rows="3" placeholder="留空将使用内置的结构化中文音频摘要提示词..."></textarea>
+        </div>
+        <div class="field" style="margin-top:8px;">
+          <label for="llm-translate-prompt">自定义「译读」提示词（留空用默认完整翻译提示词）</label>
+          <textarea id="llm-translate-prompt" class="text-area" rows="3" placeholder="留空将使用内置的完整忠实中文翻译提示词..."></textarea>
+        </div>
+      </details>
     </section>
 
     <section class="card">

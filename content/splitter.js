@@ -15,6 +15,15 @@
       return true;
     }
 
+    // Check numbered list prefix at start of line/block, e.g. "1. 小标题", "  10. Item"
+    if (/\d/.test(prevChar)) {
+      const lineStart = text.lastIndexOf('\n', dotIndex - 1) + 1;
+      const linePrefix = text.slice(lineStart, dotIndex);
+      if (/^[ \t]*\d{1,3}$/.test(linePrefix)) {
+        return true;
+      }
+    }
+
     // Check single-letter initial like "A. B." or abbreviation after punctuation/whitespace
     const before = text.slice(Math.max(0, dotIndex - 12), dotIndex);
     const wordMatch = before.match(/(?:^|[^A-Za-z.])([A-Za-z]+(?:\.[A-Za-z]+)*)$/);
@@ -84,9 +93,10 @@
         break;
       }
       const windowEnd = subStart + MAX_SENTENCE_LEN;
+      const minSplitIdx = subStart + Math.floor(MAX_SENTENCE_LEN * 0.45);
       let splitAt = -1;
       // Prefer Chinese/English comma, colon, or pause punctuation in the second half of window
-      for (let k = windowEnd; k >= subStart + Math.floor(MAX_SENTENCE_LEN * 0.45); k--) {
+      for (let k = windowEnd - 1; k >= minSplitIdx; k--) {
         if ('，,、：:;'.includes(slice[k])) {
           splitAt = k + 1;
           break;
@@ -94,15 +104,15 @@
       }
       // Fallback to whitespace
       if (splitAt === -1) {
-        for (let k = windowEnd; k >= subStart + Math.floor(MAX_SENTENCE_LEN * 0.45); k--) {
+        for (let k = windowEnd - 1; k >= minSplitIdx; k--) {
           if (/\s/.test(slice[k])) {
             splitAt = k + 1;
             break;
           }
         }
       }
-      // Hard cut as last resort
-      if (splitAt === -1) {
+      // Hard cut as last resort (guarantees 0 < splitAt - subStart <= MAX_SENTENCE_LEN)
+      if (splitAt <= subStart || splitAt > windowEnd) {
         splitAt = windowEnd;
       }
       emitTrimmed(slice, globalStart + s, subStart, splitAt, out);

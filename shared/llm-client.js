@@ -1,0 +1,309 @@
+(function (globalScope) {
+  const DEFAULT_LLM_BASE_URL = 'https://api.openai.com/v1';
+  const DEFAULT_LLM_MODEL = 'gpt-4o-mini';
+  const DEFAULT_SUMMARY_TIMEOUT_MS = 45000;
+  const DEFAULT_TRANSLATE_TIMEOUT_MS = 60000;
+  const DEFAULT_TRANSLATE_MAX_TOKENS = 2048;
+  const DEFAULT_MAX_INPUT_CHARS = 16000;
+
+  const DEFAULT_SUMMARY_SYSTEM_PROMPT = `你是一位资深的内容主编兼音频简报撰稿人，擅长将网页文章提炼为结构清晰、高信息密度、既适合快速扫读又适合语音收听的精华摘要。
+
+请阅读用户提供的网页内容，按以下要求生成结构化摘要：
+
+### 结构与排版要求（必须严格遵守，禁止输出一整段文字）
+1. **第一段 · 核心结论**：用 1～2 句话直接点明文章的核心主题、主要结论或最值得关注的变化，独立成段。
+2. **后续分点 · 3～5 条要点**：空一行后，按逻辑拆分为 3～5 条核心要点，**每条独立占一行**，采用「1. 小标题：具体内容。」的简洁格式（小标题 2～6 字，概括该条重点，便于听觉停顿与视觉扫读）。
+3. **高信息密度与去噪**：完整保留核心观点、关键论据、重要数据、时间节点与因果逻辑；自动忽略导航、广告、免责声明、作者寒暄与重复铺垫；严格忠实原文，不编造、不加主观评价。
+
+### 语音播报风格要求
+1. **自然流畅，听觉友好**：像专业主播或内行朋友条理清晰地复述，多用简洁短句，避免嵌套过长的从句和括号补充；不要出现“大家好，欢迎收听”“总结如下”等套话。
+2. **纯文本无 Markdown**：严禁输出任何 Markdown 符号（如 \`#\`、\`**\`、\`-\`、\`*\`、代码块）、URL 链接、Emoji 或表格。将符号转化为适合朗读的表达（例如用“超过百分之五十”替代 \`>50%\`）。
+
+### 输出规范
+- **强制中文输出**：无论用户提供的原文是英文、日文、混合语言还是其他任何语言，**最终内容必须全程使用自然流畅的简体中文输出**（仅专有名词、产品名、技术术语或必要英文缩写可保留英文，首次提及生僻英文缩写时顺带用中文点明含义）。
+- 根据原文信息量自适应篇幅，常规文章控制在 220～420 字左右（长文可适当放宽，务必保持紧凑）。
+- **直接输出结构化摘要正文**，不要添加任何前缀说明或结尾客套话。`;
+
+  const DEFAULT_TRANSLATE_SYSTEM_PROMPT = `你是一位资深的中英双语技术与资讯译者，擅长将外文网页内容准确、流畅地翻译成适合直接语音朗读的简体中文。
+
+请将用户提供的内容完整翻译为简体中文，严格遵守以下要求：
+
+### 翻译原则
+1. **忠实完整，禁止总结**：逐段完整翻译原文的全部信息、细节、数据、因果关系和举例，不要概括删减，也不要自行脑补或添加主观评价。
+2. **地道流畅，消除翻译腔**：按中文母语习惯重组语序，将英文长难句和多层从句自然拆分为清晰易懂的中文短句，读起来顺口、听起来不费力。
+3. **术语准确**：专有名词、产品名和行业通用英文术语（如 Transformer、Agent、API 等）可保留英文或采用通用中文译法，保持全文译名一致。
+4. **若原文已是中文**：保持原意不变，仅做轻量去噪（去掉多余符号）后直接输出。
+
+### 排版与语音播报要求
+1. **保留段落结构**：严格保持原文的段落划分，每段独立成段并用换行分隔，方便对照浏览与逐句高亮播报。
+2. **纯文本无 Markdown**：严禁输出任何 Markdown 标记（如 \`#\`、\`**\`、\`-\`、\`*\`、代码块）、URL 链接或 Emoji；将符号转化为适合朗读的表达（例如用“超过百分之五十”替代 \`>50%\`）。
+3. **直接输出译文正文**：不要添加“以下是译文：”等任何前缀、注释或结尾客套话。`;
+
+  function isLocalHostname(hostname) {
+    return (
+      hostname === '127.0.0.1' ||
+      hostname === 'localhost' ||
+      hostname === '::1' ||
+      hostname === '[::1]'
+    );
+  }
+
+  function normalizeChatCompletionsUrl(rawUrl) {
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    const candidate = trimmed || DEFAULT_LLM_BASE_URL;
+    let parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      throw new Error('模型 API URL 格式无效，请检查配置');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('模型 API URL 仅支持 http:// 或 https:// 协议');
+    }
+    if (parsed.protocol === 'http:' && !isLocalHostname(parsed.hostname)) {
+      throw new Error('远程模型 API URL 必须使用 https:// 协议（仅本地 localhost / 127.0.0.1 / ::1 允许 http://）');
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (/\/chat\/completions$/i.test(cleanPath)) {
+      return `${parsed.origin}${cleanPath}${parsed.search}`;
+    }
+    return `${parsed.origin}${cleanPath}/chat/completions${parsed.search}`;
+  }
+
+  function cleanSummaryForTts(rawText) {
+    if (typeof rawText !== 'string') return '';
+    return rawText
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/```[\s\S]*$/g, ' ')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/^\s*[-*•]\s+/gm, '')
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+      .replace(/\*([^*\n]+)\*/g, '$1')
+      .replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, '$1$2')
+      .replace(/https?:\/\/[^\s\u3002\uFF0C\uFF01\uFF1F\uFF1B\uFF1A\u3001\uFF09]+/gi, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{2,}/g, '\n')
+      .trim();
+  }
+
+  function sanitizeApiErrorMessage(rawMsg) {
+    if (typeof rawMsg !== 'string') return '';
+    const redacted = rawMsg
+      .replace(/sk-[A-Za-z0-9_-]{8,}/g, 'sk-***')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (redacted.length <= 160) return redacted;
+    return `${redacted.slice(0, 157)}...`;
+  }
+
+  function truncateInputText(text, maxChars = DEFAULT_MAX_INPUT_CHARS) {
+    const clean = typeof text === 'string' ? text.trim() : '';
+    if (!clean) return '';
+    if (clean.length <= maxChars) return clean;
+    return `${clean.slice(0, maxChars)}\n\n[注：原文较长，以上为前 ${maxChars} 字内容]`;
+  }
+
+  function extractMessageContent(data) {
+    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+    const msg = choice && choice.message ? choice.message : null;
+    if (!msg) return '';
+    if (typeof msg.content === 'string') return msg.content;
+    if (Array.isArray(msg.content)) {
+      return msg.content
+        .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+        .join('');
+    }
+    return '';
+  }
+
+  function isLocalEndpoint(urlStr) {
+    try {
+      const u = new URL(urlStr);
+      return isLocalHostname(u.hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  async function runOpenAiTextTask({
+    task = 'summary',
+    baseUrl,
+    apiKey,
+    model,
+    text,
+    title = '',
+    scope = 'selection',
+    systemPrompt = '',
+    temperature = 0.3,
+    maxTokens,
+    timeoutMs,
+    fetchImpl,
+    signal
+  } = {}) {
+    const isTranslate = task === 'translate';
+    const trimmedText = truncateInputText(text);
+    if (!trimmedText) {
+      throw new Error(isTranslate ? '没有可供翻译的文本内容' : '没有可供总结的文本内容');
+    }
+
+    const endpoint = normalizeChatCompletionsUrl(baseUrl);
+    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!cleanKey && !isLocalEndpoint(endpoint)) {
+      throw new Error('请先在插件弹窗中配置 API Key');
+    }
+
+    const finalModel =
+      typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
+    const defaultPrompt = isTranslate
+      ? DEFAULT_TRANSLATE_SYSTEM_PROMPT
+      : DEFAULT_SUMMARY_SYSTEM_PROMPT;
+    const finalPrompt =
+      typeof systemPrompt === 'string' && systemPrompt.trim()
+        ? systemPrompt.trim()
+        : defaultPrompt;
+
+    const tempNum = Number(temperature);
+    const safeTemp = Number.isFinite(tempNum) ? Math.max(0, Math.min(2, tempNum)) : 0.3;
+    const defaultMaxTok = isTranslate ? DEFAULT_TRANSLATE_MAX_TOKENS : 800;
+    const maxTokNum = Number(maxTokens);
+    const safeMaxTokens =
+      Number.isFinite(maxTokNum) && maxTokNum >= 64
+        ? Math.min(8192, Math.round(maxTokNum))
+        : defaultMaxTok;
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && timeoutMs > 0
+        ? timeoutMs
+        : isTranslate
+          ? DEFAULT_TRANSLATE_TIMEOUT_MS
+          : DEFAULT_SUMMARY_TIMEOUT_MS;
+
+    const scopeLabel = scope === 'page' ? '以下网页全文' : '以下选中内容';
+    const titlePrefix = title && title.trim() ? `标题：${title.trim()}\n\n` : '';
+    const userMessage = isTranslate
+      ? `请将${scopeLabel}完整翻译为自然流畅的简体中文（不做总结、保留段落结构，直接输出适合语音朗读的译文正文）：\n\n${titlePrefix}${trimmedText}`
+      : `请为${scopeLabel}提炼核心重点，无论原文是什么语言，请务必用流畅的简体中文直接输出适合语音朗读的正文：\n\n${titlePrefix}${trimmedText}`;
+
+    const doFetch =
+      fetchImpl ||
+      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
+    if (typeof doFetch !== 'function') {
+      throw new Error('当前环境不支持网络请求');
+    }
+
+    const controller = new AbortController();
+    const onOuterAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        const err = new Error(isTranslate ? '已取消翻译' : '已取消总结');
+        err.name = 'AbortError';
+        throw err;
+      }
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveTimeoutMs);
+
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (cleanKey) {
+        headers.Authorization = `Bearer ${cleanKey}`;
+      }
+
+      const res = await doFetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: finalModel,
+          messages: [
+            { role: 'system', content: finalPrompt },
+            { role: 'user', content: userMessage }
+          ],
+          temperature: safeTemp,
+          max_tokens: safeMaxTokens
+        }),
+        signal: controller.signal
+      });
+
+      let body = null;
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+
+      if (!res.ok) {
+        const apiMsg = sanitizeApiErrorMessage(
+          body && body.error && body.error.message ? body.error.message : ''
+        );
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(`API Key 鉴权失败（HTTP ${res.status}），请检查密钥与权限`);
+        }
+        if (res.status === 404) {
+          throw new Error(`接口或模型不存在（HTTP 404），请检查 Base URL 与 Model`);
+        }
+        if (res.status === 429) {
+          throw new Error('模型 API 请求频率或额度超限（HTTP 429），请稍后再试');
+        }
+        throw new Error(apiMsg ? `模型接口报错（HTTP ${res.status}）：${apiMsg}` : `模型接口报错（HTTP ${res.status}）`);
+      }
+
+      const rawContent = extractMessageContent(body);
+      const output = cleanSummaryForTts(rawContent);
+      if (!output) {
+        throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
+      }
+      return isTranslate
+        ? { translation: output, summary: output, model: finalModel }
+        : { summary: output, model: finalModel };
+    } catch (err) {
+      if (timedOut) {
+        const label = isTranslate ? '模型翻译超时' : '模型摘要超时';
+        throw new Error(`${label}（>${Math.round(effectiveTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
+      }
+      if (err && err.name === 'AbortError') {
+        throw err;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  function summarizeWithOpenAI(opts = {}) {
+    return runOpenAiTextTask({ ...opts, task: 'summary' });
+  }
+
+  function translateWithOpenAI(opts = {}) {
+    return runOpenAiTextTask({ ...opts, task: 'translate' });
+  }
+
+  const exportsObj = {
+    DEFAULT_LLM_BASE_URL,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_SUMMARY_TIMEOUT_MS,
+    DEFAULT_TRANSLATE_TIMEOUT_MS,
+    DEFAULT_TRANSLATE_MAX_TOKENS,
+    DEFAULT_MAX_INPUT_CHARS,
+    DEFAULT_SUMMARY_SYSTEM_PROMPT,
+    DEFAULT_TRANSLATE_SYSTEM_PROMPT,
+    normalizeChatCompletionsUrl,
+    cleanSummaryForTts,
+    truncateInputText,
+    summarizeWithOpenAI,
+    translateWithOpenAI
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportsObj;
+  } else {
+    globalScope.ChromeReaderLlmClient = exportsObj;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : self);

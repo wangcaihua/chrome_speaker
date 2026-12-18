@@ -28,6 +28,7 @@
   const MAIN_ROOT_SELECTORS = [
     '.page-block-children',
     '.docx-editor',
+    '.lark-editor',
     '.bear-web-x-container',
     '[data-content-editable-root="true"]',
     '.notion-page-content',
@@ -38,6 +39,8 @@
     '.post-content',
     '.article-content',
     '.entry-content',
+    '.wiki-content',
+    '.doc-content',
     '#mw-content-text'
   ];
 
@@ -701,19 +704,65 @@
     return document.body || document.documentElement;
   }
 
+  function isNonBodyElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.id === 'chrome-reader-host') return true;
+    try {
+      if (el.matches && el.matches(NON_BODY_CHROME_SELECTORS)) {
+        return true;
+      }
+    } catch {
+      // Ignore invalid selector
+    }
+    return false;
+  }
+
   function isInsideNonBodyChrome(node, root) {
     let cur = node && node.nodeType === 3 ? node.parentElement : node;
     while (cur && cur !== root && cur !== document.body) {
-      try {
-        if (cur.matches && cur.matches(NON_BODY_CHROME_SELECTORS)) {
-          return true;
-        }
-      } catch {
-        // Ignore
+      if (isNonBodyElement(cur)) {
+        return true;
       }
       cur = cur.parentElement;
     }
     return false;
+  }
+
+  function createBodyTextWalker(root) {
+    const canPrune =
+      typeof NodeFilter !== 'undefined' &&
+      NodeFilter.SHOW_ELEMENT &&
+      NodeFilter.SHOW_TEXT &&
+      NodeFilter.FILTER_REJECT &&
+      NodeFilter.FILTER_SKIP &&
+      NodeFilter.FILTER_ACCEPT;
+
+    if (!canPrune) {
+      return {
+        walker: document.createTreeWalker(
+          root,
+          (typeof NodeFilter !== 'undefined' && NodeFilter.SHOW_TEXT) || 4
+        ),
+        pruned: false
+      };
+    }
+
+    const walker = document.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (node.nodeType === 1) {
+            if (node !== root && isNonBodyElement(node)) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_SKIP;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      }
+    );
+    return { walker, pruned: true };
   }
 
   /**
@@ -740,16 +789,16 @@
     }
 
     const ctx = createExtractionContext(settings, baseOffset);
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const { walker, pruned } = createBodyTextWalker(root);
     let textNode;
     while ((textNode = walker.nextNode())) {
-      if (!textNode.nodeValue) continue;
+      if (textNode.nodeType !== 3 || !textNode.nodeValue) continue;
       try {
         if (!range.intersectsNode(textNode)) continue;
       } catch {
         continue;
       }
-      if (isInsideNonBodyChrome(textNode, root)) continue;
+      if (!pruned && isInsideNonBodyChrome(textNode, root)) continue;
 
       const fullLen = (textNode.nodeValue || '').length;
       const sliceStart = textNode === range.startContainer ? range.startOffset : 0;
@@ -760,11 +809,59 @@
     return ctx.finalize(true);
   }
 
+  /**
+   * Extract readable full-page main article text (skipping nav/aside/footer/code/formula/tables/captions).
+   */
+  function extractFullPageText(settings) {
+    if (!document || !document.body) return null;
+
+    let root = null;
+    if (typeof document.querySelector === 'function') {
+      for (const sel of MAIN_ROOT_SELECTORS) {
+        try {
+          const el = document.querySelector(sel);
+          if (
+            el &&
+            el.id !== 'chrome-reader-host' &&
+            !(el.closest && el.closest('#chrome-reader-host')) &&
+            (el.textContent || '').trim().length >= 80
+          ) {
+            root = el;
+            break;
+          }
+        } catch {
+          // Ignore invalid selector
+        }
+      }
+    }
+    if (!root) root = document.body;
+
+    const ctx = createExtractionContext(settings, 0);
+    const { walker, pruned } = createBodyTextWalker(root);
+    let textNode;
+    while ((textNode = walker.nextNode())) {
+      if (textNode.nodeType !== 3 || !textNode.nodeValue) continue;
+      if (!pruned && isInsideNonBodyChrome(textNode, root)) continue;
+      ctx.processTextNode(textNode, root);
+    }
+    ctx.flushBlock();
+
+    const result = ctx.finalize(true);
+    if (!result || !result.sentences || result.sentences.length === 0) return null;
+    return {
+      text: result.sentences.map((s) => s.text).join('\n'),
+      title: (document.title || '').trim(),
+      sentences: result.sentences,
+      skippedStats: result.skippedStats
+    };
+  }
+
   const exportsObj = {
     extractFromSelection,
     extractFromElements,
     extractFromPlainText,
     extractAfterPosition,
+    extractFullPageText,
     relocateSentenceSegments,
     buildDomRanges
   };

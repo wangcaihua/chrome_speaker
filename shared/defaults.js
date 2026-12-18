@@ -1,7 +1,6 @@
 (function (globalScope) {
   const DEFAULT_SETTINGS = {
     ttsEngine: 'edge-direct',
-    edgeServerUrl: 'http://127.0.0.1:8765',
     edgeVoiceName: 'zh-CN-XiaoxiaoNeural',
     voiceName: '',
     rate: 1.0,
@@ -16,7 +15,13 @@
     skipCaptions: true,
     skipUrls: true,
     skipCitations: true,
-    highlightTheme: 'amber'
+    highlightTheme: 'amber',
+    llmBaseUrl: 'https://api.openai.com/v1',
+    llmModel: 'gpt-4o-mini',
+    llmTemperature: 0.3,
+    llmMaxTokens: 800,
+    llmSystemPrompt: '',
+    llmTranslatePrompt: ''
   };
 
   const EDGE_DEFAULT_VOICES = [
@@ -26,10 +31,16 @@
     { voiceName: 'zh-CN-YunjianNeural', label: '云健 · 沉稳解说男声', lang: 'zh-CN' },
     { voiceName: 'zh-CN-YunyangNeural', label: '云扬 · 新闻播音男声', lang: 'zh-CN' },
     { voiceName: 'zh-CN-XiaochenNeural', label: '晓辰 · 知性柔美女声', lang: 'zh-CN' },
+    { voiceName: 'zh-CN-XiaohanNeural', label: '晓涵 · 温柔舒缓女声', lang: 'zh-CN' },
+    { voiceName: 'zh-CN-YunxiaNeural', label: '云夏 · 少年清亮男声', lang: 'zh-CN' },
     { voiceName: 'zh-TW-HsiaoChenNeural', label: '晓臻 · 台湾自然女声', lang: 'zh-TW' },
+    { voiceName: 'zh-TW-YunJheNeural', label: '云哲 · 台湾温和男声', lang: 'zh-TW' },
     { voiceName: 'zh-HK-HiuMaanNeural', label: '晓曼 · 粤语自然女声', lang: 'zh-HK' },
     { voiceName: 'en-US-JennyNeural', label: 'Jenny · Natural US Female', lang: 'en-US' },
-    { voiceName: 'en-US-AndrewNeural', label: 'Andrew · Warm US Male', lang: 'en-US' }
+    { voiceName: 'en-US-AndrewNeural', label: 'Andrew · Warm US Male', lang: 'en-US' },
+    { voiceName: 'en-US-AriaNeural', label: 'Aria · Expressive US Female', lang: 'en-US' },
+    { voiceName: 'en-US-GuyNeural', label: 'Guy · Clear US Male', lang: 'en-US' },
+    { voiceName: 'en-GB-SoniaNeural', label: 'Sonia · Natural UK Female', lang: 'en-GB' }
   ];
 
   const HIGHLIGHT_THEMES = {
@@ -72,20 +83,62 @@
     GET_VOICES: 'CR_GET_VOICES',
     SPEAK_CHUNK: 'CR_SPEAK_CHUNK',
     STOP_SPEAK: 'CR_STOP_SPEAK',
+    CLAIM_SESSION: 'CR_CLAIM_SESSION',
     TTS_EVENT: 'CR_TTS_EVENT',
     START_READ_SELECTION: 'CR_START_READ_SELECTION',
     TOGGLE_PAUSE: 'CR_TOGGLE_PAUSE',
     EDGE_HEALTH: 'CR_EDGE_HEALTH',
     EDGE_GET_VOICES: 'CR_EDGE_GET_VOICES',
-    EDGE_SYNTHESIZE: 'CR_EDGE_SYNTHESIZE'
+    EDGE_SYNC_CLOCK: 'CR_EDGE_SYNC_CLOCK',
+    SUMMARIZE_TEXT: 'CR_SUMMARIZE_TEXT',
+    START_SUMMARY_SELECTION: 'CR_START_SUMMARY_SELECTION',
+    START_SUMMARY_PAGE: 'CR_START_SUMMARY_PAGE',
+    TRANSLATE_TEXT: 'CR_TRANSLATE_TEXT',
+    START_TRANSLATE_SELECTION: 'CR_START_TRANSLATE_SELECTION',
+    START_TRANSLATE_PAGE: 'CR_START_TRANSLATE_PAGE',
+    UPDATE_SELECTION_STATE: 'CR_UPDATE_SELECTION_STATE',
+    CANCEL_LLM: 'CR_CANCEL_LLM'
   };
+
+  const LLM_MAX_TOKENS_LIMIT = 8192;
+
+  const LOCAL_STORAGE_KEYS = {
+    LLM_API_KEY: 'cr_llm_api_key'
+  };
+
+  function normalizeEngine(engine) {
+    if (engine === 'system') return 'system';
+    if (engine === 'edge' || engine === 'edge-direct') return 'edge-direct';
+    return 'edge-direct';
+  }
+
+  function isEdgeEngine(engine) {
+    return normalizeEngine(engine) === 'edge-direct';
+  }
+
+  function sanitizeTextForTts(text) {
+    return String(text || '').replace(/[_\uFF3F]/g, ' ');
+  }
+
+  function normalizeSelectedText(text) {
+    return String(text || '')
+      .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
 
   const exportsObj = {
     DEFAULT_SETTINGS,
     EDGE_DEFAULT_VOICES,
     HIGHLIGHT_THEMES,
     SKIP_OPTION_SPECS,
-    MSG
+    MSG,
+    LLM_MAX_TOKENS_LIMIT,
+    LOCAL_STORAGE_KEYS,
+    normalizeEngine,
+    isEdgeEngine,
+    sanitizeTextForTts,
+    normalizeSelectedText
   };
 
   if (typeof module !== 'undefined' && module.exports) {

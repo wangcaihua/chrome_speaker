@@ -1,11 +1,15 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const {
   findSkippedTextRanges,
   getElementSkipReason,
   looksLikeCodeLine
 } = require('../content/skip-rules.js');
 const { splitBlocksToSentences } = require('../content/splitter.js');
+const defaults = require('../shared/defaults.js');
+const edgeProtocol = require('../shared/edge-protocol.js');
 
 function stripRanges(text, ranges) {
   let out = '';
@@ -275,5 +279,155 @@ describe('splitter: splitBlocksToSentences', () => {
       assert.ok(s.text.length <= 115, `Hard-cut chunk too long: ${s.text.length}`);
       assert.equal(hardLong.slice(s.globalStart, s.globalEnd), s.text);
     }
+  });
+
+  it('does not stack-overflow when secondary punctuation or whitespace sits exactly at index MAX_SENTENCE_LEN (110)', () => {
+    // Index 110 is '，' -> old loop `k = windowEnd` produced splitAt = 111 > 110 -> infinite recursion!
+    const exactCommaAt110 = '测'.repeat(110) + '，后续正文内容。';
+    const res1 = splitBlocksToSentences([{ text: exactCommaAt110, globalStart: 0 }]);
+    assert.ok(res1.length >= 2);
+    for (const s of res1) {
+      assert.ok(s.text.length <= 110, `Chunk exceeded 110: ${s.text.length}`);
+      assert.equal(exactCommaAt110.slice(s.globalStart, s.globalEnd), s.text);
+    }
+
+    // Index 110 is whitespace inside a 180-char block
+    const exactSpaceAt110 = 'a'.repeat(110) + ' ' + 'b'.repeat(60);
+    const res2 = splitBlocksToSentences([{ text: exactSpaceAt110, globalStart: 5 }]);
+    assert.ok(res2.length >= 2);
+    for (const s of res2) {
+      assert.ok(s.text.length <= 110, `Whitespace chunk exceeded 110: ${s.text.length}`);
+      assert.equal(exactSpaceAt110.slice(s.globalStart - 5, s.globalEnd - 5), s.text);
+    }
+  });
+
+  it('P2-1: does not split numbered list prefixes while still splitting sentences ending in a number', () => {
+    const listText = '1. 核心结论：内容。\n2. 关键数据：增长 50%。\n  10. 第三点：说明。';
+    const listSentences = splitBlocksToSentences([{ text: listText, globalStart: 0 }]);
+    assert.deepEqual(
+      listSentences.map((s) => s.text),
+      ['1. 核心结论：内容。', '2. 关键数据：增长 50%。', '10. 第三点：说明。']
+    );
+    for (const s of listSentences) {
+      assert.equal(listText.slice(s.globalStart, s.globalEnd), s.text);
+    }
+
+    const normalNumberText = 'Version is 2024. Next sentence. The count is 3. Done.';
+    const normalSentences = splitBlocksToSentences([{ text: normalNumberText, globalStart: 0 }]);
+    assert.deepEqual(
+      normalSentences.map((s) => s.text),
+      ['Version is 2024.', 'Next sentence.', 'The count is 3.', 'Done.']
+    );
+  });
+});
+
+describe('defaults: shared/defaults.js', () => {
+  it('P0-1: defines MSG.CLAIM_SESSION for edge-direct cross-tab session preemption', () => {
+    assert.equal(defaults.MSG.CLAIM_SESSION, 'CR_CLAIM_SESSION');
+    assert.equal(defaults.MSG.STOP_SPEAK, 'CR_STOP_SPEAK');
+    assert.equal(defaults.MSG.SPEAK_CHUNK, 'CR_SPEAK_CHUNK');
+  });
+
+  it('P1-1: defines MSG.EDGE_SYNC_CLOCK for SW-delegated CORS-free clock sync', () => {
+    assert.equal(defaults.MSG.EDGE_SYNC_CLOCK, 'CR_EDGE_SYNC_CLOCK');
+  });
+
+  it('P2-2: EDGE_DEFAULT_VOICES contains all 16 curated voices as single source of truth', () => {
+    const voices = defaults.EDGE_DEFAULT_VOICES;
+    assert.equal(voices.length, 16);
+
+    const voiceNames = voices.map((v) => v.voiceName);
+    assert.equal(new Set(voiceNames).size, 16, 'Voice names should be unique');
+
+    const expectedAdded = [
+      'zh-CN-XiaohanNeural',
+      'zh-CN-YunxiaNeural',
+      'zh-TW-YunJheNeural',
+      'en-US-AriaNeural',
+      'en-US-GuyNeural',
+      'en-GB-SoniaNeural'
+    ];
+    for (const name of expectedAdded) {
+      assert.ok(voiceNames.includes(name), `Missing curated voice: ${name}`);
+    }
+
+    for (const v of voices) {
+      assert.ok(typeof v.voiceName === 'string' && v.voiceName.length > 0);
+      assert.ok(typeof v.label === 'string' && v.label.length > 0);
+      assert.ok(typeof v.lang === 'string' && v.lang.length > 0);
+    }
+
+    assert.ok(
+      voiceNames.includes(defaults.DEFAULT_SETTINGS.edgeVoiceName),
+      'Default edgeVoiceName must exist in EDGE_DEFAULT_VOICES'
+    );
+  });
+});
+
+describe('rules.json: static DNR rule', () => {
+  it('P1-8 + P2-18: narrows urlFilter to exact Edge TTS endpoint while preserving priority and header rules', () => {
+    const rulesPath = path.resolve(__dirname, '../rules.json');
+    const rules = JSON.parse(fs.readFileSync(rulesPath, 'utf8'));
+    assert.ok(Array.isArray(rules) && rules.length === 1);
+
+    const rule = rules[0];
+    assert.equal(rule.id, 1);
+    assert.equal(rule.priority, 1);
+    assert.equal(
+      rule.condition.urlFilter,
+      '||speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+    );
+    assert.deepEqual(rule.condition.resourceTypes, ['websocket', 'xmlhttprequest', 'other']);
+    assert.equal(rule.action.type, 'modifyHeaders');
+
+    const headers = rule.action.requestHeaders;
+    const byHeader = new Map(headers.map((h) => [h.header, h]));
+
+    assert.equal(byHeader.get('User-Agent')?.operation, 'set');
+    assert.ok(byHeader.get('User-Agent')?.value.includes('Edg/'));
+    assert.equal(byHeader.get('Origin')?.operation, 'set');
+    assert.equal(byHeader.get('Origin')?.value, 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold');
+    assert.equal(byHeader.get('Pragma')?.operation, 'set');
+    assert.equal(byHeader.get('Pragma')?.value, 'no-cache');
+    assert.equal(byHeader.get('Cache-Control')?.operation, 'set');
+    assert.equal(byHeader.get('Cache-Control')?.value, 'no-cache');
+
+    for (const removed of [
+      'Sec-CH-UA',
+      'Sec-CH-UA-Mobile',
+      'Sec-CH-UA-Platform',
+      'Sec-CH-UA-Full-Version-List'
+    ]) {
+      assert.equal(byHeader.get(removed)?.operation, 'remove', `Expected ${removed} to be removed`);
+    }
+    assert.equal(headers.length, 8);
+  });
+
+  it('P2-10: keeps User-Agent, Origin, and urlFilter consistent with shared/edge-protocol.js', () => {
+    const rulesPath = path.resolve(__dirname, '../rules.json');
+    const rules = JSON.parse(fs.readFileSync(rulesPath, 'utf8'));
+    const rule = rules[0];
+    const byHeader = new Map(rule.action.requestHeaders.map((h) => [h.header, h]));
+
+    const majorVersion = edgeProtocol.EDGE_VERSION.split('.')[0];
+    assert.match(majorVersion, /^\d+$/, 'EDGE_VERSION should start with numeric major version');
+
+    const ua = byHeader.get('User-Agent')?.value;
+    assert.equal(ua, edgeProtocol.EDGE_USER_AGENT, 'rules.json User-Agent must match EDGE_USER_AGENT');
+    assert.ok(
+      ua.includes(`Chrome/${majorVersion}.`) && ua.includes(`Edg/${majorVersion}.`),
+      `User-Agent must contain EDGE_VERSION major version ${majorVersion}, got: ${ua}`
+    );
+
+    const origin = byHeader.get('Origin')?.value;
+    assert.equal(origin, edgeProtocol.EDGE_ORIGIN, 'rules.json Origin must match EDGE_ORIGIN');
+
+    const wsUrl = new URL(edgeProtocol.EDGE_WS_URL);
+    const expectedUrlFilter = `||${wsUrl.host}${wsUrl.pathname}`;
+    assert.equal(
+      rule.condition.urlFilter,
+      expectedUrlFilter,
+      'rules.json urlFilter must match EDGE_WS_URL host + pathname'
+    );
   });
 });

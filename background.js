@@ -1,7 +1,7 @@
 (function (globalScope) {
   if (typeof importScripts === 'function') {
     if (!globalScope.ChromeReaderDefaults) importScripts('shared/defaults.js');
-    if (!globalScope.ChromeReaderEdgeDirect) importScripts('edge-direct.js');
+    if (!globalScope.ChromeReaderLlmClient) importScripts('shared/llm-client.js');
   }
 
   const defaults =
@@ -9,40 +9,63 @@
       ? require('./shared/defaults.js')
       : globalScope.ChromeReaderDefaults;
 
-  const edgeDirectMod =
+  const llmClient =
     typeof module !== 'undefined' && module.exports
-      ? require('./edge-direct.js')
-      : globalScope.ChromeReaderEdgeDirect;
+      ? require('./shared/llm-client.js')
+      : globalScope.ChromeReaderLlmClient;
 
-  const { MSG } = defaults;
+  const { MSG, DEFAULT_SETTINGS, LOCAL_STORAGE_KEYS } = defaults;
 
   const CONTEXT_MENU_ID = 'chrome-reader-read-selection';
-  const DEFAULT_SERVER_URL = 'http://127.0.0.1:8765';
+  const CONTEXT_MENU_SUMMARY_SEL_ID = 'chrome-reader-summary-selection';
+  const CONTEXT_MENU_SUMMARY_PAGE_ID = 'chrome-reader-summary-page';
+  const CONTEXT_MENU_TRANSLATE_SEL_ID = 'chrome-reader-translate-selection';
+  const CONTEXT_MENU_TRANSLATE_PAGE_ID = 'chrome-reader-translate-page';
+  const SELECTION_CONTEXT_MENU_IDS = [
+    CONTEXT_MENU_ID,
+    CONTEXT_MENU_SUMMARY_SEL_ID,
+    CONTEXT_MENU_TRANSLATE_SEL_ID
+  ];
   const SESSION_STORAGE_KEY = 'cr_active_session';
-  const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 10000;
-  const DEFAULT_STREAM_TOTAL_TIMEOUT_MS = 30000;
+  const EDGE_DNR_RULE_ID = 98761;
+  const EDGE_CLOCK_SYNC_URLS = [
+    'https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
+    'https://www.bing.com/'
+  ];
 
-  /**
-   * Validate local TTS server URL to prevent SSRF.
-   * Only allows http://127.0.0.1[:port][/] or http://localhost[:port][/].
-   */
-  function validateServerUrl(rawUrl) {
-    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
-      return DEFAULT_SERVER_URL;
+  function randomMuidHex() {
+    const bytes = new Uint8Array(16);
+    if (globalScope.crypto && typeof globalScope.crypto.getRandomValues === 'function') {
+      globalScope.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
     }
-    try {
-      const parsed = new URL(rawUrl.trim());
-      const validProtocol = parsed.protocol === 'http:';
-      const validHost = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
-      const validPath = parsed.pathname === '/' || parsed.pathname === '';
-      const noExtras = !parsed.username && !parsed.password && !parsed.search && !parsed.hash;
-      if (!validProtocol || !validHost || !validPath || !noExtras) {
-        return DEFAULT_SERVER_URL;
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  }
+
+  async function ensureEdgeDnrRules(chromeApi) {
+    const dnr = chromeApi && chromeApi.declarativeNetRequest;
+    if (!dnr || typeof dnr.updateDynamicRules !== 'function') return false;
+    if (typeof dnr.getDynamicRules === 'function') {
+      const existing = await dnr.getDynamicRules();
+      if (Array.isArray(existing) && existing.some((r) => r && r.id === EDGE_DNR_RULE_ID)) {
+        return true;
       }
-      return `${parsed.protocol}//${parsed.host}`;
-    } catch {
-      return DEFAULT_SERVER_URL;
     }
+    const rule = {
+      id: EDGE_DNR_RULE_ID,
+      priority: 2,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders: [{ header: 'Cookie', operation: 'set', value: `muid=${randomMuidHex()};` }]
+      },
+      condition: {
+        urlFilter: '||speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
+        resourceTypes: ['websocket', 'xmlhttprequest', 'other']
+      }
+    };
+    await dnr.updateDynamicRules({ removeRuleIds: [EDGE_DNR_RULE_ID], addRules: [rule] });
+    return true;
   }
 
   /**
@@ -121,111 +144,93 @@
     }
   }
 
-  function raceWithSignalAndTimeout(promise, signal, timeoutMs, onTimeout) {
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-      };
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const err = new Error('Aborted');
-        err.name = 'AbortError';
-        reject(err);
-      };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        onTimeout();
-        const err = new Error('Stream timeout');
-        err.name = 'TimeoutError';
-        reject(err);
-      }, timeoutMs);
-
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      Promise.resolve(promise).then(
-        (val) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve(val);
-        },
-        (err) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(err);
-        }
-      );
-    });
-  }
-
-  async function parseJsonResponse(res) {
-    if (!res.ok) {
-      let errorMsg = `HTTP ${res.status}`;
-      try {
-        const errData = await res.json();
-        if (errData && errData.error) {
-          errorMsg = errData.error;
-        }
-      } catch {
-        // Non-JSON error body; keep HTTP status
-      }
-      return { ok: false, offline: false, error: errorMsg };
-    }
-
-    try {
-      const data = await res.json();
-      return { ok: true, data };
-    } catch {
-      return { ok: false, offline: false, error: 'Invalid JSON response' };
-    }
-  }
-
   function createBackgroundController(deps = {}) {
     const chromeApi = deps.chrome || globalScope.chrome;
     const fetchImpl =
       deps.fetch ||
       (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
     const ttsProvider = deps.ttsProvider || new ChromeTtsProvider(chromeApi);
-    const directEdgeClient =
-      deps.directEdgeClient ||
-      (edgeDirectMod && typeof edgeDirectMod.createDirectEdgeClient === 'function'
-        ? edgeDirectMod.createDirectEdgeClient({ chromeApi })
-        : null);
-    const streamIdleTimeoutMs =
-      typeof deps.streamIdleTimeoutMs === 'number'
-        ? deps.streamIdleTimeoutMs
-        : DEFAULT_STREAM_IDLE_TIMEOUT_MS;
-    const streamTotalTimeoutMs =
-      typeof deps.streamTotalTimeoutMs === 'number'
-        ? deps.streamTotalTimeoutMs
-        : DEFAULT_STREAM_TOTAL_TIMEOUT_MS;
+    const ensureDnrRules =
+      'ensureEdgeDnrRules' in deps ? deps.ensureEdgeDnrRules : ensureEdgeDnrRules;
+    const keepaliveIntervalMs =
+      typeof deps.keepaliveIntervalMs === 'number' && deps.keepaliveIntervalMs > 0
+        ? deps.keepaliveIntervalMs
+        : 20000;
 
     const sessionStorage =
       chromeApi.storage && chromeApi.storage.session ? chromeApi.storage.session : null;
 
     let activeSession = {
       tabId: null,
+      frameId: null,
       utteranceId: null,
       engine: null
     };
 
+    const activeLlmControllers = new Map();
+    let inFlightLlmCount = 0;
+    let keepaliveTimer = null;
+
+    function syncKeepalive() {
+      const needed =
+        inFlightLlmCount > 0 ||
+        (activeSession.engine === 'system' && activeSession.utteranceId !== null);
+      if (needed) {
+        if (keepaliveTimer === null) {
+          keepaliveTimer = setInterval(() => {
+            if (chromeApi.runtime && typeof chromeApi.runtime.getPlatformInfo === 'function') {
+              try {
+                chromeApi.runtime.getPlatformInfo(() => {
+                  void (chromeApi.runtime && chromeApi.runtime.lastError);
+                });
+              } catch {
+                // Ignore keepalive errors
+              }
+            }
+          }, keepaliveIntervalMs);
+          if (keepaliveTimer && typeof keepaliveTimer.unref === 'function') {
+            keepaliveTimer.unref();
+          }
+        }
+      } else if (keepaliveTimer !== null) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    }
+
+    function getLlmKey(tabId, frameId) {
+      if (typeof tabId !== 'number') return 'global';
+      const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
+      return `${tabId}:${normalizedFrameId}`;
+    }
+
+    function abortLlmForKey(key) {
+      const existing = activeLlmControllers.get(key);
+      if (existing) {
+        activeLlmControllers.delete(key);
+        existing.abort();
+      }
+    }
+
+    function abortLlmForTab(tabId) {
+      if (typeof tabId !== 'number') return;
+      const prefix = `${tabId}:`;
+      for (const [key, ctrl] of Array.from(activeLlmControllers.entries())) {
+        if (key.startsWith(prefix)) {
+          activeLlmControllers.delete(key);
+          ctrl.abort();
+        }
+      }
+    }
+
     function setActiveSession(next) {
       activeSession = {
         tabId: next.tabId !== undefined ? next.tabId : null,
+        frameId: typeof next.frameId === 'number' ? next.frameId : null,
         utteranceId: next.utteranceId !== undefined ? next.utteranceId : null,
         engine: next.engine !== undefined ? next.engine : null
       };
+      syncKeepalive();
       if (sessionStorage && typeof sessionStorage.set === 'function') {
         Promise.resolve(sessionStorage.set({ [SESSION_STORAGE_KEY]: activeSession })).catch(
           () => {}
@@ -234,8 +239,10 @@
     }
 
     function clearActiveSession() {
-      setActiveSession({ tabId: null, utteranceId: null, engine: null });
+      setActiveSession({ tabId: null, frameId: null, utteranceId: null, engine: null });
     }
+
+    let isHydrated = false;
 
     async function hydrateSession() {
       if (!sessionStorage || typeof sessionStorage.get !== 'function') return activeSession;
@@ -243,8 +250,10 @@
         const stored = await sessionStorage.get(SESSION_STORAGE_KEY);
         const s = stored && stored[SESSION_STORAGE_KEY];
         if (s && typeof s === 'object' && activeSession.tabId === null) {
+          const hydratedTabId = typeof s.tabId === 'number' ? s.tabId : null;
           activeSession = {
-            tabId: typeof s.tabId === 'number' ? s.tabId : null,
+            tabId: hydratedTabId,
+            frameId: typeof s.frameId === 'number' ? s.frameId : hydratedTabId !== null ? 0 : null,
             utteranceId: s.utteranceId || null,
             engine: s.engine || null
           };
@@ -255,28 +264,55 @@
       return activeSession;
     }
 
-    const ready = hydrateSession();
+    const ready = hydrateSession().finally(() => {
+      isHydrated = true;
+    });
 
-    function notifyTab(tabId, payload) {
+    function runAfterReady(fn) {
+      if (isHydrated) {
+        fn();
+      } else {
+        ready.then(fn);
+      }
+    }
+
+    function notifyTab(tabId, payload, frameId) {
       if (typeof tabId !== 'number') return;
-      chromeApi.tabs.sendMessage(tabId, payload).catch(() => {
-        if (activeSession.tabId === tabId) {
+      const sendPromise =
+        typeof frameId === 'number'
+          ? chromeApi.tabs.sendMessage(tabId, payload, { frameId })
+          : chromeApi.tabs.sendMessage(tabId, payload);
+      Promise.resolve(sendPromise).catch(() => {
+        if (
+          activeSession.tabId === tabId &&
+          (typeof frameId !== 'number' ||
+            activeSession.frameId === null ||
+            activeSession.frameId === frameId)
+        ) {
           ttsProvider.stop();
           clearActiveSession();
         }
       });
     }
 
-    function claimActiveSession(tabId, { utteranceId = null, engine = null } = {}) {
-      if (activeSession.tabId !== null && activeSession.tabId !== tabId) {
-        notifyTab(activeSession.tabId, {
-          type: MSG.TTS_EVENT,
-          utteranceId: activeSession.utteranceId,
-          eventType: 'interrupted'
-        });
+    function claimActiveSession(tabId, { frameId = 0, utteranceId = null, engine = null } = {}) {
+      const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
+      if (
+        activeSession.tabId !== null &&
+        (activeSession.tabId !== tabId || activeSession.frameId !== normalizedFrameId)
+      ) {
+        notifyTab(
+          activeSession.tabId,
+          {
+            type: MSG.TTS_EVENT,
+            utteranceId: activeSession.utteranceId,
+            eventType: 'interrupted'
+          },
+          activeSession.frameId
+        );
         ttsProvider.stop();
       }
-      setActiveSession({ tabId, utteranceId, engine });
+      setActiveSession({ tabId, frameId: normalizedFrameId, utteranceId, engine });
     }
 
     function fetchWithTimeout(url, options, timeoutMs) {
@@ -287,34 +323,133 @@
       );
     }
 
+    const tabSelectionFrames = new Map();
+    let activeTabId = null;
+    let lastSelectionMenuVisible = null;
+
+    function getTabHasSelection(tabId) {
+      if (typeof tabId !== 'number') return false;
+      const frames = tabSelectionFrames.get(tabId);
+      if (!frames || frames.size === 0) return false;
+      for (const hasSel of frames.values()) {
+        if (hasSel) return true;
+      }
+      return false;
+    }
+
+    function syncSelectionContextMenus(visible) {
+      const nextVisible = Boolean(visible);
+      if (lastSelectionMenuVisible === nextVisible) return;
+      lastSelectionMenuVisible = nextVisible;
+      if (!chromeApi.contextMenus || typeof chromeApi.contextMenus.update !== 'function') return;
+      for (const id of SELECTION_CONTEXT_MENU_IDS) {
+        try {
+          const maybePromise = chromeApi.contextMenus.update(id, { visible: nextVisible }, () => {
+            void (chromeApi.runtime && chromeApi.runtime.lastError);
+          });
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(() => {});
+          }
+        } catch {
+          // Ignore update errors before menu initialization
+        }
+      }
+    }
+
+    function setFrameSelectionState(tabId, frameId, hasSelection) {
+      if (typeof tabId !== 'number') return;
+      const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
+      const nextHasSel = Boolean(hasSelection);
+      if (nextHasSel) {
+        let frames = tabSelectionFrames.get(tabId);
+        if (!frames) {
+          frames = new Map();
+          tabSelectionFrames.set(tabId, frames);
+        }
+        frames.set(normalizedFrameId, true);
+      } else {
+        const frames = tabSelectionFrames.get(tabId);
+        if (frames) {
+          frames.delete(normalizedFrameId);
+          if (frames.size === 0) tabSelectionFrames.delete(tabId);
+        }
+      }
+    }
+
     function setupContextMenu() {
+      const contexts = ['page', 'selection', 'editable'];
+      lastSelectionMenuVisible = false;
       chromeApi.contextMenus.removeAll(() => {
         chromeApi.contextMenus.create({
           id: CONTEXT_MENU_ID,
-          title: '朗读选中文本 (Chrome Reader)',
-          contexts: ['selection']
+          title: '朗读选中文本',
+          contexts,
+          visible: false
+        });
+        chromeApi.contextMenus.create({
+          id: CONTEXT_MENU_SUMMARY_SEL_ID,
+          title: '对选中内容说重点',
+          contexts,
+          visible: false
+        });
+        chromeApi.contextMenus.create({
+          id: CONTEXT_MENU_TRANSLATE_SEL_ID,
+          title: '对选中内容译读',
+          contexts,
+          visible: false
+        });
+        chromeApi.contextMenus.create({
+          id: CONTEXT_MENU_SUMMARY_PAGE_ID,
+          title: '全文说重点',
+          contexts
+        });
+        chromeApi.contextMenus.create({
+          id: CONTEXT_MENU_TRANSLATE_PAGE_ID,
+          title: '全文译读',
+          contexts
         });
       });
     }
 
+    function installEdgeDnrRules() {
+      if (!ensureDnrRules || !chromeApi.declarativeNetRequest) return;
+      Promise.resolve()
+        .then(() => ensureDnrRules(chromeApi))
+        .catch((err) => {
+          console.debug(
+            '[ChromeReader] Failed to ensure Edge DNR rules:',
+            err && err.message ? err.message : err
+          );
+        });
+    }
+
     chromeApi.runtime.onInstalled.addListener(() => {
       setupContextMenu();
-      if (directEdgeClient) directEdgeClient.ensureRules();
+      installEdgeDnrRules();
     });
 
     chromeApi.runtime.onStartup.addListener(() => {
       setupContextMenu();
-      if (directEdgeClient) directEdgeClient.ensureRules();
+      installEdgeDnrRules();
     });
 
-    if (directEdgeClient && chromeApi.declarativeNetRequest) {
-      directEdgeClient.ensureRules();
-    }
-
     chromeApi.contextMenus.onClicked.addListener((info, tab) => {
-      if (info.menuItemId === CONTEXT_MENU_ID && tab && typeof tab.id === 'number') {
-        chromeApi.tabs.sendMessage(tab.id, { type: MSG.START_READ_SELECTION }).catch(() => {});
-      }
+      if (!tab || typeof tab.id !== 'number') return;
+      const menuToMsg = {
+        [CONTEXT_MENU_ID]: MSG.START_READ_SELECTION,
+        [CONTEXT_MENU_SUMMARY_SEL_ID]: MSG.START_SUMMARY_SELECTION,
+        [CONTEXT_MENU_SUMMARY_PAGE_ID]: MSG.START_SUMMARY_PAGE,
+        [CONTEXT_MENU_TRANSLATE_SEL_ID]: MSG.START_TRANSLATE_SELECTION,
+        [CONTEXT_MENU_TRANSLATE_PAGE_ID]: MSG.START_TRANSLATE_PAGE
+      };
+      const msgType = menuToMsg[info.menuItemId];
+      if (!msgType) return;
+      const payload = { type: msgType };
+      const sendPromise =
+        typeof info.frameId === 'number'
+          ? chromeApi.tabs.sendMessage(tab.id, payload, { frameId: info.frameId })
+          : chromeApi.tabs.sendMessage(tab.id, payload);
+      Promise.resolve(sendPromise).catch(() => {});
     });
 
     chromeApi.commands.onCommand.addListener((command) => {
@@ -331,21 +466,87 @@
     });
 
     chromeApi.tabs.onRemoved.addListener((tabId) => {
-      if (activeSession.tabId === tabId) {
-        ttsProvider.stop();
-        clearActiveSession();
+      abortLlmForTab(tabId);
+      tabSelectionFrames.delete(tabId);
+      if (activeTabId === tabId) {
+        activeTabId = null;
+        syncSelectionContextMenus(false);
       }
+      runAfterReady(() => {
+        if (activeSession.tabId === tabId) {
+          ttsProvider.stop();
+          clearActiveSession();
+        }
+      });
     });
 
     chromeApi.tabs.onUpdated.addListener((tabId, changeInfo) => {
-      if (activeSession.tabId === tabId && changeInfo.status === 'loading') {
-        ttsProvider.stop();
-        clearActiveSession();
+      if (changeInfo.status === 'loading') {
+        abortLlmForTab(tabId);
+        tabSelectionFrames.delete(tabId);
+        if (activeTabId === tabId) {
+          syncSelectionContextMenus(false);
+        }
+        runAfterReady(() => {
+          if (activeSession.tabId === tabId) {
+            ttsProvider.stop();
+            clearActiveSession();
+          }
+        });
       }
     });
 
+    if (
+      chromeApi.tabs &&
+      chromeApi.tabs.onActivated &&
+      typeof chromeApi.tabs.onActivated.addListener === 'function'
+    ) {
+      chromeApi.tabs.onActivated.addListener((activeInfo) => {
+        if (!activeInfo || typeof activeInfo.tabId !== 'number') return;
+        activeTabId = activeInfo.tabId;
+        syncSelectionContextMenus(getTabHasSelection(activeTabId));
+      });
+    }
+
+    if (
+      chromeApi.windows &&
+      chromeApi.windows.onFocusChanged &&
+      typeof chromeApi.windows.onFocusChanged.addListener === 'function'
+    ) {
+      chromeApi.windows.onFocusChanged.addListener((windowId) => {
+        if (typeof windowId !== 'number' || windowId < 0) return;
+        if (!chromeApi.tabs || typeof chromeApi.tabs.query !== 'function') return;
+        chromeApi.tabs.query({ active: true, windowId }, (tabs) => {
+          const tab = tabs && tabs[0];
+          if (!tab || typeof tab.id !== 'number') return;
+          activeTabId = tab.id;
+          syncSelectionContextMenus(getTabHasSelection(activeTabId));
+        });
+      });
+    }
+
     chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!message || !message.type) return false;
+
+      if (message.type === MSG.UPDATE_SELECTION_STATE) {
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        if (typeof tabId === 'number') {
+          setFrameSelectionState(tabId, senderFrameId, Boolean(message.hasSelection));
+          const isSenderActive =
+            (sender.tab && sender.tab.active === true) ||
+            activeTabId === null ||
+            activeTabId === tabId;
+          if (sender.tab && sender.tab.active === true) {
+            activeTabId = tabId;
+          }
+          if (isSenderActive) {
+            syncSelectionContextMenus(getTabHasSelection(tabId));
+          }
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
 
       if (message.type === MSG.GET_VOICES) {
         ttsProvider.getVoices().then((voices) => {
@@ -356,348 +557,269 @@
 
       if (message.type === MSG.SPEAK_CHUNK) {
         const tabId = sender && sender.tab ? sender.tab.id : null;
+        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
         const { text, utteranceId, voiceName, rate, pitch, volume, lang } = message;
+        const sanitizedText =
+          typeof defaults.sanitizeTextForTts === 'function'
+            ? defaults.sanitizeTextForTts(text)
+            : String(text || '').replace(/[_\uFF3F]/g, ' ');
 
-        claimActiveSession(tabId, { utteranceId, engine: 'system' });
+        ready.then(() => {
+          claimActiveSession(tabId, { frameId: senderFrameId, utteranceId, engine: 'system' });
 
-        ttsProvider.speak(
-          text,
-          { voiceName, rate, pitch, volume, lang },
-          (event) => {
-            if (activeSession.utteranceId !== utteranceId) {
-              return;
-            }
-            notifyTab(tabId, {
-              type: MSG.TTS_EVENT,
-              utteranceId,
-              eventType: event.type,
-              charIndex: typeof event.charIndex === 'number' ? event.charIndex : -1,
-              length: typeof event.length === 'number' ? event.length : 0,
-              errorMessage: event.errorMessage || ''
-            });
-            if (
-              event.type === 'end' ||
-              event.type === 'interrupted' ||
-              event.type === 'cancelled' ||
-              event.type === 'error'
-            ) {
-              if (activeSession.utteranceId === utteranceId) {
-                setActiveSession({
-                  tabId: activeSession.tabId,
-                  utteranceId: null,
-                  engine: activeSession.engine
-                });
+          ttsProvider.speak(
+            sanitizedText,
+            { voiceName, rate, pitch, volume, lang },
+            (event) => {
+              if (activeSession.utteranceId !== utteranceId) {
+                return;
+              }
+              notifyTab(
+                tabId,
+                {
+                  type: MSG.TTS_EVENT,
+                  utteranceId,
+                  eventType: event.type,
+                  charIndex: typeof event.charIndex === 'number' ? event.charIndex : -1,
+                  length: typeof event.length === 'number' ? event.length : 0,
+                  errorMessage: event.errorMessage || ''
+                },
+                senderFrameId
+              );
+              if (
+                event.type === 'end' ||
+                event.type === 'interrupted' ||
+                event.type === 'cancelled' ||
+                event.type === 'error'
+              ) {
+                if (activeSession.utteranceId === utteranceId) {
+                  setActiveSession({
+                    tabId: activeSession.tabId,
+                    frameId: activeSession.frameId,
+                    utteranceId: null,
+                    engine: activeSession.engine
+                  });
+                }
               }
             }
-          }
-        );
+          );
 
-        sendResponse({ ok: true });
-        return false;
+          sendResponse({ ok: true });
+        });
+        return true;
       }
 
       if (message.type === MSG.STOP_SPEAK) {
         const tabId = sender && sender.tab ? sender.tab.id : null;
-        if (tabId === null || activeSession.tabId === tabId) {
-          ttsProvider.stop();
-          clearActiveSession();
-        }
+        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        abortLlmForKey(getLlmKey(tabId, senderFrameId));
+        ready.then(() => {
+          if (
+            tabId === null ||
+            (activeSession.tabId === tabId &&
+              (activeSession.frameId === null || activeSession.frameId === senderFrameId))
+          ) {
+            ttsProvider.stop();
+            clearActiveSession();
+          }
+          sendResponse({ ok: true });
+        });
+        return true;
+      }
+
+      if (message.type === MSG.CANCEL_LLM) {
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        abortLlmForKey(getLlmKey(tabId, senderFrameId));
         sendResponse({ ok: true });
         return false;
       }
 
-      if (message.type === MSG.EDGE_HEALTH) {
-        if (message.engine === 'edge-direct') {
-          if (directEdgeClient) {
-            directEdgeClient
-              .ensureRules()
-              .then(() => sendResponse({ ok: true, data: { engine: 'edge-direct' } }))
-              .catch(() => sendResponse({ ok: true, data: { engine: 'edge-direct' } }));
-            return true;
+      if (message.type === MSG.CLAIM_SESSION) {
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        const engine = message.engine || 'edge-direct';
+        ready.then(() => {
+          if (tabId !== null) {
+            claimActiveSession(tabId, {
+              frameId: senderFrameId,
+              utteranceId: message.utteranceId || null,
+              engine
+            });
           }
-          sendResponse({ ok: false, offline: true, error: 'Direct Edge client unavailable' });
-          return false;
-        }
-        const baseUrl = validateServerUrl(message.serverUrl);
-        fetchWithTimeout(`${baseUrl}/health`, { method: 'GET' }, 2000)
-          .then((res) => parseJsonResponse(res))
-          .then((parsed) => {
-            if (!parsed.ok) {
-              sendResponse(parsed);
-              return;
+          if (engine === 'edge-direct') {
+            installEdgeDnrRules();
+          }
+          sendResponse({ ok: true });
+        });
+        return true;
+      }
+
+      if (message.type === MSG.EDGE_SYNC_CLOCK) {
+        (async () => {
+          let lastError = 'Missing or invalid Date header';
+          for (const url of EDGE_CLOCK_SYNC_URLS) {
+            try {
+              const res = await fetchWithTimeout(url, { method: 'HEAD' }, 3000);
+              const dateHeader =
+                res && res.headers && typeof res.headers.get === 'function'
+                  ? res.headers.get('date') || res.headers.get('Date')
+                  : null;
+              const serverMs = dateHeader ? Date.parse(dateHeader) : NaN;
+              if (Number.isFinite(serverMs)) {
+                sendResponse({ ok: true, serverMs });
+                return;
+              }
+            } catch (err) {
+              lastError = (err && err.message) || 'Clock sync failed';
             }
-            sendResponse({ ok: Boolean(parsed.data && parsed.data.ok), data: parsed.data });
+          }
+          sendResponse({ ok: false, error: lastError });
+        })();
+        return true;
+      }
+
+      if (message.type === MSG.EDGE_HEALTH) {
+        Promise.resolve()
+          .then(() => ensureDnrRules(chromeApi))
+          .then((installed) => {
+            const readyFlag = Boolean(installed);
+            sendResponse({
+              ok: readyFlag,
+              mode: 'edge-direct',
+              dnrReady: readyFlag
+            });
           })
-          .catch((err) => sendResponse({ ok: false, offline: true, error: err.message }));
+          .catch((err) => {
+            const errMsg = (err && err.message) || String(err);
+            console.debug('[ChromeReader] Edge direct health check failed:', errMsg);
+            sendResponse({
+              ok: false,
+              mode: 'edge-direct',
+              error: errMsg
+            });
+          });
         return true;
       }
 
       if (message.type === MSG.EDGE_GET_VOICES) {
-        if (message.engine === 'edge-direct' && directEdgeClient) {
-          sendResponse({ ok: true, voices: directEdgeClient.getVoices() });
-          return false;
-        }
-        const baseUrl = validateServerUrl(message.serverUrl);
-        fetchWithTimeout(`${baseUrl}/voices`, { method: 'GET' }, 3000)
-          .then((res) => parseJsonResponse(res))
-          .then((parsed) => {
-            if (!parsed.ok) {
-              sendResponse(parsed);
-              return;
-            }
-            sendResponse({ ok: true, voices: (parsed.data && parsed.data.voices) || [] });
-          })
-          .catch((err) => sendResponse({ ok: false, offline: true, error: err.message }));
-        return true;
+        const voices =
+          (defaults && Array.isArray(defaults.EDGE_DEFAULT_VOICES) && defaults.EDGE_DEFAULT_VOICES) ||
+          [];
+        sendResponse({ ok: true, voices });
+        return false;
       }
 
-      if (message.type === MSG.EDGE_SYNTHESIZE) {
+      if (message.type === MSG.SUMMARIZE_TEXT || message.type === MSG.TRANSLATE_TEXT) {
+        const isTranslate = message.type === MSG.TRANSLATE_TEXT;
         const tabId = sender && sender.tab ? sender.tab.id : null;
-        if (tabId !== null && (!message.prefetch || message.isPlayback)) {
-          claimActiveSession(tabId, {
-            utteranceId: message.utteranceId || null,
-            engine: message.engine === 'edge-direct' ? 'edge-direct' : 'edge'
+        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        const llmKey = getLlmKey(tabId, senderFrameId);
+
+        abortLlmForKey(llmKey);
+        const controller = new AbortController();
+        activeLlmControllers.set(llmKey, controller);
+        inFlightLlmCount += 1;
+        syncKeepalive();
+
+        const readSyncSettings = () =>
+          new Promise((resolve) => {
+            const syncStore = chromeApi.storage && chromeApi.storage.sync;
+            if (!syncStore || typeof syncStore.get !== 'function') {
+              resolve({ ...DEFAULT_SETTINGS });
+              return;
+            }
+            try {
+              syncStore.get(DEFAULT_SETTINGS, (res) => {
+                if (chromeApi.runtime && chromeApi.runtime.lastError) {
+                  resolve({ ...DEFAULT_SETTINGS });
+                  return;
+                }
+                resolve({ ...DEFAULT_SETTINGS, ...(res || {}) });
+              });
+            } catch {
+              resolve({ ...DEFAULT_SETTINGS });
+            }
           });
-        }
 
-        if (message.engine === 'edge-direct' && directEdgeClient) {
-          directEdgeClient
-            .synthesize({
-              text: message.text,
-              voice: message.voice,
-              rate: message.rate,
-              pitch: message.pitch
-            })
-            .then((result) => sendResponse(result))
-            .catch((err) => {
-              sendResponse({
-                ok: false,
-                offline: true,
-                error: (err && err.message) || 'Direct Edge TTS failed'
+        const readApiKey = () =>
+          new Promise((resolve) => {
+            const localStore = chromeApi.storage && chromeApi.storage.local;
+            const keyName =
+              (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
+            if (!localStore || typeof localStore.get !== 'function') {
+              resolve('');
+              return;
+            }
+            try {
+              localStore.get({ [keyName]: '' }, (res) => {
+                if (chromeApi.runtime && chromeApi.runtime.lastError) {
+                  resolve('');
+                  return;
+                }
+                resolve((res && res[keyName]) || '');
               });
+            } catch {
+              resolve('');
+            }
+          });
+
+        Promise.all([readSyncSettings(), readApiKey()])
+          .then(([syncCfg, storedApiKey]) => {
+            const defaultMaxTokens = isTranslate
+              ? Math.max(llmClient.DEFAULT_TRANSLATE_MAX_TOKENS || 2048, Number(syncCfg.llmMaxTokens) || 2048)
+              : syncCfg.llmMaxTokens;
+            const runner = isTranslate
+              ? llmClient.translateWithOpenAI
+              : llmClient.summarizeWithOpenAI;
+            return runner({
+              baseUrl: syncCfg.llmBaseUrl,
+              apiKey: storedApiKey,
+              model: message.model || syncCfg.llmModel,
+              text: message.text,
+              title: message.title || '',
+              scope: message.scope || 'selection',
+              systemPrompt:
+                message.systemPrompt !== undefined
+                  ? message.systemPrompt
+                  : isTranslate
+                    ? syncCfg.llmTranslatePrompt
+                    : syncCfg.llmSystemPrompt,
+              temperature:
+                message.temperature !== undefined
+                  ? message.temperature
+                  : syncCfg.llmTemperature,
+              maxTokens:
+                message.maxTokens !== undefined ? message.maxTokens : defaultMaxTokens,
+              fetchImpl,
+              signal: controller.signal
             });
-          return true;
-        }
-
-        const baseUrl = validateServerUrl(message.serverUrl);
-        fetchWithTimeout(
-          `${baseUrl}/synthesize`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: message.text,
-              voice: message.voice,
-              rate: message.rate,
-              pitch: message.pitch
-            })
-          },
-          15000
-        )
-          .then((res) => parseJsonResponse(res))
-          .then((parsed) => {
-            if (!parsed.ok) {
-              sendResponse(parsed);
-              return;
-            }
-            const data = parsed.data;
-            if (!data || !data.ok) {
-              sendResponse({
-                ok: false,
-                offline: false,
-                error: (data && data.error) || 'Edge TTS synthesis failed'
-              });
-              return;
-            }
+          })
+          .then((result) => {
             sendResponse({
               ok: true,
-              audioBase64: data.audioBase64,
-              mimeType: data.mimeType || 'audio/mpeg',
-              boundaries: data.boundaries || []
+              summary: result.summary,
+              translation: result.translation || result.summary,
+              model: result.model
             });
           })
           .catch((err) => {
-            sendResponse({ ok: false, offline: true, error: err.message });
+            sendResponse({
+              ok: false,
+              error: (err && err.message) || (isTranslate ? '模型翻译失败' : '模型摘要失败')
+            });
+          })
+          .finally(() => {
+            if (activeLlmControllers.get(llmKey) === controller) {
+              activeLlmControllers.delete(llmKey);
+            }
+            inFlightLlmCount = Math.max(0, inFlightLlmCount - 1);
+            syncKeepalive();
           });
         return true;
       }
 
       return false;
-    });
-
-    // Long-lived port for NDJSON audio + WordBoundary streaming (ultra-low TTFA)
-    chromeApi.runtime.onConnect.addListener((port) => {
-      if (port.name !== 'cr-edge-stream') return;
-
-      const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
-      if (tabId !== null) {
-        claimActiveSession(tabId, { utteranceId: null, engine: 'edge-stream' });
-      }
-
-      let controller = null;
-      let disconnected = false;
-
-      const safePost = (msg) => {
-        if (disconnected) return;
-        try {
-          port.postMessage(msg);
-        } catch {
-          disconnected = true;
-        }
-      };
-
-      port.onDisconnect.addListener(() => {
-        disconnected = true;
-        if (controller) {
-          controller.abort();
-          controller = null;
-        }
-      });
-
-      port.onMessage.addListener(async (msg) => {
-        if (!msg || !msg.text) return;
-        if (controller) controller.abort();
-        controller = new AbortController();
-
-        const isDirect = msg.engine === 'edge-direct';
-        if (tabId !== null) {
-          claimActiveSession(tabId, {
-            utteranceId: msg.utteranceId || null,
-            engine: isDirect ? 'edge-direct-stream' : 'edge-stream'
-          });
-        }
-
-        if (isDirect && directEdgeClient) {
-          try {
-            await directEdgeClient.synthesizeStream({
-              text: msg.text,
-              voice: msg.voice,
-              rate: msg.rate,
-              pitch: msg.pitch,
-              signal: controller.signal,
-              onEvent: (ev) => safePost(ev)
-            });
-          } catch (err) {
-            if (!disconnected && (!err || err.name !== 'AbortError')) {
-              safePost({
-                type: 'error',
-                offline: true,
-                error: (err && err.message) || 'Direct stream failed'
-              });
-            }
-          }
-          return;
-        }
-
-        const baseUrl = validateServerUrl(msg.serverUrl);
-        let reader = null;
-        let timedOut = false;
-        let sawTerminalEvent = false;
-        let timeoutReported = false;
-
-        const triggerTimeout = () => {
-          timedOut = true;
-          if (controller) controller.abort();
-          if (!timeoutReported) {
-            timeoutReported = true;
-            safePost({ type: 'error', offline: false, error: 'Stream timeout' });
-          }
-        };
-
-        const totalTimer = setTimeout(triggerTimeout, streamTotalTimeoutMs);
-
-        const forwardLine = (rawLine) => {
-          try {
-            const parsed = JSON.parse(rawLine);
-            if (parsed && (parsed.type === 'done' || parsed.type === 'error')) {
-              sawTerminalEvent = true;
-            }
-            safePost(parsed);
-          } catch {
-            // Ignore malformed line
-          }
-        };
-
-        try {
-          const res = await raceWithSignalAndTimeout(
-            fetchImpl(`${baseUrl}/synthesize_stream`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                text: msg.text,
-                voice: msg.voice,
-                rate: msg.rate,
-                pitch: msg.pitch
-              }),
-              signal: controller.signal
-            }),
-            controller.signal,
-            streamIdleTimeoutMs,
-            triggerTimeout
-          );
-
-          if (!res.ok || !res.body) {
-            safePost({ type: 'error', offline: false, error: `HTTP ${res.status}` });
-            return;
-          }
-
-          reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-
-          while (!disconnected && !timedOut) {
-            const { done, value } = await raceWithSignalAndTimeout(
-              reader.read(),
-              controller.signal,
-              streamIdleTimeoutMs,
-              triggerTimeout
-            );
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            let nlIdx;
-            while ((nlIdx = buffer.indexOf('\n')) !== -1) {
-              const line = buffer.slice(0, nlIdx).trim();
-              buffer = buffer.slice(nlIdx + 1);
-              if (!line) continue;
-              forwardLine(line);
-            }
-          }
-
-          if (buffer.trim() && !disconnected && !timedOut) {
-            forwardLine(buffer.trim());
-          }
-
-          if (!disconnected && !timedOut && !sawTerminalEvent) {
-            safePost({ type: 'error', offline: false, error: 'Stream closed unexpectedly' });
-          }
-        } catch (err) {
-          if (timedOut) {
-            if (!timeoutReported) {
-              timeoutReported = true;
-              safePost({ type: 'error', offline: false, error: 'Stream timeout' });
-            }
-          } else if (!disconnected && err && err.name !== 'AbortError') {
-            safePost({ type: 'error', offline: true, error: err.message || 'Stream failed' });
-          }
-        } finally {
-          clearTimeout(totalTimer);
-          if (reader) {
-            try {
-              if (typeof reader.cancel === 'function') {
-                await reader.cancel().catch(() => {});
-              }
-            } finally {
-              if (typeof reader.releaseLock === 'function') {
-                try {
-                  reader.releaseLock();
-                } catch {
-                  // Ignore if already released
-                }
-              }
-            }
-          }
-        }
-      });
     });
 
     return {
@@ -710,8 +832,8 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      DEFAULT_SERVER_URL,
-      validateServerUrl,
+      EDGE_DNR_RULE_ID,
+      ensureEdgeDnrRules,
       ChromeTtsProvider,
       createBackgroundController
     };

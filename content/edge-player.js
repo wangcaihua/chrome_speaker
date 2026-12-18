@@ -26,6 +26,19 @@
     return out;
   }
 
+  function clampVolume(volume) {
+    if (typeof volume !== 'number' || !Number.isFinite(volume)) return 1.0;
+    return Math.max(0, Math.min(1, volume));
+  }
+
+  function normalizeNumber(val, fallback = 1) {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+      return fallback;
+    }
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   class EdgeAudioPlayer {
     constructor(config = {}) {
       this.audioCtx = null;
@@ -38,6 +51,8 @@
       this.sourceOpenTimer = null;
       this.activeToken = 0;
       this.prefetchCache = new Map();
+      this.prefetchControllers = new Map();
+      this._directClient = null;
       this.maxPrefetchEntries = 16;
       this.sourceOpenTimeoutMs =
         typeof config.sourceOpenTimeoutMs === 'number' ? config.sourceOpenTimeoutMs : 800;
@@ -45,6 +60,7 @@
         typeof MediaSource !== 'undefined' &&
         typeof MediaSource.isTypeSupported === 'function' &&
         MediaSource.isTypeSupported('audio/mpeg');
+      this.mseTransientFailures = 0;
     }
 
     /**
@@ -64,23 +80,23 @@
           this.gainNode = this.audioCtx.createGain();
           this.gainNode.connect(this.audioCtx.destination);
         }
-        if (this.gainNode && typeof volume === 'number') {
-          this.gainNode.gain.value = volume;
+        if (this.gainNode && volume !== undefined) {
+          this.gainNode.gain.value = clampVolume(volume);
         }
         if (this.audioCtx.state === 'suspended') {
           this.audioCtx.resume().catch((err) => {
-            console.warn('[ChromeReader]', 'AudioContext resume failed:', err);
+            console.debug('[ChromeReader]', 'AudioContext resume failed:', err);
           });
         }
       } catch (err) {
-        console.warn('[ChromeReader]', 'AudioContext unlock failed:', err);
+        console.debug('[ChromeReader]', 'AudioContext unlock failed:', err);
       }
     }
 
     suspend() {
       if (this.audioCtx && this.audioCtx.state === 'running') {
         this.audioCtx.suspend().catch((err) => {
-          console.warn('[ChromeReader]', 'AudioContext suspend failed:', err);
+          console.debug('[ChromeReader]', 'AudioContext suspend failed:', err);
         });
       }
     }
@@ -88,29 +104,98 @@
     dispose() {
       this.stop();
       this.clearPrefetchCache();
+      if (this._directClient) {
+        const client = this._directClient;
+        this._directClient = null;
+        if (typeof client.dispose === 'function') {
+          try {
+            client.dispose();
+          } catch (err) {
+            console.debug('[ChromeReader]', 'Direct client dispose failed:', err);
+          }
+        }
+      }
       if (this.audioCtx) {
         const ctx = this.audioCtx;
         this.audioCtx = null;
         this.gainNode = null;
         ctx.close().catch((err) => {
-          console.warn('[ChromeReader]', 'AudioContext close failed:', err);
+          console.debug('[ChromeReader]', 'AudioContext close failed:', err);
         });
       }
     }
 
     clearPrefetchCache() {
+      for (const controller of this.prefetchControllers.values()) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore
+        }
+      }
+      this.prefetchControllers.clear();
       this.prefetchCache.clear();
     }
 
-    _cacheKey(text, options) {
-      return `${options.engine || 'edge'}|${options.serverUrl || ''}|${options.voice || ''}|${options.rate || 1}|${options.pitch || 1}|${text}`;
+    _cacheKey(text, options = {}) {
+      const opts = options || {};
+      const cleanText = String(text || '').trim();
+      const proto = globalScope.ChromeReaderEdgeProtocol || globalScope.ChromeReaderEdgeDirect;
+      const voice =
+        proto && proto.VOICE_NAME_RE && proto.VOICE_NAME_RE.test(opts.voice || '')
+          ? opts.voice
+          : opts.voice || 'zh-CN-XiaoxiaoNeural';
+      const rateStr =
+        proto && typeof proto.formatRate === 'function'
+          ? proto.formatRate(opts.rate)
+          : normalizeNumber(opts.rate, 1).toFixed(2);
+      const pitchStr =
+        proto && typeof proto.formatPitch === 'function'
+          ? proto.formatPitch(opts.pitch)
+          : normalizeNumber(opts.pitch, 1).toFixed(2);
+      return `edge-direct|${voice}|${rateStr}|${pitchStr}|${cleanText}`;
     }
 
     _getDirectClient() {
       if (this._directClient) return this._directClient;
       const mod = globalScope.ChromeReaderEdgeDirect;
       if (mod && typeof mod.createDirectEdgeClient === 'function') {
-        this._directClient = mod.createDirectEdgeClient({ chromeApi: null });
+        const syncClockFn = (signal) =>
+          new Promise((resolve) => {
+            if (signal && signal.aborted) {
+              resolve(null);
+              return;
+            }
+            let settled = false;
+            const finish = (val) => {
+              if (settled) return;
+              settled = true;
+              if (signal) signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            };
+            const onAbort = () => finish(null);
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            try {
+              if (
+                typeof chrome === 'undefined' ||
+                !chrome.runtime ||
+                typeof chrome.runtime.sendMessage !== 'function'
+              ) {
+                finish(null);
+                return;
+              }
+              chrome.runtime.sendMessage({ type: MSG.EDGE_SYNC_CLOCK }, (resp) => {
+                if (chrome.runtime.lastError || !resp || !resp.ok || typeof resp.serverMs !== 'number') {
+                  finish(null);
+                  return;
+                }
+                finish(resp.serverMs);
+              });
+            } catch {
+              finish(null);
+            }
+          });
+        this._directClient = mod.createDirectEdgeClient({ chromeApi: null, syncClockFn });
         return this._directClient;
       }
       return null;
@@ -118,7 +203,6 @@
 
     _createDirectStreamPort(directClient) {
       const msgListeners = [];
-      const discListeners = [];
       let controller = null;
       let closed = false;
       const emit = (ev) => {
@@ -127,10 +211,11 @@
       };
       return {
         onMessage: { addListener: (fn) => msgListeners.push(fn) },
-        onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+        onDisconnect: { addListener: () => {} },
         disconnect: () => {
           if (closed) return;
           closed = true;
+          msgListeners.length = 0;
           if (controller) {
             controller.abort();
             controller = null;
@@ -138,21 +223,45 @@
         },
         postMessage: (req) => {
           if (closed) return;
-          controller = new AbortController();
+          if (controller) {
+            controller.abort();
+          }
+          const reqController = new AbortController();
+          controller = reqController;
+          let sawTerminal = false;
           directClient
             .synthesizeStream({
               text: req.text,
               voice: req.voice,
               rate: req.rate,
               pitch: req.pitch,
-              signal: controller.signal,
-              onEvent: emit
+              emitBase64: false,
+              signal: reqController.signal,
+              onEvent: (ev) => {
+                if (closed || reqController.signal.aborted) return;
+                if (ev && (ev.type === 'done' || ev.type === 'error')) {
+                  sawTerminal = true;
+                }
+                emit(ev);
+              }
             })
-            .catch((err) => {
-              if (!closed && (!err || err.name !== 'AbortError')) {
+            .then(() => {
+              if (!closed && !reqController.signal.aborted && !sawTerminal) {
+                sawTerminal = true;
                 emit({
                   type: 'error',
                   offline: true,
+                  error: 'Direct stream ended without terminal event'
+                });
+              }
+            })
+            .catch((err) => {
+              if (!closed && !reqController.signal.aborted && !sawTerminal && (!err || err.name !== 'AbortError')) {
+                sawTerminal = true;
+                emit({
+                  type: 'error',
+                  offline: err && typeof err.offline === 'boolean' ? err.offline : true,
+                  code: err && err.code,
                   error: (err && err.message) || 'Direct WebSocket stream failed'
                 });
               }
@@ -167,66 +276,58 @@
         return this.prefetchCache.get(key);
       }
 
-      const directClient = options.engine === 'edge-direct' ? this._getDirectClient() : null;
+      const directClient = this._getDirectClient();
+      if (!directClient) {
+        return Promise.reject({ offline: true, message: 'Direct Edge TTS client unavailable' });
+      }
+      const controller = new AbortController();
+      this.prefetchControllers.set(key, controller);
       const promise = directClient
-        ? directClient
-            .synthesize({
-              text,
-              voice: options.voice,
-              rate: options.rate,
-              pitch: options.pitch
-            })
-            .then((resp) => ({
-              audioBase64: resp.audioBase64,
-              boundaries: resp.boundaries || []
-            }))
-            .catch((err) => {
-              throw { offline: true, message: (err && err.message) || 'Edge direct synth failed' };
-            })
-        : new Promise((resolve, reject) => {
-            try {
-              chrome.runtime.sendMessage(
-                {
-                  type: MSG.EDGE_SYNTHESIZE,
-                  engine: options.engine,
-                  serverUrl: options.serverUrl,
-                  text,
-                  voice: options.voice,
-                  rate: options.rate,
-                  pitch: options.pitch,
-                  prefetch: Boolean(extra && extra.prefetch)
-                },
-                (resp) => {
-                  if (chrome.runtime.lastError) {
-                    reject({ offline: true, message: chrome.runtime.lastError.message });
-                    return;
-                  }
-                  if (!resp || !resp.ok) {
-                    reject({
-                      offline: Boolean(resp && resp.offline),
-                      message: (resp && resp.error) || 'Edge TTS 合成失败'
-                    });
-                    return;
-                  }
-                  resolve({
-                    audioBase64: resp.audioBase64,
-                    boundaries: resp.boundaries || []
-                  });
-                }
-              );
-            } catch (err) {
-              reject({ offline: true, message: err.message });
-            }
-          });
+        .synthesize({
+          text,
+          voice: options.voice,
+          rate: options.rate,
+          pitch: options.pitch,
+          includeBase64: false,
+          signal: controller.signal
+        })
+        .then((resp) => ({
+          audioBytes: resp.audioBytes,
+          audioBase64: resp.audioBase64,
+          boundaries: resp.boundaries || []
+        }))
+        .catch((err) => {
+          const out = {
+            offline: err && typeof err.offline === 'boolean' ? err.offline : true,
+            message: (err && err.message) || 'Edge direct synth failed'
+          };
+          if (err && err.code) out.code = err.code;
+          throw out;
+        });
 
-      promise.catch(() => {
-        this.prefetchCache.delete(key);
-      });
+      const cleanup = () => {
+        if (this.prefetchControllers.get(key) === controller) {
+          this.prefetchControllers.delete(key);
+        }
+        if (this.prefetchCache.get(key) === promise) {
+          this.prefetchCache.delete(key);
+        }
+      };
+      promise.then(cleanup, cleanup);
 
       this.prefetchCache.set(key, promise);
       if (this.prefetchCache.size > this.maxPrefetchEntries) {
         const firstKey = this.prefetchCache.keys().next().value;
         this.prefetchCache.delete(firstKey);
+        const oldCtrl = this.prefetchControllers.get(firstKey);
+        if (oldCtrl) {
+          this.prefetchControllers.delete(firstKey);
+          try {
+            oldCtrl.abort();
+          } catch {
+            // Ignore
+          }
+        }
       }
       return promise;
     }
@@ -237,12 +338,12 @@
     }
 
     setVolume(volume) {
-      const v = typeof volume === 'number' ? volume : 1.0;
+      const v = clampVolume(volume);
       if (this.gainNode) {
         this.gainNode.gain.value = v;
       }
       if (this.currentHtmlAudio) {
-        this.currentHtmlAudio.volume = Math.max(0, Math.min(1, v));
+        this.currentHtmlAudio.volume = v;
       }
     }
 
@@ -261,7 +362,7 @@
           this.currentHtmlAudio.pause();
           this.currentHtmlAudio.src = '';
         } catch (err) {
-          console.warn('[ChromeReader]', 'Failed to cleanup HTMLAudioElement:', err);
+          console.debug('[ChromeReader]', 'Failed to cleanup HTMLAudioElement:', err);
         }
         this.currentHtmlAudio = null;
       }
@@ -269,7 +370,7 @@
         try {
           URL.revokeObjectURL(this.currentBlobUrl);
         } catch (err) {
-          console.warn('[ChromeReader]', 'Failed to revoke Blob URL:', err);
+          console.debug('[ChromeReader]', 'Failed to revoke Blob URL:', err);
         }
         this.currentBlobUrl = null;
       }
@@ -334,20 +435,30 @@
 
       if (this.audioCtx) {
         if (this.audioCtx.state === 'suspended') {
-          await Promise.race([
-            this.audioCtx.resume().catch((err) => {
-              console.warn('[ChromeReader]', 'AudioContext resume failed:', err);
-            }),
-            new Promise((r) => setTimeout(r, 300))
-          ]);
+          let resumeTimer = null;
+          try {
+            await Promise.race([
+              this.audioCtx.resume().catch((err) => {
+                console.debug('[ChromeReader]', 'AudioContext resume failed:', err);
+              }),
+              new Promise((r) => {
+                resumeTimer = setTimeout(r, 300);
+              })
+            ]);
+          } finally {
+            clearTimeout(resumeTimer);
+          }
         }
         if (token !== this.activeToken) return;
 
         if (this.audioCtx.state === 'running') {
-          const arrayBuffer =
-            bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-              ? bytes.buffer
-              : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          if (this.gainNode && volume !== undefined) {
+            this.gainNode.gain.value = clampVolume(volume);
+          }
+          const arrayBuffer = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength
+          );
           const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
           if (token !== this.activeToken) return;
 
@@ -362,7 +473,7 @@
             try {
               source.disconnect();
             } catch (err) {
-              console.warn('[ChromeReader]', 'Failed to disconnect audio source:', err);
+              console.debug('[ChromeReader]', 'Failed to disconnect audio source:', err);
             }
             if (token !== this.activeToken) return;
             if (this.rafId !== null) {
@@ -393,7 +504,7 @@
       this.currentBlobUrl = blobUrl;
 
       const audio = new Audio(blobUrl);
-      audio.volume = typeof volume === 'number' ? Math.max(0, Math.min(1, volume)) : 1.0;
+      audio.volume = clampVolume(volume);
       this.currentHtmlAudio = audio;
 
       audio.onended = () => {
@@ -404,15 +515,39 @@
 
       audio.onerror = (err) => {
         if (token !== this.activeToken) return;
-        console.warn('[ChromeReader]', 'HTMLAudioElement playback error:', err);
+        console.debug('[ChromeReader]', 'HTMLAudioElement playback error:', err);
         this.stop();
         onError && onError({ offline: false, message: 'Audio playback error' });
       };
 
-      await audio.play();
+      const cleanupLocalAudio = () => {
+        if (this.currentHtmlAudio === audio) {
+          this._cleanupMediaResources();
+        } else {
+          try {
+            audio.onended = null;
+            audio.onerror = null;
+            audio.pause();
+            audio.src = '';
+          } catch {
+            // Ignore
+          }
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            // Ignore
+          }
+        }
+      };
+
+      try {
+        await audio.play();
+      } catch (err) {
+        cleanupLocalAudio();
+        throw err;
+      }
       if (token !== this.activeToken) {
-        audio.pause();
-        this._cleanupMediaResources();
+        cleanupLocalAudio();
         return;
       }
       this._startBoundarySync(token, boundaries, () => audio.currentTime * 1000, onWord);
@@ -440,13 +575,20 @@
       let audio = null;
       const appendQueue = [];
 
-      const triggerFallback = (reason) => {
+      const triggerFallback = (reason, { disableMse = true, transient = false } = {}) => {
         if (token !== this.activeToken || fallbackTriggered) return;
         fallbackTriggered = true;
         mseFailed = true;
-        this.mseSupported = false;
+        if (disableMse) {
+          this.mseSupported = false;
+        } else if (transient) {
+          this.mseTransientFailures += 1;
+          if (this.mseTransientFailures >= 2) {
+            this.mseSupported = false;
+          }
+        }
         this._clearSourceOpenTimer();
-        console.warn('[ChromeReader]', 'MSE fallback triggered:', reason);
+        console.debug('[ChromeReader]', 'MSE fallback triggered:', reason);
         this._cleanupMediaResources();
         audio = null;
         sourceBuffer = null;
@@ -465,7 +607,7 @@
               onError
             ).catch((e) => {
               if (token === this.activeToken) {
-                console.warn('[ChromeReader]', 'Fallback playback failed:', e);
+                console.debug('[ChromeReader]', 'Fallback playback failed:', e);
                 onError && onError(e);
               }
             });
@@ -490,7 +632,7 @@
           try {
             mediaSource.endOfStream();
           } catch (err) {
-            console.warn('[ChromeReader]', 'MediaSource endOfStream failed:', err);
+            console.debug('[ChromeReader]', 'MediaSource endOfStream failed:', err);
           }
         }
       };
@@ -503,8 +645,7 @@
           this.currentBlobUrl = blobUrl;
 
           audio = new Audio();
-          audio.volume =
-            typeof options.volume === 'number' ? Math.max(0, Math.min(1, options.volume)) : 1.0;
+          audio.volume = clampVolume(options.volume);
           audio.src = blobUrl;
           this.currentHtmlAudio = audio;
 
@@ -523,7 +664,7 @@
             if (token !== this.activeToken || sourceOpened || mseFailed) return;
             sourceOpenTimedOut = true;
             if (fallbackChunks.length > 0 || streamDone) {
-              triggerFallback('MediaSource sourceopen timeout');
+              triggerFallback('MediaSource sourceopen timeout', { disableMse: false, transient: true });
             }
           }, this.sourceOpenTimeoutMs);
 
@@ -544,6 +685,7 @@
                     .then(() => {
                       if (token !== this.activeToken || mseFailed) return;
                       playConfirmed = true;
+                      this.mseTransientFailures = 0;
                       fallbackChunks.length = 0;
                       this._startBoundarySync(
                         token,
@@ -554,7 +696,8 @@
                     })
                     .catch((err) => {
                       triggerFallback(
-                        `audio.play rejected: ${err && err.message ? err.message : err}`
+                        `audio.play rejected: ${err && err.message ? err.message : err}`,
+                        { disableMse: false, transient: true }
                       );
                     });
                 }
@@ -572,10 +715,11 @@
 
       let port;
       try {
-        const directClient = options.engine === 'edge-direct' ? this._getDirectClient() : null;
-        port = directClient
-          ? this._createDirectStreamPort(directClient)
-          : chrome.runtime.connect({ name: 'cr-edge-stream' });
+        const directClient = this._getDirectClient();
+        if (!directClient) {
+          throw new Error('Direct Edge TTS client unavailable');
+        }
+        port = this._createDirectStreamPort(directClient);
         this.currentPort = port;
       } catch (err) {
         this._clearSourceOpenTimer();
@@ -587,7 +731,7 @@
       if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
         port.onDisconnect.addListener(() => {
           if (!streamDone && token === this.activeToken) {
-            console.warn('[ChromeReader]', 'Streaming port disconnected unexpectedly');
+            console.debug('[ChromeReader]', 'Streaming port disconnected unexpectedly');
             this.stop();
             onError && onError({ offline: true, message: 'Stream disconnected unexpectedly' });
           }
@@ -597,13 +741,18 @@
       port.onMessage.addListener((msg) => {
         if (token !== this.activeToken || !msg) return;
 
-        if (msg.type === 'audio' && msg.data) {
-          const bytes = base64ToUint8Array(msg.data);
+        if (msg.type === 'audio' && (msg.bytes || msg.data)) {
+          const bytes =
+            msg.bytes instanceof Uint8Array
+              ? msg.bytes
+              : msg.bytes
+                ? new Uint8Array(msg.bytes)
+                : base64ToUint8Array(msg.data);
           if (mseFailed || !playConfirmed) {
             fallbackChunks.push(bytes);
           }
           if (sourceOpenTimedOut && !sourceOpened && !mseFailed) {
-            triggerFallback('MediaSource sourceopen timeout');
+            triggerFallback('MediaSource sourceopen timeout', { disableMse: false, transient: true });
             return;
           }
           if (!mseFailed) {
@@ -639,7 +788,7 @@
             (!sourceBuffer || (!playStarted && !sourceBuffer.updating && appendQueue.length === 0)) &&
             fallbackChunks.length > 0
           ) {
-            triggerFallback('Stream completed before MSE playback started');
+            triggerFallback('Stream completed before MSE playback started', { disableMse: false });
           } else if (!mseFailed) {
             flushQueue();
           } else if (fallbackChunks.length > 0) {
@@ -653,7 +802,7 @@
               onError
             ).catch((e) => {
               if (token === this.activeToken) {
-                console.warn('[ChromeReader]', 'Fallback playback failed:', e);
+                console.debug('[ChromeReader]', 'Fallback playback failed:', e);
                 onError && onError(e);
               }
             });
@@ -665,13 +814,14 @@
 
         if (msg.type === 'error') {
           this.stop();
-          onError && onError({ offline: Boolean(msg.offline), message: msg.error || 'Stream error' });
+          const errObj = { offline: Boolean(msg.offline), message: msg.error || 'Stream error' };
+          if (msg.code) errObj.code = msg.code;
+          onError && onError(errObj);
         }
       });
 
       port.postMessage({
-        engine: options.engine,
-        serverUrl: options.serverUrl,
+        engine: 'edge-direct',
         text,
         voice: options.voice,
         rate: options.rate,
@@ -687,16 +837,50 @@
       const { onWord, onEnd, onError } = callbacks;
       const key = this._cacheKey(text, options);
 
-      // Fast path: if already prefetched, play instantly via Web Audio API (0ms wait)
+      // Fast path 1: direct client LRU cache hit (0ms wait, skips MediaSource entirely)
+      const directClient = this._getDirectClient();
+      const cached =
+        directClient && typeof directClient.getCached === 'function'
+          ? directClient.getCached({
+              text,
+              voice: options.voice,
+              rate: options.rate,
+              pitch: options.pitch
+            })
+          : null;
+      if (cached && cached.audioBytes) {
+        try {
+          await this._playDecodedBytes(
+            token,
+            cached.audioBytes,
+            cached.boundaries || [],
+            options.volume,
+            onWord,
+            onEnd,
+            onError
+          );
+        } catch (err) {
+          if (token !== this.activeToken) return;
+          onError && onError(err);
+        }
+        return;
+      }
+
+      // Fast path 2: if already prefetched (or in-flight prefetch), play via Web Audio API
       if (this.prefetchCache.has(key)) {
         try {
-          const { audioBase64, boundaries } = await this._fetchSynthesis(text, options);
+          const data = await this._fetchSynthesis(text, options);
           if (token !== this.activeToken) return;
-          const bytes = base64ToUint8Array(audioBase64);
+          const bytes =
+            data.audioBytes instanceof Uint8Array
+              ? data.audioBytes
+              : data.audioBytes
+                ? new Uint8Array(data.audioBytes)
+                : base64ToUint8Array(data.audioBase64);
           await this._playDecodedBytes(
             token,
             bytes,
-            boundaries,
+            data.boundaries || [],
             options.volume,
             onWord,
             onEnd,

@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const defaults = require('../shared/defaults.js');
 const popup = require('../popup/popup.js');
@@ -62,9 +64,10 @@ function createMockElement(tagName = 'div', id = '') {
 function createPopupEnv(options = {}) {
   const ids = [
     'btn-read-now',
+    'action-error',
     'engine-select',
     'edge-status',
-    'edge-hint',
+    'privacy-hint',
     'voice-select',
     'rate-range',
     'rate-value',
@@ -93,10 +96,20 @@ function createPopupEnv(options = {}) {
   };
 
   let closed = false;
+  const windowListeners = {};
   const windowMock = {
     ChromeReaderDefaults: defaults,
     close: () => {
       closed = true;
+    },
+    addEventListener: (type, fn) => {
+      if (!windowListeners[type]) windowListeners[type] = [];
+      windowListeners[type].push(fn);
+    },
+    dispatch: (type) => {
+      for (const fn of windowListeners[type] || []) {
+        fn({ type });
+      }
     }
   };
 
@@ -110,6 +123,12 @@ function createPopupEnv(options = {}) {
       sendMessage: (msg, cb) => {
         sentRuntimeMessages.push(msg);
         if (!cb) return;
+        if (options.runtimeLastError && msg.type === defaults.MSG.EDGE_HEALTH) {
+          chromeMock.runtime.lastError = options.runtimeLastError;
+          cb(undefined);
+          chromeMock.runtime.lastError = null;
+          return;
+        }
         if (msg.type === defaults.MSG.EDGE_HEALTH) {
           cb(options.edgeHealthResp !== undefined ? options.edgeHealthResp : { ok: true });
         } else if (msg.type === defaults.MSG.GET_VOICES) {
@@ -125,9 +144,13 @@ function createPopupEnv(options = {}) {
                 }
           );
         } else if (msg.type === defaults.MSG.EDGE_GET_VOICES) {
+          const resp =
+            typeof options.edgeVoicesResp === 'function'
+              ? options.edgeVoicesResp(msg)
+              : options.edgeVoicesResp;
           cb(
-            options.edgeVoicesResp !== undefined
-              ? options.edgeVoicesResp
+            resp !== undefined
+              ? resp
               : {
                   ok: true,
                   voices: [
@@ -146,6 +169,9 @@ function createPopupEnv(options = {}) {
         },
         set: (patch) => {
           storageSetCalls.push(patch);
+          if (typeof options.onSyncSet === 'function') {
+            return options.onSyncSet(patch);
+          }
         }
       }
     },
@@ -153,6 +179,9 @@ function createPopupEnv(options = {}) {
       query: (_q, cb) => cb(options.activeTabs !== undefined ? options.activeTabs : [{ id: 77 }]),
       sendMessage: (tabId, payload) => {
         sentTabMessages.push({ tabId, payload });
+        if (options.sendMessageError) {
+          return Promise.reject(options.sendMessageError);
+        }
         return Promise.resolve();
       }
     }
@@ -247,8 +276,8 @@ test('rateRange and volumeRange debounce savePatch on input and flush immediatel
   assert.deepEqual(env.storageSetCalls[2], { rate: 2.0 });
 });
 
-test('popup engine switching, voice selection, checkboxes, health status, and read-now button', () => {
-  // Start with edge offline
+test('popup engine switching, voice selection, checkboxes, health status, and read-now button', async () => {
+  // Start with legacy ttsEngine: 'edge' -> smoothly migrates to 'edge-direct'
   const env = createPopupEnv({
     edgeHealthResp: { ok: false },
     storedSettings: { ttsEngine: 'edge', continueReading: true }
@@ -256,13 +285,16 @@ test('popup engine switching, voice selection, checkboxes, health status, and re
   popup.initPopup({
     document: env.documentMock,
     window: env.windowMock,
+    navigator: { onLine: true },
     chrome: env.chromeMock,
     defaults,
     debounceMs: 20
   });
 
+  assert.equal(env.elements['engine-select'].value, 'edge-direct');
   assert.equal(env.elements['edge-status'].className, 'status-badge offline');
-  assert.equal(env.elements['edge-hint'].style.display, 'block');
+  assert.equal(env.elements['edge-status'].textContent, '● 直连规则异常（将自动回退）');
+  assert.equal(env.elements['privacy-hint'].style.display, 'block');
   assert.equal(env.elements['opt-continue'].checked, true);
 
   // Select edge voice
@@ -275,7 +307,7 @@ test('popup engine switching, voice selection, checkboxes, health status, and re
   env.elements['engine-select'].dispatch('change');
   assert.deepEqual(env.storageSetCalls.at(-1), { ttsEngine: 'system' });
   assert.equal(env.elements['edge-status'].textContent, '纯离线模式');
-  assert.equal(env.elements['edge-hint'].style.display, 'none');
+  assert.equal(env.elements['privacy-hint'].style.display, 'none');
   assert.equal(env.elements['voice-select'].children.length, 3); // default + 2 system voices
 
   // Select system voice
@@ -294,14 +326,15 @@ test('popup engine switching, voice selection, checkboxes, health status, and re
 
   // Click read-now
   env.elements['btn-read-now'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(env.sentTabMessages[0], {
     tabId: 77,
-    payload: { type: defaults.MSG.START_READ_SELECTION }
+    payload: { type: defaults.MSG.START_READ_SELECTION, fromPopup: true }
   });
   assert.equal(env.isClosed(), true);
 });
 
-test('popup handles system engine initial load and missing active tab gracefully', () => {
+test('popup handles system engine initial load and missing active tab gracefully', async () => {
   const env = createPopupEnv({
     storedSettings: { ttsEngine: 'system', voiceName: 'SysZh' },
     activeTabs: []
@@ -314,6 +347,565 @@ test('popup handles system engine initial load and missing active tab gracefully
   });
   assert.equal(env.elements['voice-select'].value, 'SysZh');
   env.elements['btn-read-now'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(env.sentTabMessages.length, 0);
   assert.equal(env.isClosed(), false);
+});
+
+test('P2-17: edge-direct checkEdgeHealth reflects real offline/error/ready states without fake green light', () => {
+  // 1. navigator.onLine === false -> shows offline badge, no fake green light
+  const envOffline = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge-direct' },
+    edgeHealthResp: { ok: true }
+  });
+  popup.initPopup({
+    document: envOffline.documentMock,
+    window: envOffline.windowMock,
+    navigator: { onLine: false },
+    chrome: envOffline.chromeMock,
+    defaults
+  });
+  assert.equal(envOffline.elements['edge-status'].className, 'status-badge offline');
+  assert.match(envOffline.elements['edge-status'].textContent, /离线/);
+
+  // 2. EDGE_HEALTH returns { ok: false } -> shows degraded/abnormal badge
+  const envFail = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge-direct' },
+    edgeHealthResp: { ok: false }
+  });
+  popup.initPopup({
+    document: envFail.documentMock,
+    window: envFail.windowMock,
+    navigator: { onLine: true },
+    chrome: envFail.chromeMock,
+    defaults
+  });
+  assert.equal(envFail.elements['edge-status'].className, 'status-badge offline');
+  assert.match(envFail.elements['edge-status'].textContent, /异常/);
+
+  // 3. chrome.runtime.lastError -> shows abnormal badge
+  const envLastErr = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge-direct' },
+    runtimeLastError: { message: 'Receiving end does not exist' }
+  });
+  popup.initPopup({
+    document: envLastErr.documentMock,
+    window: envLastErr.windowMock,
+    navigator: { onLine: true },
+    chrome: envLastErr.chromeMock,
+    defaults
+  });
+  assert.equal(envLastErr.elements['edge-status'].className, 'status-badge offline');
+
+  // 4. EDGE_HEALTH returns { ok: true } -> shows ready green badge
+  const envOk = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge-direct' },
+    edgeHealthResp: { ok: true }
+  });
+  popup.initPopup({
+    document: envOk.documentMock,
+    window: envOk.windowMock,
+    navigator: { onLine: true },
+    chrome: envOk.chromeMock,
+    defaults
+  });
+  assert.equal(envOk.elements['edge-status'].className, 'status-badge online');
+  assert.equal(envOk.elements['edge-status'].textContent, '● 插件内置直连就绪');
+});
+
+test('P2-19: popup.html and popup.js show cloud privacy hint for edge-direct and hide for system', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../popup/popup.html'), 'utf8');
+  assert.match(html, /id="privacy-hint"/);
+  assert.match(html, /value="edge-direct"/);
+  assert.match(html, /value="system"/);
+  assert.equal(html.includes('value="edge"'), false);
+
+  const env = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge-direct' }
+  });
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    navigator: { onLine: true },
+    chrome: env.chromeMock,
+    defaults
+  });
+  assert.equal(env.elements['privacy-hint'].style.display, 'block');
+  assert.match(env.elements['privacy-hint'].textContent, /微软云端/);
+
+  // Switch to system -> hidden
+  env.elements['engine-select'].value = 'system';
+  env.elements['engine-select'].dispatch('change');
+  assert.equal(env.elements['privacy-hint'].style.display, 'none');
+
+  // Switch back to edge-direct -> shown again
+  env.elements['engine-select'].value = 'edge-direct';
+  env.elements['engine-select'].dispatch('change');
+  assert.equal(env.elements['privacy-hint'].style.display, 'block');
+});
+
+test('P2-22: switching engine to edge-direct refreshes voice list via loadVoices', () => {
+  const env = createPopupEnv({
+    storedSettings: { ttsEngine: 'system' },
+    edgeVoicesResp: () => ({
+      ok: true,
+      voices: [{ voiceName: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 直连', lang: 'zh-CN' }]
+    })
+  });
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    navigator: { onLine: true },
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  const beforeCount = env.sentRuntimeMessages.filter(
+    (m) => m.type === defaults.MSG.EDGE_GET_VOICES
+  ).length;
+
+  // Switch to edge-direct -> triggers EDGE_GET_VOICES refresh
+  env.elements['engine-select'].value = 'edge-direct';
+  env.elements['engine-select'].dispatch('change');
+  const afterDirectMsgs = env.sentRuntimeMessages.filter(
+    (m) => m.type === defaults.MSG.EDGE_GET_VOICES
+  );
+  assert.equal(afterDirectMsgs.length, beforeCount + 1);
+  assert.equal(afterDirectMsgs.at(-1).engine, 'edge-direct');
+  assert.equal(env.elements['voice-select'].children[0].value, 'zh-CN-XiaoxiaoNeural');
+});
+
+test('legacy ttsEngine "edge" smoothly migrates to "edge-direct" on load and syncUI', () => {
+  const env = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge', edgeVoiceName: 'zh-CN-YunxiNeural' },
+    edgeHealthResp: { ok: true, dnrReady: true }
+  });
+  const api = popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    navigator: { onLine: true },
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  assert.equal(env.elements['engine-select'].value, 'edge-direct');
+  assert.equal(env.elements['voice-select'].value, 'zh-CN-YunxiNeural');
+  assert.equal(env.elements['edge-status'].textContent, '● 插件内置直连就绪');
+  assert.equal(env.elements['edge-status'].className, 'status-badge online');
+  assert.equal(env.elements['privacy-hint'].style.display, 'block');
+
+  const healthMsg = env.sentRuntimeMessages.find((m) => m.type === defaults.MSG.EDGE_HEALTH);
+  assert.deepEqual(healthMsg, { type: defaults.MSG.EDGE_HEALTH, engine: 'edge-direct' });
+  const voicesMsg = env.sentRuntimeMessages.find((m) => m.type === defaults.MSG.EDGE_GET_VOICES);
+  assert.deepEqual(voicesMsg, { type: defaults.MSG.EDGE_GET_VOICES, engine: 'edge-direct' });
+
+  // Direct syncUI with legacy 'edge' also normalizes select value to 'edge-direct'
+  api.syncUI({ ...defaults.DEFAULT_SETTINGS, ttsEngine: 'edge' });
+  assert.equal(env.elements['engine-select'].value, 'edge-direct');
+});
+
+test('R2 P2-8: edge-direct checkEdgeHealth requires resp.ok && resp.dnrReady !== false', () => {
+  // 1. ok: true, dnrReady: false -> abnormal badge
+  const envDnrFail = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge-direct' },
+    edgeHealthResp: { ok: true, dnrReady: false }
+  });
+  popup.initPopup({
+    document: envDnrFail.documentMock,
+    window: envDnrFail.windowMock,
+    navigator: { onLine: true },
+    chrome: envDnrFail.chromeMock,
+    defaults
+  });
+  assert.equal(envDnrFail.elements['edge-status'].textContent, '● 直连规则异常（将自动回退）');
+  assert.equal(envDnrFail.elements['edge-status'].className, 'status-badge offline');
+
+  // 2. ok: true, dnrReady: true -> ready badge
+  const envDnrOk = createPopupEnv({
+    storedSettings: { ttsEngine: 'edge-direct' },
+    edgeHealthResp: { ok: true, dnrReady: true }
+  });
+  popup.initPopup({
+    document: envDnrOk.documentMock,
+    window: envDnrOk.windowMock,
+    navigator: { onLine: true },
+    chrome: envDnrOk.chromeMock,
+    defaults
+  });
+  assert.equal(envDnrOk.elements['edge-status'].textContent, '● 插件内置直连就绪');
+  assert.equal(envDnrOk.elements['edge-status'].className, 'status-badge online');
+});
+
+test('Popup AI summary buttons and OpenAI-compatible config (API key stored in storage.local only)', async () => {
+  const env = createPopupEnv({
+    storedSettings: {
+      ttsEngine: 'edge-direct',
+      llmBaseUrl: 'https://api.openai.com/v1',
+      llmModel: 'gpt-4o-mini',
+      llmTemperature: 0.3,
+      llmMaxTokens: 800,
+      llmSystemPrompt: ''
+    }
+  });
+
+  const localStoreData = { cr_llm_api_key: 'sk-saved-local' };
+  const localSetCalls = [];
+  env.chromeMock.storage.local = {
+    get: (_defaults, cb) => cb({ ...localStoreData }),
+    set: (obj) => {
+      localSetCalls.push(obj);
+      Object.assign(localStoreData, obj);
+    }
+  };
+
+  // Add summary & translate buttons + LLM inputs to mock DOM
+  const extraIds = [
+    'btn-summary-page',
+    'btn-summary-sel',
+    'btn-translate-page',
+    'btn-translate-sel',
+    'llm-base-url',
+    'llm-api-key',
+    'llm-model',
+    'llm-temp',
+    'llm-max-tokens',
+    'llm-prompt',
+    'llm-translate-prompt'
+  ];
+  for (const id of extraIds) {
+    env.elements[id] = env.documentMock.createElement('input');
+    env.elements[id].id = id;
+  }
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    navigator: { onLine: true },
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  // Initial sync loaded API key from storage.local
+  assert.equal(env.elements['llm-api-key'].value, 'sk-saved-local');
+  assert.equal(env.elements['llm-base-url'].value, 'https://api.openai.com/v1');
+  assert.equal(env.elements['llm-model'].value, 'gpt-4o-mini');
+
+  // Updating API key writes ONLY to storage.local (never storage.sync)
+  env.elements['llm-api-key'].value = '  sk-new-key  ';
+  env.elements['llm-api-key'].dispatch('change');
+  assert.deepEqual(localSetCalls.at(-1), { cr_llm_api_key: 'sk-new-key' });
+  assert.equal(
+    env.storageSetCalls.some((c) => Object.prototype.hasOwnProperty.call(c, 'cr_llm_api_key')),
+    false
+  );
+
+  // Updating Base URL / Model / Temp / MaxTokens / Prompt writes to storage.sync
+  env.elements['llm-base-url'].value = 'https://api.deepseek.com/v1';
+  env.elements['llm-base-url'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmBaseUrl: 'https://api.deepseek.com/v1' });
+
+  env.elements['llm-model'].value = 'deepseek-chat';
+  env.elements['llm-model'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmModel: 'deepseek-chat' });
+
+  env.elements['llm-temp'].value = '0.5';
+  env.elements['llm-temp'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmTemperature: 0.5 });
+
+  env.elements['llm-max-tokens'].value = '1024';
+  env.elements['llm-max-tokens'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmMaxTokens: 1024 });
+
+  env.elements['llm-prompt'].value = '只用三句话总结';
+  env.elements['llm-prompt'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmSystemPrompt: '只用三句话总结' });
+
+  env.elements['llm-translate-prompt'].value = '保持口语化完整翻译';
+  env.elements['llm-translate-prompt'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmTranslatePrompt: '保持口语化完整翻译' });
+
+  // Clicking summary & translate buttons dispatches corresponding messages with fromPopup: true
+  env.elements['btn-summary-page'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(env.sentTabMessages.at(-1), {
+    tabId: 77,
+    payload: { type: defaults.MSG.START_SUMMARY_PAGE, fromPopup: true }
+  });
+
+  env.elements['btn-summary-sel'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(env.sentTabMessages.at(-1), {
+    tabId: 77,
+    payload: { type: defaults.MSG.START_SUMMARY_SELECTION, fromPopup: true }
+  });
+
+  env.elements['btn-translate-page'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(env.sentTabMessages.at(-1), {
+    tabId: 77,
+    payload: { type: defaults.MSG.START_TRANSLATE_PAGE, fromPopup: true }
+  });
+
+  env.elements['btn-translate-sel'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(env.sentTabMessages.at(-1), {
+    tabId: 77,
+    payload: { type: defaults.MSG.START_TRANSLATE_SELECTION, fromPopup: true }
+  });
+});
+
+test('P2-8: popup.html sets #llm-max-tokens max="8192" and includes #action-error notice', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../popup/popup.html'), 'utf8');
+  assert.match(html, /id="llm-max-tokens"[^>]*max="8192"/);
+  assert.equal(html.includes('id="llm-max-tokens" class="text-input" type="number" min="64" max="4096"'), false);
+  assert.match(html, /id="action-error"/);
+});
+
+test('P2-8: llmMaxTokens clamps up to 8192 (or defaults.LLM_MAX_TOKENS_LIMIT) and writes clamped values back to inputs', () => {
+  const env = createPopupEnv();
+  for (const id of ['llm-temp', 'llm-max-tokens']) {
+    env.elements[id] = env.documentMock.createElement('input');
+    env.elements[id].id = id;
+  }
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  // Value between 4096 and 8192 should be allowed without clamping to 4096
+  env.elements['llm-max-tokens'].value = '6000';
+  env.elements['llm-max-tokens'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmMaxTokens: 6000 });
+  assert.equal(env.elements['llm-max-tokens'].value, '6000');
+
+  // Out-of-range high max tokens -> clamped to 8192 and written back
+  env.elements['llm-max-tokens'].value = '20000';
+  env.elements['llm-max-tokens'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmMaxTokens: 8192 });
+  assert.equal(env.elements['llm-max-tokens'].value, '8192');
+
+  // Out-of-range low max tokens -> clamped to 64 and written back
+  env.elements['llm-max-tokens'].value = '10';
+  env.elements['llm-max-tokens'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmMaxTokens: 64 });
+  assert.equal(env.elements['llm-max-tokens'].value, '64');
+
+  // Out-of-range high temperature -> clamped to 2 and written back
+  env.elements['llm-temp'].value = '5.5';
+  env.elements['llm-temp'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmTemperature: 2 });
+  assert.equal(env.elements['llm-temp'].value, '2');
+
+  // Out-of-range low temperature -> clamped to 0 and written back
+  env.elements['llm-temp'].value = '-0.5';
+  env.elements['llm-temp'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmTemperature: 0 });
+  assert.equal(env.elements['llm-temp'].value, '0');
+
+  // Invalid numeric input -> resets to default and writes back
+  env.elements['llm-temp'].value = 'not-a-number';
+  env.elements['llm-temp'].dispatch('change');
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmTemperature: 0.3 });
+  assert.equal(env.elements['llm-temp'].value, '0.3');
+
+  // Respects custom defaults.LLM_MAX_TOKENS_LIMIT if provided
+  const envCustom = createPopupEnv();
+  envCustom.elements['llm-max-tokens'] = envCustom.documentMock.createElement('input');
+  envCustom.elements['llm-max-tokens'].id = 'llm-max-tokens';
+  popup.initPopup({
+    document: envCustom.documentMock,
+    window: envCustom.windowMock,
+    chrome: envCustom.chromeMock,
+    defaults: { ...defaults, LLM_MAX_TOKENS_LIMIT: 16384 }
+  });
+  envCustom.elements['llm-max-tokens'].value = '12000';
+  envCustom.elements['llm-max-tokens'].dispatch('change');
+  assert.deepEqual(envCustom.storageSetCalls.at(-1), { llmMaxTokens: 12000 });
+  assert.equal(envCustom.elements['llm-max-tokens'].value, '12000');
+});
+
+test('P3-2 & P2-8: LLM text fields & API key debounce on input, flush on pagehide and before sendActiveTabMessage', async () => {
+  const events = [];
+  const localSetCalls = [];
+  const env = createPopupEnv({
+    onSyncSet: (patch) => {
+      events.push({ kind: 'sync.set', patch });
+      return Promise.resolve();
+    }
+  });
+  env.chromeMock.storage.local = {
+    get: (_d, cb) => cb({ cr_llm_api_key: '' }),
+    set: (obj) => {
+      localSetCalls.push(obj);
+      events.push({ kind: 'local.set', obj });
+      return Promise.resolve();
+    }
+  };
+  const origSendMessage = env.chromeMock.tabs.sendMessage;
+  env.chromeMock.tabs.sendMessage = (tabId, payload) => {
+    events.push({ kind: 'tabs.sendMessage', payload });
+    return origSendMessage(tabId, payload);
+  };
+
+  for (const id of [
+    'btn-summary-page',
+    'llm-base-url',
+    'llm-api-key',
+    'llm-model',
+    'llm-prompt',
+    'llm-translate-prompt'
+  ]) {
+    env.elements[id] = env.documentMock.createElement('input');
+    env.elements[id].id = id;
+  }
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults,
+    debounceMs: 50
+  });
+
+  // 1. Debounced input save for text fields & API key
+  env.elements['llm-base-url'].value = 'https://api.example.com/v1';
+  env.elements['llm-base-url'].dispatch('input');
+  env.elements['llm-api-key'].value = 'sk-debounced';
+  env.elements['llm-api-key'].dispatch('input');
+  assert.equal(env.storageSetCalls.length, 0);
+  assert.equal(localSetCalls.length, 0);
+
+  await new Promise((r) => setTimeout(r, 75));
+  assert.deepEqual(env.storageSetCalls.at(-1), { llmBaseUrl: 'https://api.example.com/v1' });
+  assert.deepEqual(localSetCalls.at(-1), { cr_llm_api_key: 'sk-debounced' });
+
+  // 2. pagehide immediately flushes pending saves without waiting for debounce
+  env.elements['llm-prompt'].value = '自定义摘要提示词';
+  env.elements['llm-prompt'].dispatch('input');
+  env.elements['llm-translate-prompt'].value = '自定义翻译提示词';
+  env.elements['llm-translate-prompt'].dispatch('input');
+  env.elements['llm-api-key'].value = 'sk-pagehide';
+  env.elements['llm-api-key'].dispatch('input');
+
+  const syncCountBefore = env.storageSetCalls.length;
+  const localCountBefore = localSetCalls.length;
+  env.windowMock.dispatch('pagehide');
+  assert.equal(env.storageSetCalls.length, syncCountBefore + 2);
+  assert.equal(localSetCalls.length, localCountBefore + 1);
+  assert.deepEqual(localSetCalls.at(-1), { cr_llm_api_key: 'sk-pagehide' });
+
+  // No duplicate writes after debounce timer would have fired
+  await new Promise((r) => setTimeout(r, 75));
+  assert.equal(env.storageSetCalls.length, syncCountBefore + 2);
+  assert.equal(localSetCalls.length, localCountBefore + 1);
+
+  // 3. Clicking an action button awaits flushPendingSaves BEFORE tabs.sendMessage
+  events.length = 0;
+  env.elements['llm-model'].value = 'deepseek-reasoner';
+  env.elements['llm-model'].dispatch('input');
+  env.elements['llm-api-key'].value = 'sk-before-action';
+  env.elements['llm-api-key'].dispatch('input');
+
+  env.elements['btn-summary-page'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+
+  const sendIdx = events.findIndex((e) => e.kind === 'tabs.sendMessage');
+  const syncIdx = events.findIndex((e) => e.kind === 'sync.set' && e.patch.llmModel === 'deepseek-reasoner');
+  const localIdx = events.findIndex((e) => e.kind === 'local.set' && e.obj.cr_llm_api_key === 'sk-before-action');
+  assert.ok(syncIdx !== -1 && syncIdx < sendIdx, 'sync.set must flush before tabs.sendMessage');
+  assert.ok(localIdx !== -1 && localIdx < sendIdx, 'local.set must flush before tabs.sendMessage');
+  assert.equal(env.isClosed(), true);
+});
+
+test('P2-8: sendActiveTabMessage does not close popup and shows #action-error when sendMessage rejects', async () => {
+  const env = createPopupEnv({
+    sendMessageError: new Error('Could not establish connection. Receiving end does not exist.')
+  });
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  env.elements['btn-read-now'].dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(env.sentTabMessages.length, 1);
+  assert.deepEqual(env.sentTabMessages[0].payload, {
+    type: defaults.MSG.START_READ_SELECTION,
+    fromPopup: true
+  });
+  assert.equal(env.isClosed(), false);
+  assert.equal(env.elements['action-error'].style.display, 'block');
+  assert.match(env.elements['action-error'].textContent, /暂不支持朗读/);
+});
+
+test('P2-11: storage.sync.set quota/rejection error shows error hint in #action-error instead of failing silently', async () => {
+  const env = createPopupEnv({
+    onSyncSet: () => Promise.reject(new Error('QUOTA_BYTES_PER_ITEM quota exceeded'))
+  });
+  env.elements['llm-prompt'] = env.documentMock.createElement('textarea');
+  env.elements['llm-prompt'].id = 'llm-prompt';
+
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults
+  });
+
+  env.elements['llm-prompt'].value = 'a'.repeat(10000);
+  env.elements['llm-prompt'].dispatch('change');
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(env.elements['action-error'].style.display, 'block');
+  assert.match(env.elements['action-error'].textContent, /容量限制|8KB|保存失败/);
+
+  // Synchronous throw from storage.sync.set is also caught gracefully
+  const envSyncThrow = createPopupEnv({
+    onSyncSet: () => {
+      throw new Error('storage unavailable');
+    }
+  });
+  popup.initPopup({
+    document: envSyncThrow.documentMock,
+    window: envSyncThrow.windowMock,
+    chrome: envSyncThrow.chromeMock,
+    defaults
+  });
+  envSyncThrow.elements['opt-center'].checked = false;
+  envSyncThrow.elements['opt-center'].dispatch('change');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(envSyncThrow.elements['action-error'].style.display, 'block');
+  assert.match(envSyncThrow.elements['action-error'].textContent, /保存失败/);
+});
+
+test('popup reuses defaults.normalizeEngine and defaults.isEdgeEngine when present', () => {
+  let normalizeCalled = 0;
+  let isEdgeCalled = 0;
+  const customDefaults = {
+    ...defaults,
+    normalizeEngine: (engine) => {
+      normalizeCalled += 1;
+      return engine === 'system' ? 'system' : 'edge-direct';
+    },
+    isEdgeEngine: (engine) => {
+      isEdgeCalled += 1;
+      return engine !== 'system';
+    }
+  };
+  const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
+  popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults: customDefaults
+  });
+  assert.ok(normalizeCalled > 0, 'should call defaults.normalizeEngine');
+  assert.ok(isEdgeCalled > 0, 'should call defaults.isEdgeEngine');
 });

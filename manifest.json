@@ -49,6 +49,7 @@
         "content/splitter.js",
         "content/extractor.js",
         "content/highlighter.js",
+        "shared/edge-protocol.js",
         "edge-direct.js",
         "content/edge-player.js",
         "content/ui.js",

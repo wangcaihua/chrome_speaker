@@ -534,4 +534,182 @@ describe('extractor module (P1-14, P1-13, P1-7, P1-8, P1-9, P2-1)', () => {
     assert.ok(afterRes);
     assert.deepEqual(afterRes.sentences.map((s) => s.text), ['After element anchor.']);
   });
+
+  it('extractFullPageText extracts main article content and skips nav/footer/code', () => {
+    const doc = global.document;
+    doc.title = 'AI 架构综述';
+    const nav = h('nav', {}, '导航栏菜单不要读');
+    const p = h(
+      'p',
+      {},
+      '这是一篇超过八十个字符的技术长文正文内容，用于验证全文说重点功能能够准确抓取主文章区域并自动过滤导航栏与代码块，确保大模型摘要输入干净高质量。'
+    );
+    const pre = h('pre', {}, 'const ignored = 123;');
+    const article = h('article', {}, p, pre);
+    doc.body.appendChild(nav);
+    doc.body.appendChild(article);
+    doc.querySelector = (sel) => (sel === 'article' ? article : null);
+
+    const res = extractor.extractFullPageText({ skipCode: true });
+    assert.ok(res);
+    assert.equal(res.title, 'AI 架构综述');
+    assert.ok(res.text.includes('技术长文正文内容'));
+    assert.ok(!res.text.includes('导航栏菜单'));
+    assert.ok(!res.text.includes('const ignored'));
+  });
+
+  it('P2-4: extractFullPageText unifies MAIN_ROOT_SELECTORS (.markdown-body, #mw-content-text, .docx-editor, .page-block-children), uses textContent (no innerText reflow), and excludes #chrome-reader-host', () => {
+    const longBody =
+      '这是一段用于验证全文提取主容器统一选择器的长正文内容，长度严格超过八十个字符，确保能够命中容器候选阈值并完整提取出主要阅读内容，同时不会误抓页面外围横幅与侧边栏信息。';
+
+    const rootCases = [
+      { sel: '.markdown-body', el: () => h('div', { className: 'markdown-body' }, h('p', {}, longBody)) },
+      { sel: '#mw-content-text', el: () => h('div', { id: 'mw-content-text' }, h('p', {}, longBody)) },
+      { sel: '.docx-editor', el: () => h('div', { className: 'docx-editor' }, h('p', {}, longBody)) },
+      { sel: '.page-block-children', el: () => h('div', { className: 'page-block-children' }, h('p', {}, longBody)) }
+    ];
+
+    for (const tc of rootCases) {
+      setupMockDom();
+      const doc = global.document;
+      const decoy = h('div', { className: 'site-banner' }, h('p', {}, '站外横幅文本不应被提取。'));
+      const sidebar = h('aside', { className: 'sidebar' }, h('p', {}, '侧边栏干扰文本不应被提取。'));
+      const readerHost = h('div', { id: 'chrome-reader-host' }, h('p', {}, '朗读器浮窗自身文本不应被提取。'));
+      const container = tc.el();
+      let innerTextReads = 0;
+      Object.defineProperty(container, 'innerText', {
+        get() {
+          innerTextReads += 1;
+          return this.textContent;
+        }
+      });
+
+      doc.body.appendChild(decoy);
+      doc.body.appendChild(sidebar);
+      doc.body.appendChild(readerHost);
+      doc.body.appendChild(container);
+      doc.querySelector = (sel) => (sel === tc.sel ? container : null);
+
+      const res = extractor.extractFullPageText({});
+      assert.ok(res, `Expected extractFullPageText to match ${tc.sel}`);
+      assert.ok(res.text.includes('长正文内容'), `Expected body text for ${tc.sel}`);
+      assert.ok(!res.text.includes('站外横幅文本'), `Should select ${tc.sel} root instead of falling back to body`);
+      assert.ok(!res.text.includes('侧边栏干扰文本'), `Should skip sidebar for ${tc.sel}`);
+      assert.ok(!res.text.includes('朗读器浮窗自身文本'), `Should exclude #chrome-reader-host for ${tc.sel}`);
+      assert.equal(innerTextReads, 0, `Should NOT read el.innerText (avoids layout reflow) for ${tc.sel}`);
+    }
+
+    // Candidate inside #chrome-reader-host must be ignored during root selection
+    setupMockDom();
+    const docHost = global.document;
+    const hostArticle = h('article', {}, h('p', {}, longBody));
+    const hostWrapper = h('div', { id: 'chrome-reader-host' }, hostArticle);
+    const realBody = h('p', {}, '真正的页面正文内容。');
+    docHost.body.appendChild(hostWrapper);
+    docHost.body.appendChild(realBody);
+    docHost.querySelector = (sel) => (sel === 'article' ? hostArticle : null);
+    const hostExcludedRes = extractor.extractFullPageText({});
+    assert.ok(hostExcludedRes);
+    assert.ok(hostExcludedRes.text.includes('真正的页面正文内容'));
+    assert.ok(!hostExcludedRes.text.includes('长正文内容'));
+
+    // Fallback to document.body still excludes #chrome-reader-host
+    setupMockDom();
+    const doc = global.document;
+    doc.querySelector = () => null;
+    doc.body.appendChild(h('div', { id: 'chrome-reader-host' }, h('p', {}, '浮窗面板隐藏文本。')));
+    doc.body.appendChild(h('p', {}, longBody));
+    const fallbackRes = extractor.extractFullPageText({});
+    assert.ok(fallbackRes);
+    assert.ok(fallbackRes.text.includes('长正文内容'));
+    assert.ok(!fallbackRes.text.includes('浮窗面板隐藏文本'));
+  });
+
+  it('P2-4: TreeWalker prunes NON_BODY_CHROME_SELECTORS and #chrome-reader-host subtrees via FILTER_REJECT without walking ancestors per TextNode', () => {
+    const doc = global.document;
+    const navInnerSpan = h('span', {}, '导航内部文字1');
+    const navInnerP = h('p', {}, navInnerSpan, new MockTextNode('导航内部文字2'));
+    const nav = h('nav', {}, navInnerP);
+
+    const hostInnerP = h('p', {}, '浮窗内部文字');
+    const host = h('div', { id: 'chrome-reader-host' }, hostInnerP);
+
+    const anchorText = new MockTextNode('锚点句。');
+    const bodyP = h('p', {});
+    for (let i = 0; i < 8; i++) {
+      bodyP.appendChild(new MockTextNode(`正文句子${i}。`));
+    }
+    const article = h('article', {}, h('p', {}, anchorText), nav, host, bodyP);
+    doc.body.appendChild(article);
+    doc.querySelector = (sel) => (sel === 'article' ? article : null);
+
+    let navInnerMatchesCalls = 0;
+    const origNavInnerMatches = navInnerP.matches.bind(navInnerP);
+    navInnerP.matches = (sel) => {
+      navInnerMatchesCalls += 1;
+      return origNavInnerMatches(sel);
+    };
+
+    let hostInnerMatchesCalls = 0;
+    const origHostInnerMatches = hostInnerP.matches.bind(hostInnerP);
+    hostInnerP.matches = (sel) => {
+      hostInnerMatchesCalls += 1;
+      return origHostInnerMatches(sel);
+    };
+
+    let bodyPChromeMatchesCalls = 0;
+    const origBodyPMatches = bodyP.matches.bind(bodyP);
+    bodyP.matches = (sel) => {
+      if (sel.includes('nav') && sel.includes('aside')) {
+        bodyPChromeMatchesCalls += 1;
+      }
+      return origBodyPMatches(sel);
+    };
+
+    // 1. Test extractFullPageText subtree pruning
+    const fullRes = extractor.extractFullPageText({});
+    assert.ok(fullRes);
+    assert.ok(fullRes.text.includes('正文句子0。'));
+    assert.ok(!fullRes.text.includes('导航内部文字'));
+    assert.ok(!fullRes.text.includes('浮窗内部文字'));
+    assert.equal(navInnerMatchesCalls, 0, 'Nav subtree should be pruned via FILTER_REJECT without visiting inner elements');
+    assert.equal(hostInnerMatchesCalls, 0, '#chrome-reader-host subtree should be pruned via FILTER_REJECT');
+    // bodyP has 8 text nodes; with TreeWalker pruning, NON_BODY_CHROME_SELECTORS is checked ONCE on bodyP, not 8 times!
+    assert.equal(
+      bodyPChromeMatchesCalls,
+      1,
+      `Expected NON_BODY_CHROME_SELECTORS check once on bodyP (not per text node), got ${bodyPChromeMatchesCalls}`
+    );
+
+    // 2. Test extractAfterPosition subtree pruning
+    navInnerMatchesCalls = 0;
+    hostInnerMatchesCalls = 0;
+    bodyPChromeMatchesCalls = 0;
+    const afterRes = extractor.extractAfterPosition(anchorText, anchorText.nodeValue.length, {}, 0);
+    assert.ok(afterRes);
+    assert.ok(afterRes.sentences.some((s) => s.text.includes('正文句子0。')));
+    assert.ok(!afterRes.sentences.some((s) => s.text.includes('导航内部文字')));
+    assert.ok(!afterRes.sentences.some((s) => s.text.includes('浮窗内部文字')));
+    assert.equal(navInnerMatchesCalls, 0, 'extractAfterPosition should prune nav subtree via FILTER_REJECT');
+    assert.equal(hostInnerMatchesCalls, 0, 'extractAfterPosition should prune #chrome-reader-host subtree');
+    assert.equal(
+      bodyPChromeMatchesCalls,
+      1,
+      `Expected extractAfterPosition NON_BODY_CHROME_SELECTORS check once on bodyP, got ${bodyPChromeMatchesCalls}`
+    );
+
+    // 3. Graceful fallback when NodeFilter.FILTER_REJECT is unavailable (lightweight DOM mock)
+    globalThis.NodeFilter = { SHOW_TEXT: 4 };
+    const fallbackFull = extractor.extractFullPageText({});
+    assert.ok(fallbackFull);
+    assert.ok(fallbackFull.text.includes('正文句子0。'));
+    assert.ok(!fallbackFull.text.includes('导航内部文字'));
+    assert.ok(!fallbackFull.text.includes('浮窗内部文字'));
+
+    const fallbackAfter = extractor.extractAfterPosition(anchorText, anchorText.nodeValue.length, {}, 0);
+    assert.ok(fallbackAfter);
+    assert.ok(fallbackAfter.sentences.some((s) => s.text.includes('正文句子0。')));
+    assert.ok(!fallbackAfter.sentences.some((s) => s.text.includes('导航内部文字')));
+    assert.ok(!fallbackAfter.sentences.some((s) => s.text.includes('浮窗内部文字')));
+  });
 });

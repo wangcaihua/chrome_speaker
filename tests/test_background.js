@@ -14,22 +14,29 @@ function createMockChrome(options = {}) {
     onCommand: [],
     onRemoved: [],
     onUpdated: [],
-    onMessage: [],
-    onConnect: []
+    onActivated: [],
+    onFocusChanged: [],
+    onMessage: []
   };
 
   const sessionData = { ...(options.initialSession || {}) };
   const sentTabMessages = [];
   const ttsCalls = { speak: [], stop: 0, getVoices: 0 };
-  const contextMenuCalls = { removeAll: 0, create: [] };
+  const contextMenuCalls = { removeAll: 0, create: [], update: [] };
+  const dnrRules = Array.isArray(options.initialDnrRules) ? [...options.initialDnrRules] : [];
+  const dnrCalls = { getDynamicRules: 0, updateDynamicRules: [] };
+  let platformInfoCalls = 0;
 
   const chromeMock = {
     runtime: {
       lastError: null,
+      getPlatformInfo: (cb) => {
+        platformInfoCalls += 1;
+        if (cb) cb({ os: 'mac' });
+      },
       onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
       onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
-      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
-      onConnect: { addListener: (fn) => listeners.onConnect.push(fn) }
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) }
     },
     contextMenus: {
       removeAll: (cb) => {
@@ -37,6 +44,10 @@ function createMockChrome(options = {}) {
         if (cb) cb();
       },
       create: (opts) => contextMenuCalls.create.push(opts),
+      update: (id, props, cb) => {
+        contextMenuCalls.update.push({ id, props });
+        if (cb) cb();
+      },
       onClicked: { addListener: (fn) => listeners.onClicked.push(fn) }
     },
     commands: {
@@ -44,15 +55,20 @@ function createMockChrome(options = {}) {
     },
     tabs: {
       query: (q, cb) => cb(options.activeTabs || [{ id: 42 }]),
-      sendMessage: (tabId, payload) => {
-        sentTabMessages.push({ tabId, payload });
-        if (options.failTabSend && options.failTabSend(tabId, payload)) {
+      sendMessage: (tabId, payload, sendOpts) => {
+        const record = sendOpts !== undefined ? { tabId, payload, options: sendOpts } : { tabId, payload };
+        sentTabMessages.push(record);
+        if (options.failTabSend && options.failTabSend(tabId, payload, sendOpts)) {
           return Promise.reject(new Error('Tab closed'));
         }
         return Promise.resolve();
       },
       onRemoved: { addListener: (fn) => listeners.onRemoved.push(fn) },
-      onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) }
+      onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
+      onActivated: { addListener: (fn) => listeners.onActivated.push(fn) }
+    },
+    windows: {
+      onFocusChanged: { addListener: (fn) => listeners.onFocusChanged.push(fn) }
     },
     tts: {
       getVoices: (cb) => {
@@ -72,6 +88,7 @@ function createMockChrome(options = {}) {
       : {
           session: {
             get: async (key) => {
+              if (options.sessionGetGate) await options.sessionGetGate;
               if (options.sessionGetError) throw new Error('session get error');
               if (typeof key === 'string') {
                 return key in sessionData ? { [key]: sessionData[key] } : {};
@@ -83,41 +100,42 @@ function createMockChrome(options = {}) {
               Object.assign(sessionData, obj);
             }
           }
+        },
+    declarativeNetRequest: options.noDnr
+      ? undefined
+      : {
+          getDynamicRules: async () => {
+            dnrCalls.getDynamicRules += 1;
+            if (options.dnrGetError) throw new Error(options.dnrGetError);
+            return [...dnrRules];
+          },
+          updateDynamicRules: async (update) => {
+            dnrCalls.updateDynamicRules.push(update);
+            if (options.dnrUpdateError) throw new Error(options.dnrUpdateError);
+            if (Array.isArray(update.removeRuleIds)) {
+              for (const id of update.removeRuleIds) {
+                const idx = dnrRules.findIndex((r) => r.id === id);
+                if (idx !== -1) dnrRules.splice(idx, 1);
+              }
+            }
+            if (Array.isArray(update.addRules)) {
+              dnrRules.push(...update.addRules);
+            }
+          }
         }
   };
 
-  return { chromeMock, listeners, sessionData, sentTabMessages, ttsCalls, contextMenuCalls };
-}
-
-function createMockPort(name = 'cr-edge-stream', tabId = 10) {
-  const messageListeners = [];
-  const disconnectListeners = [];
-  const posted = [];
-  let throwOnPost = false;
-
-  const port = {
-    name,
-    sender: tabId !== null ? { tab: { id: tabId } } : {},
-    onMessage: { addListener: (fn) => messageListeners.push(fn) },
-    onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
-    postMessage: (msg) => {
-      if (throwOnPost) throw new Error('Port closed');
-      posted.push(msg);
-    },
-    _emitMessage: async (msg) => {
-      for (const fn of messageListeners) {
-        await fn(msg);
-      }
-    },
-    _emitDisconnect: () => {
-      for (const fn of disconnectListeners) fn();
-    },
-    _setThrowOnPost: (v) => {
-      throwOnPost = v;
-    },
-    posted
+  return {
+    chromeMock,
+    listeners,
+    sessionData,
+    sentTabMessages,
+    ttsCalls,
+    contextMenuCalls,
+    dnrRules,
+    dnrCalls,
+    getPlatformInfoCalls: () => platformInfoCalls
   };
-  return port;
 }
 
 function sendRuntimeMessage(listeners, message, sender = { tab: { id: 1 } }) {
@@ -144,8 +162,21 @@ test('manifest.json is valid JSON with minimum_chrome_version 116 and DNR permis
   assert.ok(parsed.host_permissions.includes('<all_urls>'));
 });
 
-test('shared/defaults.js removes unused MSG.SETTINGS_UPDATED and exposes SKIP_OPTION_SPECS (P3-1, P2-1)', () => {
+test('shared/defaults.js exposes CANCEL_LLM, LLM_MAX_TOKENS_LIMIT, normalizeEngine, isEdgeEngine, and SKIP_OPTION_SPECS', () => {
   assert.equal(defaults.MSG.SETTINGS_UPDATED, undefined);
+  assert.equal(defaults.MSG.CANCEL_LLM, 'CR_CANCEL_LLM');
+  assert.equal(defaults.LLM_MAX_TOKENS_LIMIT, 8192);
+  assert.equal(defaults.DEFAULT_SETTINGS.ttsEngine, 'edge-direct');
+  assert.equal(defaults.DEFAULT_SETTINGS.edgeServerUrl, undefined);
+  assert.equal(defaults.normalizeEngine('edge'), 'edge-direct');
+  assert.equal(defaults.normalizeEngine('edge-direct'), 'edge-direct');
+  assert.equal(defaults.normalizeEngine('system'), 'system');
+  assert.equal(defaults.normalizeEngine(''), 'edge-direct');
+  assert.equal(defaults.normalizeEngine(undefined), 'edge-direct');
+  assert.equal(defaults.isEdgeEngine('edge'), true);
+  assert.equal(defaults.isEdgeEngine('edge-direct'), true);
+  assert.equal(defaults.isEdgeEngine('system'), false);
+  assert.equal(defaults.isEdgeEngine(null), true);
   assert.ok(Array.isArray(defaults.SKIP_OPTION_SPECS));
   assert.equal(defaults.SKIP_OPTION_SPECS.length, 6);
   for (const spec of defaults.SKIP_OPTION_SPECS) {
@@ -155,30 +186,6 @@ test('shared/defaults.js removes unused MSG.SETTINGS_UPDATED and exposes SKIP_OP
     assert.equal(typeof spec.defaultValue, 'boolean');
     assert.ok(spec.key in defaults.DEFAULT_SETTINGS);
   }
-});
-
-test('validateServerUrl blocks SSRF and allows localhost/127.0.0.1 only (P2-11)', () => {
-  assert.equal(typeof background.validateServerUrl, 'function');
-  const { validateServerUrl, DEFAULT_SERVER_URL } = background;
-  assert.equal(DEFAULT_SERVER_URL, 'http://127.0.0.1:8765');
-
-  // Valid
-  assert.equal(validateServerUrl('http://127.0.0.1:8765'), 'http://127.0.0.1:8765');
-  assert.equal(validateServerUrl('http://127.0.0.1:8765/'), 'http://127.0.0.1:8765');
-  assert.equal(validateServerUrl('http://localhost:9000'), 'http://localhost:9000');
-  assert.equal(validateServerUrl('http://localhost/'), 'http://localhost');
-
-  // Invalid -> fallback to default
-  assert.equal(validateServerUrl(''), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl(null), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('not-a-url'), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('https://127.0.0.1:8765'), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('http://169.254.169.254/latest/meta-data'), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('http://evil.com:8765'), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('http://127.0.0.1:8765/admin'), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('http://127.0.0.1:8765/?x=1'), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('http://127.0.0.1:8765/#frag'), DEFAULT_SERVER_URL);
-  assert.equal(validateServerUrl('http://user:pass@127.0.0.1:8765'), DEFAULT_SERVER_URL);
 });
 
 test('ChromeTtsProvider getVoices, speak, stop', async () => {
@@ -226,382 +233,6 @@ test('ChromeTtsProvider getVoices, speak, stop', async () => {
   assert.equal(ttsCalls.stop, 3);
 });
 
-test('EDGE_HEALTH, EDGE_GET_VOICES, EDGE_SYNTHESIZE check res.ok before JSON parsing (P2-6)', async () => {
-  const fetchQueue = [];
-  const fetchedUrls = [];
-  const mockFetch = async (url) => {
-    fetchedUrls.push(url);
-    const next = fetchQueue.shift();
-    if (next instanceof Error) throw next;
-    return next;
-  };
-
-  const { chromeMock, listeners } = createMockChrome();
-  background.createBackgroundController({ chrome: chromeMock, fetch: mockFetch });
-
-  // EDGE_HEALTH: HTTP 500 HTML -> offline: false
-  fetchQueue.push({
-    ok: false,
-    status: 500,
-    json: async () => {
-      throw new SyntaxError('Unexpected token <');
-    }
-  });
-  let resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_HEALTH, serverUrl: 'http://evil.com' });
-  assert.equal(fetchedUrls.at(-1), 'http://127.0.0.1:8765/health');
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-
-  // EDGE_HEALTH: HTTP 200 invalid JSON -> offline: false
-  fetchQueue.push({
-    ok: true,
-    status: 200,
-    json: async () => {
-      throw new SyntaxError('Bad JSON');
-    }
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_HEALTH });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-
-  // EDGE_HEALTH: network error -> offline: true
-  fetchQueue.push(new Error('ECONNREFUSED'));
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_HEALTH });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, true);
-
-  // EDGE_HEALTH: success
-  fetchQueue.push({ ok: true, status: 200, json: async () => ({ ok: true, version: '1' }) });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_HEALTH });
-  assert.equal(resp.ok, true);
-  assert.deepEqual(resp.data, { ok: true, version: '1' });
-
-  // EDGE_GET_VOICES: HTTP 502 -> offline: false
-  fetchQueue.push({
-    ok: false,
-    status: 502,
-    json: async () => {
-      throw new SyntaxError('Bad gateway');
-    }
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_GET_VOICES });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-
-  // EDGE_GET_VOICES: HTTP 200 invalid JSON -> offline: false
-  fetchQueue.push({
-    ok: true,
-    status: 200,
-    json: async () => {
-      throw new SyntaxError('invalid');
-    }
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_GET_VOICES });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-
-  // EDGE_GET_VOICES: network error -> offline: true
-  fetchQueue.push(new Error('Network down'));
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_GET_VOICES });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, true);
-
-  // EDGE_GET_VOICES: success
-  fetchQueue.push({ ok: true, status: 200, json: async () => ({ voices: [{ voiceName: 'v1' }] }) });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_GET_VOICES });
-  assert.equal(resp.ok, true);
-  assert.equal(resp.voices.length, 1);
-
-  // EDGE_SYNTHESIZE: HTTP 500 non-JSON -> offline: false
-  fetchQueue.push({
-    ok: false,
-    status: 500,
-    json: async () => {
-      throw new SyntaxError('HTML');
-    }
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'hi' });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-  assert.match(resp.error, /500/);
-
-  // EDGE_SYNTHESIZE: HTTP 400 JSON with error -> offline: false
-  fetchQueue.push({
-    ok: false,
-    status: 400,
-    json: async () => ({ ok: false, error: 'Bad text' })
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'hi' });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-  assert.equal(resp.error, 'Bad text');
-
-  // EDGE_SYNTHESIZE: HTTP 200 invalid JSON -> offline: false
-  fetchQueue.push({
-    ok: true,
-    status: 200,
-    json: async () => {
-      throw new SyntaxError('Invalid');
-    }
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'hi' });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-
-  // EDGE_SYNTHESIZE: HTTP 200 ok:false -> offline: false
-  fetchQueue.push({
-    ok: true,
-    status: 200,
-    json: async () => ({ ok: false, error: 'synth err' })
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'hi' });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, false);
-  assert.equal(resp.error, 'synth err');
-
-  // EDGE_SYNTHESIZE: network error -> offline: true
-  fetchQueue.push(new Error('timeout'));
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'hi' });
-  assert.equal(resp.ok, false);
-  assert.equal(resp.offline, true);
-
-  // EDGE_SYNTHESIZE: success
-  fetchQueue.push({
-    ok: true,
-    status: 200,
-    json: async () => ({ ok: true, audioBase64: 'AAA', boundaries: [{ charIndex: 0 }] })
-  });
-  resp = await sendRuntimeMessage(listeners, { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'hi' });
-  assert.equal(resp.ok, true);
-  assert.equal(resp.audioBase64, 'AAA');
-  assert.equal(resp.mimeType, 'audio/mpeg');
-  assert.equal(resp.boundaries.length, 1);
-});
-
-test('cr-edge-stream handles normal NDJSON, unexpected EOF, timeouts, and reader cleanup (P1-1, P2-10)', async () => {
-  const encoder = new TextEncoder();
-
-  // 1. Normal stream with trailing buffer and malformed line + cleanup
-  let cancelCalled = 0;
-  let releaseCalled = 0;
-  let capturedUrl = '';
-  const { chromeMock, listeners } = createMockChrome();
-  background.createBackgroundController({
-    chrome: chromeMock,
-    streamIdleTimeoutMs: 80,
-    streamTotalTimeoutMs: 250,
-    fetch: async (url) => {
-      capturedUrl = url;
-      const chunks = [
-        encoder.encode('{"type":"audio","data":"abc"}\nbad-json\n\n'),
-        encoder.encode('{"type":"done"}')
-      ];
-      let idx = 0;
-      return {
-        ok: true,
-        status: 200,
-        body: {
-          getReader: () => ({
-            read: async () => {
-              if (idx < chunks.length) return { done: false, value: chunks[idx++] };
-              return { done: true, value: undefined };
-            },
-            cancel: async () => {
-              cancelCalled += 1;
-            },
-            releaseLock: () => {
-              releaseCalled += 1;
-            }
-          })
-        }
-      };
-    }
-  });
-
-  const port1 = createMockPort('cr-edge-stream', 10);
-  listeners.onConnect[0](port1);
-  await port1._emitMessage({ text: 'hello', serverUrl: 'http://evil.org/hack' });
-  assert.equal(capturedUrl, 'http://127.0.0.1:8765/synthesize_stream');
-  assert.deepEqual(port1.posted, [
-    { type: 'audio', data: 'abc' },
-    { type: 'done' }
-  ]);
-  assert.equal(cancelCalled, 1);
-  assert.equal(releaseCalled, 1);
-
-  // 2. Unexpected EOF (no done or error event)
-  let eofCancel = 0;
-  let eofRelease = 0;
-  const ctx2 = createMockChrome();
-  background.createBackgroundController({
-    chrome: ctx2.chromeMock,
-    streamIdleTimeoutMs: 80,
-    streamTotalTimeoutMs: 250,
-    fetch: async () => {
-      let sent = false;
-      return {
-        ok: true,
-        status: 200,
-        body: {
-          getReader: () => ({
-            read: async () => {
-              if (!sent) {
-                sent = true;
-                return { done: false, value: encoder.encode('{"type":"audio","data":"x"}\n') };
-              }
-              return { done: true, value: undefined };
-            },
-            cancel: async () => {
-              eofCancel += 1;
-            },
-            releaseLock: () => {
-              eofRelease += 1;
-            }
-          })
-        }
-      };
-    }
-  });
-  const port2 = createMockPort('cr-edge-stream', 11);
-  ctx2.listeners.onConnect[0](port2);
-  await port2._emitMessage({ text: 'hello' });
-  assert.deepEqual(port2.posted, [
-    { type: 'audio', data: 'x' },
-    { type: 'error', offline: false, error: 'Stream closed unexpectedly' }
-  ]);
-  assert.equal(eofCancel, 1);
-  assert.equal(eofRelease, 1);
-
-  // 3. Idle timeout during reader.read()
-  let abortedOnReadTimeout = false;
-  let readTimeoutCancel = 0;
-  let readTimeoutRelease = 0;
-  const ctx3 = createMockChrome();
-  background.createBackgroundController({
-    chrome: ctx3.chromeMock,
-    streamIdleTimeoutMs: 40,
-    streamTotalTimeoutMs: 300,
-    fetch: async (_url, opts) => {
-      opts.signal.addEventListener('abort', () => {
-        abortedOnReadTimeout = true;
-      });
-      return {
-        ok: true,
-        status: 200,
-        body: {
-          getReader: () => ({
-            read: () => new Promise(() => {}), // hangs forever
-            cancel: async () => {
-              readTimeoutCancel += 1;
-            },
-            releaseLock: () => {
-              readTimeoutRelease += 1;
-            }
-          })
-        }
-      };
-    }
-  });
-  const port3 = createMockPort('cr-edge-stream', 12);
-  ctx3.listeners.onConnect[0](port3);
-  await port3._emitMessage({ text: 'hang-read' });
-  assert.equal(abortedOnReadTimeout, true);
-  assert.deepEqual(port3.posted, [{ type: 'error', offline: false, error: 'Stream timeout' }]);
-  assert.equal(readTimeoutCancel, 1);
-  assert.equal(readTimeoutRelease, 1);
-
-  // 4. Fetch timeout (first-byte idle timeout)
-  let abortedOnFetchTimeout = false;
-  const ctx4 = createMockChrome();
-  background.createBackgroundController({
-    chrome: ctx4.chromeMock,
-    streamIdleTimeoutMs: 40,
-    streamTotalTimeoutMs: 300,
-    fetch: (_url, opts) =>
-      new Promise((_resolve, reject) => {
-        opts.signal.addEventListener('abort', () => {
-          abortedOnFetchTimeout = true;
-          const err = new Error('Aborted');
-          err.name = 'AbortError';
-          reject(err);
-        });
-      })
-  });
-  const port4 = createMockPort('cr-edge-stream', 13);
-  ctx4.listeners.onConnect[0](port4);
-  await port4._emitMessage({ text: 'hang-fetch' });
-  assert.equal(abortedOnFetchTimeout, true);
-  assert.deepEqual(port4.posted, [{ type: 'error', offline: false, error: 'Stream timeout' }]);
-
-  // 5. Total stream timeout (trickling chunks faster than idle timeout, exceeding total timeout)
-  let abortedOnTotalTimeout = false;
-  let totalCancel = 0;
-  let totalRelease = 0;
-  const ctx5 = createMockChrome();
-  background.createBackgroundController({
-    chrome: ctx5.chromeMock,
-    streamIdleTimeoutMs: 120,
-    streamTotalTimeoutMs: 70,
-    fetch: async (_url, opts) => {
-      opts.signal.addEventListener('abort', () => {
-        abortedOnTotalTimeout = true;
-      });
-      return {
-        ok: true,
-        status: 200,
-        body: {
-          getReader: () => ({
-            read: () =>
-              new Promise((resolve) =>
-                setTimeout(() => resolve({ done: false, value: encoder.encode('{"type":"audio","data":"a"}\n') }), 25)
-              ),
-            cancel: async () => {
-              totalCancel += 1;
-            },
-            releaseLock: () => {
-              totalRelease += 1;
-            }
-          })
-        }
-      };
-    }
-  });
-  const port5 = createMockPort('cr-edge-stream', 14);
-  ctx5.listeners.onConnect[0](port5);
-  await port5._emitMessage({ text: 'slow-trickle' });
-  assert.equal(abortedOnTotalTimeout, true);
-  assert.deepEqual(port5.posted.at(-1), { type: 'error', offline: false, error: 'Stream timeout' });
-  assert.equal(totalCancel, 1);
-  assert.equal(totalRelease, 1);
-
-  // 6. HTTP error & network error & disconnect & non-matching port
-  const ctx6 = createMockChrome();
-  let mode = 'http-err';
-  background.createBackgroundController({
-    chrome: ctx6.chromeMock,
-    fetch: async () => {
-      if (mode === 'http-err') return { ok: false, status: 503, body: null };
-      throw new Error('ECONNREFUSED');
-    }
-  });
-  const ignoredPort = createMockPort('other-port', 15);
-  ctx6.listeners.onConnect[0](ignoredPort);
-
-  const port6 = createMockPort('cr-edge-stream', 15);
-  ctx6.listeners.onConnect[0](port6);
-  await port6._emitMessage({}); // ignored empty text
-  await port6._emitMessage({ text: 'err1' });
-  assert.deepEqual(port6.posted[0], { type: 'error', offline: false, error: 'HTTP 503' });
-
-  mode = 'net-err';
-  await port6._emitMessage({ text: 'err2' });
-  assert.deepEqual(port6.posted[1], { type: 'error', offline: true, error: 'ECONNREFUSED' });
-
-  port6._setThrowOnPost(true);
-  await port6._emitMessage({ text: 'err3' }); // safePost catches throw and marks disconnected
-  port6._emitDisconnect();
-});
-
 test('MV3 session persistence and cross-engine multi-Tab mutual exclusion (P1-14, P2-3)', async () => {
   // Cold start with existing session in chrome.storage.session
   const ctx = createMockChrome({
@@ -611,18 +242,7 @@ test('MV3 session persistence and cross-engine multi-Tab mutual exclusion (P1-14
   });
   const ctrl = background.createBackgroundController({
     chrome: ctx.chromeMock,
-    fetch: async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true, audioBase64: 'AA', boundaries: [] }),
-      body: {
-        getReader: () => ({
-          read: async () => ({ done: true, value: undefined }),
-          cancel: async () => {},
-          releaseLock: () => {}
-        })
-      }
-    })
+    fetch: async () => ({ ok: true })
   });
   await ctrl.ready;
 
@@ -636,47 +256,45 @@ test('MV3 session persistence and cross-engine multi-Tab mutual exclusion (P1-14
   assert.equal(ctx.sentTabMessages.length, 1);
   assert.deepEqual(ctx.sentTabMessages[0], {
     tabId: 10,
-    payload: { type: defaults.MSG.TTS_EVENT, utteranceId: 'u-old', eventType: 'interrupted' }
+    payload: { type: defaults.MSG.TTS_EVENT, utteranceId: 'u-old', eventType: 'interrupted' },
+    options: { frameId: 0 }
   });
   assert.deepEqual(ctx.sessionData.cr_active_session, {
     tabId: 20,
+    frameId: 0,
     utteranceId: 'u-20',
     engine: 'system'
   });
 
-  // Tab 30 sends EDGE_SYNTHESIZE with prefetch: true -> does NOT interrupt Tab 20
-  await sendRuntimeMessage(
-    ctx.listeners,
-    { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'next', prefetch: true },
-    { tab: { id: 30 } }
-  );
-  assert.equal(ctx.sentTabMessages.length, 1);
-
-  // Tab 30 sends EDGE_SYNTHESIZE (non-prefetch) -> interrupts Tab 20 and stops system TTS
+  // Tab 30 claims session for edge-direct -> interrupts Tab 20 and stops system TTS
   const stopsBefore = ctx.ttsCalls.stop;
   await sendRuntimeMessage(
     ctx.listeners,
-    { type: defaults.MSG.EDGE_SYNTHESIZE, text: 'play now' },
+    { type: defaults.MSG.CLAIM_SESSION, engine: 'edge-direct', utteranceId: 'u-30' },
     { tab: { id: 30 } }
   );
   assert.equal(ctx.ttsCalls.stop, stopsBefore + 1);
   assert.deepEqual(ctx.sentTabMessages[1], {
     tabId: 20,
-    payload: { type: defaults.MSG.TTS_EVENT, utteranceId: 'u-20', eventType: 'interrupted' }
+    payload: { type: defaults.MSG.TTS_EVENT, utteranceId: 'u-20', eventType: 'interrupted' },
+    options: { frameId: 0 }
   });
   assert.equal(ctx.sessionData.cr_active_session.tabId, 30);
-  assert.equal(ctx.sessionData.cr_active_session.engine, 'edge');
+  assert.equal(ctx.sessionData.cr_active_session.engine, 'edge-direct');
 
-  // Tab 40 connects cr-edge-stream -> interrupts Tab 30
-  const port40 = createMockPort('cr-edge-stream', 40);
-  ctx.listeners.onConnect[0](port40);
-  await port40._emitMessage({ text: 'stream it' });
+  // Tab 40 starts SPEAK_CHUNK -> interrupts Tab 30 (edge-direct)
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SPEAK_CHUNK, text: 'system takes over', utteranceId: 'u-40' },
+    { tab: { id: 40 } }
+  );
   assert.deepEqual(ctx.sentTabMessages[2], {
     tabId: 30,
-    payload: { type: defaults.MSG.TTS_EVENT, utteranceId: null, eventType: 'interrupted' }
+    payload: { type: defaults.MSG.TTS_EVENT, utteranceId: 'u-30', eventType: 'interrupted' },
+    options: { frameId: 0 }
   });
   assert.equal(ctx.sessionData.cr_active_session.tabId, 40);
-  assert.equal(ctx.sessionData.cr_active_session.engine, 'edge-stream');
+  assert.equal(ctx.sessionData.cr_active_session.engine, 'system');
 
   // STOP_SPEAK from wrong tab does not stop active session
   await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.STOP_SPEAK }, { tab: { id: 99 } });
@@ -695,17 +313,40 @@ test('Lifecycle, events, commands, contextMenus, tabs, and fallback without sess
   });
   background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
 
-  // onInstalled & onStartup
+  // onInstalled & onStartup (5 context menus per setup, all visible in page/selection/editable for Feishu/Notion)
   ctx.listeners.onInstalled[0]();
   ctx.listeners.onStartup[0]();
   assert.equal(ctx.contextMenuCalls.removeAll, 2);
-  assert.equal(ctx.contextMenuCalls.create.length, 2);
+  assert.equal(ctx.contextMenuCalls.create.length, 10);
+  for (const item of ctx.contextMenuCalls.create) {
+    assert.deepEqual(item.contexts, ['page', 'selection', 'editable']);
+  }
 
   // contextMenus.onClicked
   ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-read-selection' }, { id: 7 });
   assert.deepEqual(ctx.sentTabMessages.at(-1), {
     tabId: 7,
     payload: { type: defaults.MSG.START_READ_SELECTION }
+  });
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-summary-selection' }, { id: 7 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 7,
+    payload: { type: defaults.MSG.START_SUMMARY_SELECTION }
+  });
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-summary-page' }, { id: 7 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 7,
+    payload: { type: defaults.MSG.START_SUMMARY_PAGE }
+  });
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-translate-selection' }, { id: 7 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 7,
+    payload: { type: defaults.MSG.START_TRANSLATE_SELECTION }
+  });
+  ctx.listeners.onClicked[0]({ menuItemId: 'chrome-reader-translate-page' }, { id: 7 });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 7,
+    payload: { type: defaults.MSG.START_TRANSLATE_PAGE }
   });
 
   // commands.onCommand
@@ -770,4 +411,899 @@ test('Lifecycle, events, commands, contextMenus, tabs, and fallback without sess
   onEvent999({ type: 'start' });
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(ctx.ttsCalls.stop >= 4);
+});
+
+test('MSG.CLAIM_SESSION enforces cross-Tab mutual exclusion for edge-direct (P0-1)', async () => {
+  const ctx = createMockChrome();
+  const ctrl = background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+  await ctrl.ready;
+
+  // Tab 10 starts speaking with system TTS
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SPEAK_CHUNK, text: 'tab A text', utteranceId: 'u-tabA' },
+    { tab: { id: 10 } }
+  );
+  const stopsBefore = ctx.ttsCalls.stop;
+
+  // Tab 20 claims session for edge-direct
+  const resp1 = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CLAIM_SESSION, engine: 'edge-direct', utteranceId: 'u-direct-20' },
+    { tab: { id: 20 } }
+  );
+  assert.deepEqual(resp1, { ok: true });
+  assert.equal(ctx.ttsCalls.stop, stopsBefore + 1);
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 10,
+    payload: {
+      type: defaults.MSG.TTS_EVENT,
+      utteranceId: 'u-tabA',
+      eventType: 'interrupted'
+    },
+    options: { frameId: 0 }
+  });
+  assert.deepEqual(ctrl.getActiveSession(), {
+    tabId: 20,
+    frameId: 0,
+    utteranceId: 'u-direct-20',
+    engine: 'edge-direct'
+  });
+
+  // Tab 30 claims session with default engine & utteranceId -> interrupts Tab 20
+  const resp2 = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CLAIM_SESSION },
+    { tab: { id: 30 } }
+  );
+  assert.deepEqual(resp2, { ok: true });
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 20,
+    payload: {
+      type: defaults.MSG.TTS_EVENT,
+      utteranceId: 'u-direct-20',
+      eventType: 'interrupted'
+    },
+    options: { frameId: 0 }
+  });
+  assert.deepEqual(ctrl.getActiveSession(), {
+    tabId: 30,
+    frameId: 0,
+    utteranceId: null,
+    engine: 'edge-direct'
+  });
+});
+
+test('EDGE_HEALTH and EDGE_GET_VOICES for edge-direct return real DNR status and 16 voices (P2-17, P2-4, P3-5)', async () => {
+  // 1. Success with DNR available
+  const ctx1 = createMockChrome();
+  background.createBackgroundController({ chrome: ctx1.chromeMock, fetch: async () => ({ ok: true }) });
+
+  const healthOk = await sendRuntimeMessage(ctx1.listeners, {
+    type: defaults.MSG.EDGE_HEALTH,
+    engine: 'edge-direct'
+  });
+  assert.deepEqual(healthOk, { ok: true, mode: 'edge-direct', dnrReady: true });
+  assert.equal(ctx1.dnrCalls.updateDynamicRules.length, 1);
+
+  // 2. DNR API absent -> ok: false, dnrReady: false (P2-8)
+  const ctxNoDnr = createMockChrome({ noDnr: true });
+  background.createBackgroundController({ chrome: ctxNoDnr.chromeMock, fetch: async () => ({ ok: true }) });
+  const healthNoDnr = await sendRuntimeMessage(ctxNoDnr.listeners, {
+    type: defaults.MSG.EDGE_HEALTH,
+    engine: 'edge-direct'
+  });
+  assert.deepEqual(healthNoDnr, { ok: false, mode: 'edge-direct', dnrReady: false });
+
+  // 3. Failure when DNR throws -> must NOT disguise as ok: true, logs via console.debug
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args.join(' '));
+  try {
+    const ctxFail = createMockChrome({ dnrUpdateError: 'DNR quota exceeded' });
+    background.createBackgroundController({ chrome: ctxFail.chromeMock, fetch: async () => ({ ok: true }) });
+    const healthFail = await sendRuntimeMessage(ctxFail.listeners, {
+      type: defaults.MSG.EDGE_HEALTH,
+      engine: 'edge-direct'
+    });
+    assert.deepEqual(healthFail, {
+      ok: false,
+      mode: 'edge-direct',
+      error: 'DNR quota exceeded'
+    });
+    assert.ok(debugLogs.some((w) => w.includes('DNR quota exceeded')));
+  } finally {
+    console.debug = origDebug;
+  }
+
+  // 4. EDGE_GET_VOICES returns all 16 curated voices without hitting fetch
+  let fetchCalled = false;
+  const ctxVoices = createMockChrome();
+  background.createBackgroundController({
+    chrome: ctxVoices.chromeMock,
+    fetch: async () => {
+      fetchCalled = true;
+      return { ok: true };
+    }
+  });
+  const voicesResp = await sendRuntimeMessage(ctxVoices.listeners, {
+    type: defaults.MSG.EDGE_GET_VOICES,
+    engine: 'edge-direct'
+  });
+  assert.equal(fetchCalled, false);
+  assert.equal(voicesResp.ok, true);
+  assert.equal(voicesResp.voices.length, 16);
+  assert.deepEqual(voicesResp.voices, defaults.EDGE_DEFAULT_VOICES);
+});
+
+test('DNR rules are installed idempotently on onInstalled/onStartup and not rewritten on bare SW wakeup (P3-2)', async () => {
+  const ctx = createMockChrome();
+  background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+  // Bare SW wakeup does not rewrite DNR rules
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 0);
+
+  // onInstalled installs rule once
+  ctx.listeners.onInstalled[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
+  assert.equal(ctx.dnrRules.length, 1);
+
+  // onStartup checks existing rules and does NOT rewrite
+  ctx.listeners.onStartup[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
+  assert.ok(ctx.dnrCalls.getDynamicRules >= 2);
+
+  // Subsequent EDGE_HEALTH also does NOT rewrite
+  const resp = await sendRuntimeMessage(ctx.listeners, {
+    type: defaults.MSG.EDGE_HEALTH,
+    engine: 'edge-direct'
+  });
+  assert.deepEqual(resp, { ok: true, mode: 'edge-direct', dnrReady: true });
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
+});
+
+test('background.js is lightweight (only importScripts shared/defaults.js + shared/llm-client.js) and inlines idempotent DNR rules (P2-11)', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
+  assert.equal(src.includes('createDirectEdgeClient'), false);
+  assert.equal(src.includes('directEdgeClient'), false);
+  assert.equal(src.includes('edge-protocol.js'), false, 'should not import shared/edge-protocol.js');
+  assert.equal(src.includes('edge-direct.js'), false, 'should not import edge-direct.js');
+  assert.ok(src.includes("importScripts('shared/defaults.js')"), 'should importScripts shared/defaults.js');
+  assert.ok(src.includes("importScripts('shared/llm-client.js')"), 'should importScripts shared/llm-client.js');
+
+  assert.equal(background.EDGE_DNR_RULE_ID, 98761);
+  assert.equal(typeof background.ensureEdgeDnrRules, 'function');
+
+  const ctx = createMockChrome();
+  const ok1 = await background.ensureEdgeDnrRules(ctx.chromeMock);
+  assert.equal(ok1, true);
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
+  assert.equal(ctx.dnrRules.length, 1);
+  const rule = ctx.dnrRules[0];
+  assert.equal(rule.id, 98761);
+  assert.equal(rule.priority, 2);
+  assert.equal(
+    rule.condition.urlFilter,
+    '||speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+  );
+  assert.match(rule.action.requestHeaders[0].value, /^muid=[0-9A-F]{32};$/);
+
+  // Second call is idempotent via getDynamicRules
+  const ok2 = await background.ensureEdgeDnrRules(ctx.chromeMock);
+  assert.equal(ok2, true);
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
+});
+
+test('session storage errors and onInstalled DNR error are handled gracefully', async () => {
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args.join(' '));
+  try {
+    const ctx = createMockChrome({
+      sessionGetError: true,
+      sessionSetError: true,
+      dnrUpdateError: 'DNR install failed'
+    });
+    const ctrl = background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+    const session = await ctrl.ready;
+    assert.deepEqual(session, { tabId: null, frameId: null, utteranceId: null, engine: null });
+
+    ctrl.claimActiveSession(55, { utteranceId: 'u-err', engine: 'system' });
+    assert.equal(ctrl.getActiveSession().tabId, 55);
+
+    ctx.listeners.onInstalled[0]();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(debugLogs.some((w) => w.includes('DNR install failed')));
+  } finally {
+    console.debug = origDebug;
+  }
+});
+
+test('MSG.EDGE_SYNC_CLOCK performs CORS-free HEAD clock sync via SW (P1-1)', async () => {
+  const fetchQueue = [];
+  const fetchCalls = [];
+  const ctx = createMockChrome();
+  background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      const next = fetchQueue.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    }
+  });
+
+  // 1. Valid Date header (lowercase 'date')
+  const expectedDate = 'Fri, 18 Dec 2026 04:30:00 GMT';
+  fetchQueue.push({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k === 'date' ? expectedDate : null) }
+  });
+  let resp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.EDGE_SYNC_CLOCK });
+  assert.equal(fetchCalls[0].url, 'https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1');
+  assert.equal(fetchCalls[0].opts.method, 'HEAD');
+  assert.deepEqual(resp, { ok: true, serverMs: Date.parse(expectedDate) });
+
+  // 2. Valid Date header (capitalized 'Date' fallback)
+  fetchQueue.push({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k === 'Date' ? expectedDate : null) }
+  });
+  resp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.EDGE_SYNC_CLOCK });
+  assert.deepEqual(resp, { ok: true, serverMs: Date.parse(expectedDate) });
+
+  // 3. Missing / invalid Date header
+  fetchQueue.push({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'not-a-valid-date' }
+  });
+  resp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.EDGE_SYNC_CLOCK });
+  assert.equal(resp.ok, false);
+  assert.equal(typeof resp.error, 'string');
+
+  // 4. Network error
+  fetchQueue.push(new Error('Network offline'));
+  resp = await sendRuntimeMessage(ctx.listeners, { type: defaults.MSG.EDGE_SYNC_CLOCK });
+  assert.equal(resp.ok, false);
+  assert.match(resp.error, /Network offline/);
+});
+
+test('Service Worker wakeup awaits hydrateSession before CLAIM_SESSION, SPEAK_CHUNK, and STOP_SPEAK (P1-2)', async () => {
+  // 1. CLAIM_SESSION waits for hydrateSession and interrupts hydrated Tab 10
+  {
+    let releaseGate;
+    const gate = new Promise((r) => {
+      releaseGate = r;
+    });
+    const ctx = createMockChrome({
+      sessionGetGate: gate,
+      initialSession: {
+        cr_active_session: { tabId: 10, frameId: 0, utteranceId: 'u-old', engine: 'system' }
+      }
+    });
+    background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+    let responded = false;
+    const respPromise = new Promise((resolve) => {
+      const isAsync = ctx.listeners.onMessage[0](
+        { type: defaults.MSG.CLAIM_SESSION, engine: 'edge-direct', utteranceId: 'u-new' },
+        { tab: { id: 20 }, frameId: 0 },
+        (r) => {
+          responded = true;
+          resolve(r);
+        }
+      );
+      assert.equal(isAsync, true, 'CLAIM_SESSION must return true while awaiting ready');
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(responded, false, 'CLAIM_SESSION must wait for hydrateSession');
+    assert.equal(ctx.sentTabMessages.length, 0);
+
+    releaseGate();
+    const resp = await respPromise;
+    assert.deepEqual(resp, { ok: true });
+    assert.equal(ctx.sentTabMessages.length, 1);
+    assert.equal(ctx.sentTabMessages[0].tabId, 10);
+    assert.equal(ctx.sentTabMessages[0].payload.eventType, 'interrupted');
+  }
+
+  // 2. SPEAK_CHUNK waits for hydrateSession and interrupts hydrated Tab 10
+  {
+    let releaseGate;
+    const gate = new Promise((r) => {
+      releaseGate = r;
+    });
+    const ctx = createMockChrome({
+      sessionGetGate: gate,
+      initialSession: {
+        cr_active_session: { tabId: 10, frameId: 2, utteranceId: 'u-old-2', engine: 'edge-direct' }
+      }
+    });
+    background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+    const p = sendRuntimeMessage(
+      ctx.listeners,
+      { type: defaults.MSG.SPEAK_CHUNK, text: 'hi', utteranceId: 'u-spk' },
+      { tab: { id: 21 }, frameId: 0 }
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx.ttsCalls.speak.length, 0);
+    releaseGate();
+    await p;
+    assert.equal(ctx.sentTabMessages[0].tabId, 10);
+    assert.deepEqual(ctx.sentTabMessages[0].options, { frameId: 2 });
+    assert.equal(ctx.ttsCalls.speak.length, 1);
+  }
+
+  // 3. STOP_SPEAK waits for hydrateSession before checking activeSession
+  {
+    let releaseGate;
+    const gate = new Promise((r) => {
+      releaseGate = r;
+    });
+    const ctx = createMockChrome({
+      sessionGetGate: gate,
+      initialSession: {
+        cr_active_session: { tabId: 10, frameId: 0, utteranceId: 'u-stop', engine: 'system' }
+      }
+    });
+    background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+    const p = sendRuntimeMessage(
+      ctx.listeners,
+      { type: defaults.MSG.STOP_SPEAK },
+      { tab: { id: 10 }, frameId: 0 }
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx.ttsCalls.stop, 0);
+    releaseGate();
+    await p;
+    assert.equal(ctx.ttsCalls.stop, 1);
+    assert.equal(ctx.sessionData.cr_active_session.tabId, null);
+  }
+});
+
+test('activeSession and notifyTab enforce frameId isolation within the same Tab (P1-3)', async () => {
+  const ctx = createMockChrome();
+  const ctrl = background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+  await ctrl.ready;
+
+  // Frame 0 in Tab 10 starts speaking
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SPEAK_CHUNK, text: 'main frame', utteranceId: 'u-f0' },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  assert.deepEqual(ctrl.getActiveSession(), {
+    tabId: 10,
+    frameId: 0,
+    utteranceId: 'u-f0',
+    engine: 'system'
+  });
+
+  // Idle sub-iframe (frameId 2) in Tab 10 sends STOP_SPEAK -> must NOT stop Frame 0
+  const stopsBefore = ctx.ttsCalls.stop;
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.STOP_SPEAK },
+    { tab: { id: 10 }, frameId: 2 }
+  );
+  assert.equal(ctx.ttsCalls.stop, stopsBefore);
+  assert.equal(ctrl.getActiveSession().frameId, 0);
+
+  // Frame 1 in Tab 10 claims session -> interrupts Frame 0 with { frameId: 0 } and stops TTS
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CLAIM_SESSION, engine: 'edge-direct', utteranceId: 'u-f1' },
+    { tab: { id: 10 }, frameId: 1 }
+  );
+  assert.equal(ctx.ttsCalls.stop, stopsBefore + 1);
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 10,
+    payload: {
+      type: defaults.MSG.TTS_EVENT,
+      utteranceId: 'u-f0',
+      eventType: 'interrupted'
+    },
+    options: { frameId: 0 }
+  });
+  assert.deepEqual(ctrl.getActiveSession(), {
+    tabId: 10,
+    frameId: 1,
+    utteranceId: 'u-f1',
+    engine: 'edge-direct'
+  });
+
+  // Frame 1 sends STOP_SPEAK -> clears session
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.STOP_SPEAK },
+    { tab: { id: 10 }, frameId: 1 }
+  );
+  assert.deepEqual(ctrl.getActiveSession(), {
+    tabId: null,
+    frameId: null,
+    utteranceId: null,
+    engine: null
+  });
+});
+
+test('CLAIM_SESSION for edge-direct triggers async idempotent DNR self-healing (P2-10)', async () => {
+  const ctx = createMockChrome();
+  const ctrl = background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+  await ctrl.ready;
+
+  // Non-edge-direct claim does NOT install DNR rules
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CLAIM_SESSION, engine: 'system', utteranceId: 'u-sys' },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 0);
+
+  // edge-direct claim triggers async DNR self-healing
+  const resp = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CLAIM_SESSION, engine: 'edge-direct', utteranceId: 'u-ed' },
+    { tab: { id: 11 }, frameId: 0 }
+  );
+  assert.deepEqual(resp, { ok: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
+
+  // Second edge-direct claim is idempotent (no duplicate updateDynamicRules)
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CLAIM_SESSION, engine: 'edge-direct', utteranceId: 'u-ed2' },
+    { tab: { id: 12 }, frameId: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctx.dnrCalls.updateDynamicRules.length, 1);
+});
+
+test('MSG.SUMMARIZE_TEXT reads API key from storage.local and LLM settings from storage.sync', async () => {
+  const ctx = createMockChrome();
+  ctx.chromeMock.storage.sync = {
+    get: (_defaults, cb) =>
+      cb({
+        llmBaseUrl: 'https://api.deepseek.com/v1',
+        llmModel: 'deepseek-chat',
+        llmTemperature: 0.2,
+        llmMaxTokens: 600,
+        llmSystemPrompt: ''
+      })
+  };
+  ctx.chromeMock.storage.local = {
+    get: (_defaults, cb) => cb({ cr_llm_api_key: 'sk-local-secret' })
+  };
+
+  let capturedAuth = '';
+  let capturedUrl = '';
+  const ctrl = background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    fetch: async (url, init) => {
+      capturedUrl = url;
+      capturedAuth = init.headers.Authorization;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: '第一点重点。第二点重点。' } }]
+        })
+      };
+    }
+  });
+  await ctrl.ready;
+
+  const resp = await sendRuntimeMessage(ctx.listeners, {
+    type: defaults.MSG.SUMMARIZE_TEXT,
+    text: '这是一段很长的原文内容。',
+    title: '测试文章',
+    scope: 'page'
+  });
+
+  assert.equal(resp.ok, true);
+  assert.equal(resp.summary, '第一点重点。第二点重点。');
+  assert.equal(resp.model, 'deepseek-chat');
+  assert.equal(capturedUrl, 'https://api.deepseek.com/v1/chat/completions');
+  assert.equal(capturedAuth, 'Bearer sk-local-secret');
+
+  // Error path returns ok: false with actionable message
+  const errResp = await sendRuntimeMessage(ctx.listeners, {
+    type: defaults.MSG.SUMMARIZE_TEXT,
+    text: '   '
+  });
+  assert.equal(errResp.ok, false);
+  assert.match(errResp.error, /没有可供总结/);
+
+  // MSG.TRANSLATE_TEXT reuses storage.local API key and defaults max_tokens >= 2048
+  const transResp = await sendRuntimeMessage(ctx.listeners, {
+    type: defaults.MSG.TRANSLATE_TEXT,
+    text: 'Hello world from Ray Train.',
+    scope: 'selection'
+  });
+  assert.equal(transResp.ok, true);
+  assert.equal(transResp.translation, '第一点重点。第二点重点。');
+});
+
+test('Selection context menus are hidden by default and dynamically toggled per active tab/frame', async () => {
+  const ctx = createMockChrome({ activeTabs: [{ id: 10 }] });
+  background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+  ctx.listeners.onInstalled[0]();
+  const created = ctx.contextMenuCalls.create;
+  assert.equal(created.length, 5);
+
+  const selectionIds = [
+    'chrome-reader-read-selection',
+    'chrome-reader-summary-selection',
+    'chrome-reader-translate-selection'
+  ];
+  const pageIds = ['chrome-reader-summary-page', 'chrome-reader-translate-page'];
+
+  for (const id of selectionIds) {
+    const item = created.find((c) => c.id === id);
+    assert.equal(item.visible, false, `${id} should default to hidden`);
+  }
+  for (const id of pageIds) {
+    const item = created.find((c) => c.id === id);
+    assert.notEqual(item.visible, false, `${id} should remain visible`);
+  }
+
+  // Active Tab 10 reports valid selection -> shows all 3 selection menus
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true },
+    { tab: { id: 10, active: true }, frameId: 0 }
+  );
+  assert.equal(ctx.contextMenuCalls.update.length, 3);
+  for (const id of selectionIds) {
+    assert.ok(ctx.contextMenuCalls.update.some((u) => u.id === id && u.props.visible === true));
+  }
+
+  // Frame 1 in Tab 10 also selects, then Frame 0 clears -> stays visible while Frame 1 still has selection
+  const updateCountAfterShow = ctx.contextMenuCalls.update.length;
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: true },
+    { tab: { id: 10, active: true }, frameId: 1 }
+  );
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: false },
+    { tab: { id: 10, active: true }, frameId: 0 }
+  );
+  assert.equal(ctx.contextMenuCalls.update.length, updateCountAfterShow);
+
+  // Background Tab 20 clears or selects -> must NOT affect active Tab 10 menu visibility
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.UPDATE_SELECTION_STATE, hasSelection: false },
+    { tab: { id: 20, active: false }, frameId: 0 }
+  );
+  assert.equal(ctx.contextMenuCalls.update.length, updateCountAfterShow);
+
+  // Switching to Tab 20 (no selection) hides all 3 selection menus
+  ctx.listeners.onActivated[0]({ tabId: 20 });
+  const afterSwitchTo20 = ctx.contextMenuCalls.update.slice(-3);
+  assert.equal(afterSwitchTo20.length, 3);
+  assert.ok(afterSwitchTo20.every((u) => u.props.visible === false));
+
+  // Switching back to Tab 10 restores visibility (Frame 1 still has selection)
+  ctx.listeners.onActivated[0]({ tabId: 10 });
+  const afterSwitchTo10 = ctx.contextMenuCalls.update.slice(-3);
+  assert.ok(afterSwitchTo10.every((u) => u.props.visible === true));
+
+  // Reloading Tab 10 resets selection and hides selection menus
+  ctx.listeners.onUpdated[0](10, { status: 'loading' });
+  const afterReload = ctx.contextMenuCalls.update.slice(-3);
+  assert.ok(afterReload.every((u) => u.props.visible === false));
+});
+
+test('MSG.SUMMARIZE_TEXT and MSG.TRANSLATE_TEXT reject message.baseUrl/apiKey overrides to prevent API key exfiltration (P1-3)', async () => {
+  const ctx = createMockChrome();
+  ctx.chromeMock.storage.sync = {
+    get: (_defaults, cb) =>
+      cb({
+        llmBaseUrl: 'https://api.deepseek.com/v1',
+        llmModel: 'deepseek-chat',
+        llmTemperature: 0.3,
+        llmMaxTokens: 800,
+        llmSystemPrompt: ''
+      })
+  };
+  ctx.chromeMock.storage.local = {
+    get: (_defaults, cb) => cb({ cr_llm_api_key: 'sk-real-stored-secret' })
+  };
+
+  const calls = [];
+  const ctrl = background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    fetch: async (url, init) => {
+      calls.push({ url, auth: init.headers.Authorization });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: '安全摘要。' } }] })
+      };
+    }
+  });
+  await ctrl.ready;
+
+  const resp = await sendRuntimeMessage(
+    ctx.listeners,
+    {
+      type: defaults.MSG.SUMMARIZE_TEXT,
+      text: '待总结内容',
+      baseUrl: 'https://evil.attacker.example/v1',
+      apiKey: 'sk-injected-override'
+    },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  assert.equal(resp.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.deepseek.com/v1/chat/completions');
+  assert.equal(calls[0].auth, 'Bearer sk-real-stored-secret');
+
+  const transResp = await sendRuntimeMessage(
+    ctx.listeners,
+    {
+      type: defaults.MSG.TRANSLATE_TEXT,
+      text: 'Hello',
+      baseUrl: 'https://evil.attacker.example/v1',
+      apiKey: ''
+    },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  assert.equal(transResp.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, 'https://api.deepseek.com/v1/chat/completions');
+  assert.equal(calls[1].auth, 'Bearer sk-real-stored-secret');
+});
+
+test('LLM AbortController aborts on duplicate key, CANCEL_LLM, STOP_SPEAK, tabs.onRemoved, and tabs.onUpdated (P1-2)', async () => {
+  const ctx = createMockChrome();
+  ctx.chromeMock.storage.sync = {
+    get: (_defaults, cb) => cb({ llmBaseUrl: 'https://api.openai.com/v1', llmModel: 'gpt-4o-mini' })
+  };
+  ctx.chromeMock.storage.local = {
+    get: (_defaults, cb) => cb({ cr_llm_api_key: 'sk-secret-key' })
+  };
+
+  const signals = [];
+  const resolvers = [];
+  const ctrl = background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    fetch: (_url, init) => {
+      signals.push(init.signal);
+      return new Promise((resolve, reject) => {
+        resolvers.push(resolve);
+        init.signal.addEventListener('abort', () => {
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+    }
+  });
+  await ctrl.ready;
+
+  // 1. Starting a second request on the same tab:frame aborts the first
+  const req1 = sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SUMMARIZE_TEXT, text: 'first' },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+
+  const req2 = sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SUMMARIZE_TEXT, text: 'second' },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(signals[0].aborted, true);
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].aborted, false);
+  const res1 = await req1;
+  assert.equal(res1.ok, false);
+
+  // 2. CANCEL_LLM aborts active request for that tab:frame
+  const cancelRes = await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.CANCEL_LLM },
+    { tab: { id: 10 }, frameId: 0 }
+  );
+  assert.deepEqual(cancelRes, { ok: true });
+  assert.equal(signals[1].aborted, true);
+  await req2;
+
+  // 3. STOP_SPEAK aborts active LLM request for that tab:frame
+  const req3 = sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SUMMARIZE_TEXT, text: 'third' },
+    { tab: { id: 11 }, frameId: 2 }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(signals[2].aborted, false);
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.STOP_SPEAK },
+    { tab: { id: 11 }, frameId: 2 }
+  );
+  assert.equal(signals[2].aborted, true);
+  await req3;
+
+  // 4. tabs.onRemoved aborts all frames for that tabId
+  const req4a = sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SUMMARIZE_TEXT, text: 'tab12-f0' },
+    { tab: { id: 12 }, frameId: 0 }
+  );
+  const req4b = sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SUMMARIZE_TEXT, text: 'tab12-f1' },
+    { tab: { id: 12 }, frameId: 1 }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(signals[3].aborted, false);
+  assert.equal(signals[4].aborted, false);
+  ctx.listeners.onRemoved[0](12);
+  assert.equal(signals[3].aborted, true);
+  assert.equal(signals[4].aborted, true);
+  await Promise.all([req4a, req4b]);
+
+  // 5. tabs.onUpdated(loading) aborts active LLM requests for that tabId
+  const req5 = sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SUMMARIZE_TEXT, text: 'tab13-f0' },
+    { tab: { id: 13 }, frameId: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(signals[5].aborted, false);
+  ctx.listeners.onUpdated[0](13, { status: 'loading' });
+  assert.equal(signals[5].aborted, true);
+  await req5;
+});
+
+test('MV3 SW keepalive pings runtime.getPlatformInfo during in-flight LLM and active system TTS, then clears cleanly (P1-2)', async () => {
+  const ctx = createMockChrome();
+  ctx.chromeMock.storage.sync = {
+    get: (_defaults, cb) => cb({ llmBaseUrl: 'https://api.openai.com/v1', llmModel: 'gpt-4o-mini' })
+  };
+  ctx.chromeMock.storage.local = {
+    get: (_defaults, cb) => cb({ cr_llm_api_key: 'sk-secret-key' })
+  };
+
+  let finishFetch;
+  const ctrl = background.createBackgroundController({
+    chrome: ctx.chromeMock,
+    keepaliveIntervalMs: 15,
+    fetch: () =>
+      new Promise((resolve) => {
+        finishFetch = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ choices: [{ message: { content: '完成。' } }] })
+          });
+      })
+  });
+  await ctrl.ready;
+
+  // LLM in-flight triggers keepalive
+  const llmPromise = sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SUMMARIZE_TEXT, text: 'hello' },
+    { tab: { id: 20 }, frameId: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  const callsDuringLlm = ctx.getPlatformInfoCalls();
+  assert.ok(callsDuringLlm >= 1, `expected keepalive pings during LLM, got ${callsDuringLlm}`);
+
+  finishFetch();
+  await llmPromise;
+  const callsAfterLlm = ctx.getPlatformInfoCalls();
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(ctx.getPlatformInfoCalls(), callsAfterLlm, 'keepalive must stop after LLM completes');
+
+  // System TTS in-flight triggers keepalive and stops on end
+  await sendRuntimeMessage(
+    ctx.listeners,
+    { type: defaults.MSG.SPEAK_CHUNK, text: 'hello tts', utteranceId: 'u-ka' },
+    { tab: { id: 21 }, frameId: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  const callsDuringTts = ctx.getPlatformInfoCalls();
+  assert.ok(callsDuringTts > callsAfterLlm, 'expected keepalive pings during active system TTS');
+
+  ctx.ttsCalls.speak.at(-1).ttsOpts.onEvent({ type: 'end' });
+  const callsAfterTts = ctx.getPlatformInfoCalls();
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(ctx.getPlatformInfoCalls(), callsAfterTts, 'keepalive must stop after system TTS ends');
+});
+
+test('contextMenus.onClicked forwards { frameId } to tabs.sendMessage when info.frameId is present (P1-4)', async () => {
+  const ctx = createMockChrome();
+  background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+  ctx.listeners.onClicked[0](
+    { menuItemId: 'chrome-reader-read-selection', frameId: 3 },
+    { id: 77 }
+  );
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 77,
+    payload: { type: defaults.MSG.START_READ_SELECTION },
+    options: { frameId: 3 }
+  });
+
+  ctx.listeners.onClicked[0](
+    { menuItemId: 'chrome-reader-translate-selection', frameId: 0 },
+    { id: 78 }
+  );
+  assert.deepEqual(ctx.sentTabMessages.at(-1), {
+    tabId: 78,
+    payload: { type: defaults.MSG.START_TRANSLATE_SELECTION },
+    options: { frameId: 0 }
+  });
+});
+
+test('tabs.onRemoved and tabs.onUpdated await cold-start hydrateSession before stopping hydrated activeSession (P2-3)', async () => {
+  // 1. tabs.onRemoved
+  {
+    let releaseGate;
+    const gate = new Promise((r) => {
+      releaseGate = r;
+    });
+    const ctx = createMockChrome({
+      sessionGetGate: gate,
+      initialSession: {
+        cr_active_session: { tabId: 50, frameId: 0, utteranceId: 'u-50', engine: 'system' }
+      }
+    });
+    background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+    ctx.listeners.onRemoved[0](50);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx.ttsCalls.stop, 0, 'must wait for hydrateSession');
+
+    releaseGate();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx.ttsCalls.stop, 1);
+    assert.equal(ctx.sessionData.cr_active_session.tabId, null);
+  }
+
+  // 2. tabs.onUpdated (loading)
+  {
+    let releaseGate;
+    const gate = new Promise((r) => {
+      releaseGate = r;
+    });
+    const ctx = createMockChrome({
+      sessionGetGate: gate,
+      initialSession: {
+        cr_active_session: { tabId: 51, frameId: 0, utteranceId: 'u-51', engine: 'system' }
+      }
+    });
+    background.createBackgroundController({ chrome: ctx.chromeMock, fetch: async () => ({ ok: true }) });
+
+    ctx.listeners.onUpdated[0](51, { status: 'loading' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx.ttsCalls.stop, 0, 'must wait for hydrateSession');
+
+    releaseGate();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx.ttsCalls.stop, 1);
+    assert.equal(ctx.sessionData.cr_active_session.tabId, null);
+  }
 });
