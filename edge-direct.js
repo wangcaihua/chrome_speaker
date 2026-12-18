@@ -328,6 +328,18 @@
       .replace(/>/g, '&gt;');
   }
 
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function formatEdgeDate(d = new Date()) {
+    const pad2 = (n) => String(n).padStart(2, '0');
+    return (
+      `${DAYS[d.getUTCDay()]} ${MONTHS[d.getUTCMonth()]} ${pad2(d.getUTCDate())} ` +
+      `${d.getUTCFullYear()} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} ` +
+      'GMT+0000 (Coordinated Universal Time)'
+    );
+  }
+
   function buildSpeechConfigFrame(dateStr) {
     return (
       `X-Timestamp:${dateStr}\r\n` +
@@ -473,12 +485,15 @@
           { header: 'User-Agent', operation: 'set', value: EDGE_USER_AGENT },
           { header: 'Cookie', operation: 'set', value: `muid=${muid};` },
           { header: 'Pragma', operation: 'set', value: 'no-cache' },
-          { header: 'Cache-Control', operation: 'set', value: 'no-cache' }
+          { header: 'Cache-Control', operation: 'set', value: 'no-cache' },
+          { header: 'Sec-CH-UA', operation: 'remove' },
+          { header: 'Sec-CH-UA-Mobile', operation: 'remove' },
+          { header: 'Sec-CH-UA-Platform', operation: 'remove' }
         ]
       },
       condition: {
-        urlFilter: '||speech.platform.bing.com/',
-        resourceTypes: ['websocket']
+        requestDomains: ['speech.platform.bing.com'],
+        resourceTypes: ['websocket', 'xmlhttprequest', 'other']
       }
     };
     await chromeApi.declarativeNetRequest.updateDynamicRules({
@@ -502,7 +517,11 @@
 
     function ensureRulesOnce() {
       if (!dnrReadyPromise) {
-        dnrReadyPromise = ensureEdgeDnrRules(chromeApi).catch(() => false);
+        dnrReadyPromise = ensureEdgeDnrRules(chromeApi).catch((err) => {
+          console.warn('[ChromeReader]', 'Failed to install Edge DNR rules:', err);
+          dnrReadyPromise = null;
+          return false;
+        });
       }
       return dnrReadyPromise;
     }
@@ -587,7 +606,7 @@
         ws.onopen = () => {
           if (settled) return;
           resetChunkTimer();
-          const dateStr = new Date().toUTCString().replace('GMT', 'GMT+0000 (Coordinated Universal Time)');
+          const dateStr = formatEdgeDate();
           ws.send(buildSpeechConfigFrame(dateStr));
           ws.send(
             buildSsmlFrame({

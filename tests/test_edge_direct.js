@@ -110,8 +110,8 @@ describe('edge-direct DRM, framing, aligner & cache', () => {
     assert.equal(ok, true);
     assert.deepEqual(captured.removeRuleIds, [edgeDirect.DNR_RULE_ID]);
     assert.equal(captured.addRules.length, 1);
-    assert.equal(captured.addRules[0].condition.urlFilter, '||speech.platform.bing.com/');
-    assert.deepEqual(captured.addRules[0].condition.resourceTypes, ['websocket']);
+    assert.deepEqual(captured.addRules[0].condition.requestDomains, ['speech.platform.bing.com']);
+    assert.ok(captured.addRules[0].condition.resourceTypes.includes('websocket'));
     const headerNames = captured.addRules[0].action.requestHeaders.map((h) => h.header);
     assert.ok(headerNames.includes('Origin'));
     assert.ok(headerNames.includes('User-Agent'));

@@ -140,7 +140,8 @@ test('manifest.json is valid JSON with minimum_chrome_version 116 and DNR permis
   const parsed = JSON.parse(raw);
   assert.equal(parsed.manifest_version, 3);
   assert.equal(parsed.minimum_chrome_version, '116');
-  assert.ok(parsed.permissions.includes('declarativeNetRequestWithHostAccess'));
+  assert.ok(parsed.permissions.includes('declarativeNetRequest'));
+  assert.ok(parsed.host_permissions.includes('*://speech.platform.bing.com/*'));
 });
 
 test('shared/defaults.js removes unused MSG.SETTINGS_UPDATED and exposes SKIP_OPTION_SPECS (P3-1, P2-1)', () => {

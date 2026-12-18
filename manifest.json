@@ -9,14 +9,23 @@
     "storage",
     "contextMenus",
     "clipboardRead",
-    "declarativeNetRequestWithHostAccess"
+    "declarativeNetRequest",
+    "offscreen"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
-    "https://speech.platform.bing.com/*",
-    "wss://speech.platform.bing.com/*"
+    "*://speech.platform.bing.com/*"
   ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "edge_tts_headers",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
   "background": {
     "service_worker": "background.js"
   },

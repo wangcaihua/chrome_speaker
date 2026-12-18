@@ -557,7 +557,7 @@ test('P1-7, P1-9, P2-1: WeakMap relocation cache, 800ms failure cooldown, and co
   assert.equal(h.extractorCalls.relocateSentenceSegments.length, 2);
 });
 
-test('P1-11: Edge TTS 30s offline circuit breaker skips prefetch/speak and uses system TTS', async () => {
+test('P1-11: 3-level fallback (edge-direct -> python edge -> system TTS) with 30s circuit breakers', async () => {
   const h = createHarness({
     edgeOfflineCooldownMs: 30000,
     getSelection: () => ({
@@ -569,36 +569,44 @@ test('P1-11: Edge TTS 30s offline circuit breaker skips prefetch/speak and uses 
 
   await h.controller.startReadingCurrentSelection();
   assert.equal(h.edgeCalls.speak.length, 1);
+  assert.equal(h.edgeCalls.speak[0].opts.engine, 'edge-direct');
   assert.equal(h.edgeCalls.prefetch.length, 2);
 
-  // Simulate offline error on sentence 0
-  const firstSpeak = h.edgeCalls.speak[0];
-  firstSpeak.cbs.onError({ offline: true, message: 'ECONNREFUSED' });
+  // 1. Direct Chrome Edge fails (e.g. 403) -> immediately falls back to local Python server ('edge')
+  h.edgeCalls.speak[0].cbs.onError({ offline: true, message: 'HTTP 403' });
+  assert.equal(h.edgeCalls.speak.length, 2);
+  assert.equal(h.edgeCalls.speak[1].opts.engine, 'edge');
+  assert.equal(h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK).length, 0);
 
-  // Fell back to system TTS for sentence 0
+  // 2. Local Python server ALSO offline -> falls back to system TTS
+  h.edgeCalls.speak[1].cbs.onError({ offline: true, message: 'ECONNREFUSED' });
   const sysSpeak0 = h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK);
   assert.equal(sysSpeak0.length, 1);
 
-  // Advance to sentence 1 within 30s -> circuit breaker active: NO edgePlayer.speak / NO edgePlayer.prefetch
+  const speakCountBeforeBreaker = h.edgeCalls.speak.length;
+  const prefetchCountBeforeBreaker = h.edgeCalls.prefetch.length;
+
+  // 3. Advance to sentence 1 within 30s -> both circuit breakers active: NO edgePlayer.speak / NO prefetch
   h.advanceTime(5000);
   h.controller.handleTtsEvent({
     utteranceId: h.controller.getState().utteranceId,
     eventType: 'end'
   });
-  assert.equal(h.edgeCalls.speak.length, 1);
-  assert.equal(h.edgeCalls.prefetch.length, 2);
+  assert.equal(h.edgeCalls.speak.length, speakCountBeforeBreaker);
+  assert.equal(h.edgeCalls.prefetch.length, prefetchCountBeforeBreaker);
   assert.equal(
     h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK).length,
     2
   );
 
-  // Advance past 30s cooldown -> sentence 2 tries Edge TTS again
+  // 4. Advance past 30s cooldown -> sentence 2 tries edge-direct again
   h.advanceTime(26000);
   h.controller.handleTtsEvent({
     utteranceId: h.controller.getState().utteranceId,
     eventType: 'end'
   });
-  assert.equal(h.edgeCalls.speak.length, 2);
+  assert.equal(h.edgeCalls.speak.length, speakCountBeforeBreaker + 1);
+  assert.equal(h.edgeCalls.speak.at(-1).opts.engine, 'edge-direct');
 });
 
 test('P2-3: startReadingCurrentSelection isStarting re-entrancy lock prevents concurrent double starts', async () => {
@@ -944,7 +952,7 @@ test('edge cases: empty selection toast, all-skipped toast, visible form input i
   });
   assert.equal(prevented, false);
 
-  // 5. Non-offline edge error does NOT activate 30s circuit breaker
+  // 5. Non-offline local edge error does NOT activate 30s circuit breaker
   const h5 = createHarness({
     getSelection: () => ({
       isCollapsed: false,
@@ -952,6 +960,7 @@ test('edge cases: empty selection toast, all-skipped toast, visible form input i
       removeAllRanges() {}
     })
   });
+  h5.controller.updateSettings({ ttsEngine: 'edge' });
   await h5.controller.startReadingCurrentSelection();
   h5.edgeCalls.speak[0].cbs.onError({ offline: false, message: 'timeout' });
   assert.match(h5.uiCalls.showToast.at(-1).text, /Edge 语音出错/);

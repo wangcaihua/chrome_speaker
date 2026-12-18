@@ -174,7 +174,8 @@
     let edgeVoices = [...EDGE_DEFAULT_VOICES];
     let voicesLoaded = false;
     let fallbackNoticeShown = false;
-    let edgeOfflineUntil = 0;
+    let directEdgeOfflineUntil = 0;
+    let localEdgeOfflineUntil = 0;
 
     const edgePlayer = new EdgeAudioPlayer();
     const liveSegmentsCache = new WeakMap();
@@ -257,36 +258,35 @@
     }
 
     function loadSettings() {
-      chromeApi.storage.sync.get(DEFAULT_SETTINGS, (stored) => {
-        settings = { ...DEFAULT_SETTINGS, ...(stored || {}) };
-        highlighter.applyTheme(settings.highlightTheme);
-        highlighter.setAutoCenter(settings.autoCenter);
-        refreshUIVoices();
-        ui.syncSettings(settings);
-      });
+      try {
+        chromeApi.storage.sync.get(DEFAULT_SETTINGS, (stored) => {
+          if (chromeApi.runtime && chromeApi.runtime.lastError) return;
+          settings = { ...DEFAULT_SETTINGS, ...(stored || {}) };
+          highlighter.applyTheme(settings.highlightTheme);
+          highlighter.setAutoCenter(settings.autoCenter);
+          refreshUIVoices();
+          ui.syncSettings(settings);
+        });
+      } catch {
+        // Ignore when extension context is invalidated on old tabs
+      }
     }
 
     function loadVoices() {
-      chromeApi.runtime.sendMessage({ type: MSG.GET_VOICES }, (resp) => {
-        if (!chromeApi.runtime.lastError && resp && resp.ok) {
+      safeSendMessage({ type: MSG.GET_VOICES }, (resp) => {
+        if (resp && resp.ok) {
           systemVoices = resp.voices || [];
           if (!isEdgeEngine(settings.ttsEngine)) refreshUIVoices();
         }
       });
-      chromeApi.runtime.sendMessage(
+      safeSendMessage(
         {
           type: MSG.EDGE_GET_VOICES,
           engine: settings.ttsEngine,
           serverUrl: settings.edgeServerUrl
         },
         (resp) => {
-          if (
-            !chromeApi.runtime.lastError &&
-            resp &&
-            resp.ok &&
-            resp.voices &&
-            resp.voices.length > 0
-          ) {
+          if (resp && resp.ok && resp.voices && resp.voices.length > 0) {
             edgeVoices = resp.voices;
             if (isEdgeEngine(settings.ttsEngine)) refreshUIVoices();
           }
@@ -313,7 +313,8 @@
       settings = { ...settings, ...diff };
 
       if (diff.edgeServerUrl !== undefined || diff.ttsEngine !== undefined) {
-        edgeOfflineUntil = 0;
+        directEdgeOfflineUntil = 0;
+        localEdgeOfflineUntil = 0;
       }
 
       highlighter.applyTheme(settings.highlightTheme);
@@ -603,6 +604,72 @@
       }
     }
 
+    function resolveActiveEngine() {
+      const t = now();
+      if (settings.ttsEngine === 'edge-direct') {
+        if (t >= directEdgeOfflineUntil) return 'edge-direct';
+        if (t >= localEdgeOfflineUntil) return 'edge';
+        return 'system';
+      }
+      if (settings.ttsEngine === 'edge') {
+        if (t >= localEdgeOfflineUntil) return 'edge';
+        return 'system';
+      }
+      return 'system';
+    }
+
+    function speakWithEdgeEngine(engine, sentence, utteranceId) {
+      safeSendMessage({ type: MSG.STOP_SPEAK });
+
+      const edgeOpts = {
+        engine,
+        serverUrl: settings.edgeServerUrl,
+        voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
+        rate: settings.rate,
+        pitch: settings.pitch,
+        volume: settings.volume
+      };
+
+      const next1 = state.sentences[state.currentIndex + 1];
+      const next2 = state.sentences[state.currentIndex + 2];
+      if (next1) edgePlayer.prefetch(next1.text, edgeOpts);
+      if (next2) edgePlayer.prefetch(next2.text, edgeOpts);
+
+      edgePlayer.speak(sentence.text, edgeOpts, {
+        onWord: (charIndex, length) => {
+          if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+          highlightWordAt(sentence, charIndex, length);
+        },
+        onEnd: () => {
+          if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+          advanceToNextSentence();
+        },
+        onError: (err) => {
+          if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
+
+          if (engine === 'edge-direct') {
+            directEdgeOfflineUntil = now() + edgeOfflineCooldownMs;
+            if (now() >= localEdgeOfflineUntil) {
+              speakWithEdgeEngine('edge', sentence, utteranceId);
+              return;
+            }
+          } else if (engine === 'edge' && err && err.offline) {
+            localEdgeOfflineUntil = now() + edgeOfflineCooldownMs;
+          }
+
+          if (!fallbackNoticeShown) {
+            fallbackNoticeShown = true;
+            const reason =
+              err && err.offline
+                ? '本地 Edge 语音服务未启动，已临时回退系统语音'
+                : `Edge 语音出错，已回退系统语音：${(err && err.message) || ''}`;
+            ui.showToast(reason, 3600);
+          }
+          speakViaSystemTts(sentence, utteranceId);
+        }
+      });
+    }
+
     function speakCurrentSentence({ forceScroll = false } = {}) {
       if (state.currentIndex < 0 || state.currentIndex >= state.sentences.length) {
         finishReading();
@@ -634,54 +701,9 @@
         skippedStats: state.skippedStats
       });
 
-      if (isEdgeEngine(settings.ttsEngine) && now() >= edgeOfflineUntil) {
-        // Stop any lingering system TTS
-        safeSendMessage({ type: MSG.STOP_SPEAK });
-
-        const edgeOpts = {
-          engine: settings.ttsEngine,
-          serverUrl: settings.edgeServerUrl,
-          voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
-          rate: settings.rate,
-          pitch: settings.pitch,
-          volume: settings.volume
-        };
-
-        // Prefetch the next 2 sentences for zero-gap transitions
-        const next1 = state.sentences[state.currentIndex + 1];
-        const next2 = state.sentences[state.currentIndex + 2];
-        if (next1) edgePlayer.prefetch(next1.text, edgeOpts);
-        if (next2) edgePlayer.prefetch(next2.text, edgeOpts);
-
-        edgePlayer.speak(sentence.text, edgeOpts, {
-          onWord: (charIndex, length) => {
-            if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
-            highlightWordAt(sentence, charIndex, length);
-          },
-          onEnd: () => {
-            if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
-            advanceToNextSentence();
-          },
-          onError: (err) => {
-            if (state.utteranceId !== utteranceId || state.status !== 'playing') return;
-            if (err && err.offline) {
-              edgeOfflineUntil = now() + edgeOfflineCooldownMs;
-            }
-            if (!fallbackNoticeShown) {
-              fallbackNoticeShown = true;
-              const offlineMsg =
-                settings.ttsEngine === 'edge-direct'
-                  ? '微软 Edge 内置直连暂不可用，已临时回退系统语音'
-                  : '本地 Edge 语音服务未启动，已临时回退系统语音';
-              const reason =
-                err && err.offline
-                  ? offlineMsg
-                  : `Edge 语音出错，已回退系统语音：${(err && err.message) || ''}`;
-              ui.showToast(reason, 3600);
-            }
-            speakViaSystemTts(sentence, utteranceId);
-          }
-        });
+      const activeEngine = resolveActiveEngine();
+      if (activeEngine === 'edge-direct' || activeEngine === 'edge') {
+        speakWithEdgeEngine(activeEngine, sentence, utteranceId);
       } else {
         speakViaSystemTts(sentence, utteranceId);
       }

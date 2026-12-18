@@ -193,13 +193,46 @@
 
   function createBackgroundController(deps = {}) {
     const chromeApi = deps.chrome || globalScope.chrome;
-    const fetchImpl = deps.fetch || globalScope.fetch;
+    const fetchImpl =
+      deps.fetch ||
+      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
     const ttsProvider = deps.ttsProvider || new ChromeTtsProvider(chromeApi);
     const directEdgeClient =
       deps.directEdgeClient ||
       (edgeDirectMod && typeof edgeDirectMod.createDirectEdgeClient === 'function'
         ? edgeDirectMod.createDirectEdgeClient({ chromeApi })
         : null);
+
+    let offscreenCreating = null;
+
+    async function ensureOffscreenDocument() {
+      if (!chromeApi.offscreen || typeof chromeApi.offscreen.createDocument !== 'function') {
+        return false;
+      }
+      if (typeof chromeApi.runtime.getContexts === 'function') {
+        const contexts = await chromeApi.runtime.getContexts({
+          contextTypes: ['OFFSCREEN_DOCUMENT']
+        });
+        if (contexts && contexts.length > 0) return true;
+      }
+      if (offscreenCreating) {
+        await offscreenCreating;
+        return true;
+      }
+      offscreenCreating = chromeApi.offscreen
+        .createDocument({
+          url: 'offscreen.html',
+          reasons: ['AUDIO_PLAYBACK'],
+          justification: 'Stream Microsoft Edge Neural TTS over WebSocket with DNR header rules'
+        })
+        .catch(() => {})
+        .finally(() => {
+          offscreenCreating = null;
+        });
+      await offscreenCreating;
+      return true;
+    }
+
     const streamIdleTimeoutMs =
       typeof deps.streamIdleTimeoutMs === 'number'
         ? deps.streamIdleTimeoutMs
@@ -297,11 +330,17 @@
 
     chromeApi.runtime.onInstalled.addListener(() => {
       setupContextMenu();
+      if (directEdgeClient) directEdgeClient.ensureRules();
     });
 
     chromeApi.runtime.onStartup.addListener(() => {
       setupContextMenu();
+      if (directEdgeClient) directEdgeClient.ensureRules();
     });
+
+    if (directEdgeClient && chromeApi.declarativeNetRequest) {
+      directEdgeClient.ensureRules();
+    }
 
     chromeApi.contextMenus.onClicked.addListener((info, tab) => {
       if (info.menuItemId === CONTEXT_MENU_ID && tab && typeof tab.id === 'number') {
@@ -453,14 +492,50 @@
         }
 
         if (message.engine === 'edge-direct' && directEdgeClient) {
-          directEdgeClient
-            .synthesize({
-              text: message.text,
-              voice: message.voice,
-              rate: message.rate,
-              pitch: message.pitch
+          ensureOffscreenDocument()
+            .then((hasOffscreen) => {
+              if (hasOffscreen && typeof chromeApi.runtime.sendMessage === 'function') {
+                chromeApi.runtime.sendMessage(
+                  {
+                    target: 'offscreen',
+                    type: 'OFFSCREEN_SYNTHESIZE',
+                    text: message.text,
+                    voice: message.voice,
+                    rate: message.rate,
+                    pitch: message.pitch
+                  },
+                  (resp) => {
+                    if (chromeApi.runtime.lastError || !resp) {
+                      sendResponse({
+                        ok: false,
+                        offline: true,
+                        error:
+                          (chromeApi.runtime.lastError && chromeApi.runtime.lastError.message) ||
+                          'Offscreen synthesis failed'
+                      });
+                      return;
+                    }
+                    sendResponse(resp);
+                  }
+                );
+                return;
+              }
+              directEdgeClient
+                .synthesize({
+                  text: message.text,
+                  voice: message.voice,
+                  rate: message.rate,
+                  pitch: message.pitch
+                })
+                .then((result) => sendResponse(result))
+                .catch((err) => {
+                  sendResponse({
+                    ok: false,
+                    offline: true,
+                    error: (err && err.message) || 'Direct Edge TTS failed'
+                  });
+                });
             })
-            .then((result) => sendResponse(result))
             .catch((err) => {
               sendResponse({
                 ok: false,
@@ -560,6 +635,36 @@
         }
 
         if (isDirect && directEdgeClient) {
+          const hasOffscreen = await ensureOffscreenDocument();
+          if (hasOffscreen && typeof chromeApi.runtime.connect === 'function') {
+            if (disconnected) return;
+            const offPort = chromeApi.runtime.connect({ name: 'cr-offscreen-stream' });
+            const onAbort = () => {
+              try {
+                offPort.disconnect();
+              } catch {
+                // Ignore
+              }
+            };
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+            offPort.onMessage.addListener((ev) => {
+              safePost(ev);
+              if (ev && (ev.type === 'done' || ev.type === 'error')) {
+                onAbort();
+              }
+            });
+            offPort.onDisconnect.addListener(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+            });
+            offPort.postMessage({
+              text: msg.text,
+              voice: msg.voice,
+              rate: msg.rate,
+              pitch: msg.pitch
+            });
+            return;
+          }
+
           try {
             await directEdgeClient.synthesizeStream({
               text: msg.text,
