@@ -1772,3 +1772,296 @@ test('P2-4: updateSummaryStreamingPreview auto-scrolls only when user is near bo
     env.cleanup();
   }
 });
+
+test('R-14a: isDictionaryOpen tracks visibility and Escape closes dictionary with preventDefault + stopPropagation', () => {
+  const env = setupDomEnv();
+  try {
+    const docListeners = {};
+    global.document.addEventListener = (type, fn) => {
+      if (!docListeners[type]) docListeners[type] = new Set();
+      docListeners[type].add(fn);
+    };
+    global.document.removeEventListener = (type, fn) => {
+      if (docListeners[type]) docListeners[type].delete(fn);
+    };
+
+    let closeNotified = 0;
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({
+      onDictionaryClose: () => {
+        closeNotified += 1;
+      }
+    });
+
+    assert.equal(ui.isDictionaryOpen(), false);
+
+    ui.showDictionaryCard({ word: 'resilient' });
+    assert.equal(ui.isDictionaryOpen(), true);
+    assert.equal(ui.els.dictCard.classList.contains('visible'), true);
+
+    // Non-Escape key does not close or stop propagation
+    const otherEv = {
+      key: 'Enter',
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        this.propagationStopped = true;
+      }
+    };
+    for (const fn of [...(docListeners.keydown || [])]) fn(otherEv);
+    assert.equal(ui.isDictionaryOpen(), true);
+    assert.equal(otherEv.defaultPrevented, false);
+    assert.equal(otherEv.propagationStopped, false);
+
+    // Escape closes dictionary card and stops propagation so active reading isn't stopped
+    const escEv = {
+      key: 'Escape',
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        this.propagationStopped = true;
+      }
+    };
+    for (const fn of [...(docListeners.keydown || [])]) fn(escEv);
+    assert.equal(ui.isDictionaryOpen(), false);
+    assert.equal(ui.els.dictCard.classList.contains('visible'), false);
+    assert.equal(escEv.defaultPrevented, true);
+    assert.equal(escEv.propagationStopped, true);
+    assert.equal(closeNotified, 1);
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('R-15a: updateDictionaryCard renders error notice when !hasAnyContent && !isStreaming', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+    ui.showDictionaryCard({ word: 'ephemeral' });
+
+    // While streaming with no content yet, shows status text with cursor
+    ui.updateDictionaryCard({ data: { word: 'ephemeral' }, isStreaming: true });
+    assert.equal(ui.els.dictBody.children.length, 1);
+    assert.equal(ui.els.dictBody.children[0].className, 'cr-dict-status');
+    assert.equal(ui.els.dictBody.children[0].textContent, '正在查词...');
+
+    // When stream ends with no valid content, renders cr-dict-error instead of staying stuck on '正在查词...'
+    ui.updateDictionaryCard({ data: { word: 'ephemeral', meanings: [] }, isStreaming: false });
+    assert.equal(ui.els.dictBody.children.length, 1);
+    assert.equal(ui.els.dictBody.children[0].className, 'cr-dict-error');
+    assert.equal(ui.els.dictBody.children[0].textContent, '未获取到有效释义，请重试');
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('R-12a: updateDictionaryCard preserves example 0 speak button node across streaming updates', () => {
+  const env = setupDomEnv();
+  try {
+    const spoken = [];
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({
+      onDictionarySpeakExample: (text, key) => spoken.push({ text, key })
+    });
+
+    ui.showDictionaryCard({ word: 'resilient' });
+
+    // Delta 1: example 0 English is streaming (not yet complete)
+    ui.updateDictionaryCard({
+      isStreaming: true,
+      data: {
+        word: 'resilient',
+        meanings: [{ pos: 'adj.', zh: '有韧性的' }],
+        examples: [{ en: 'She is very', zh: '', enComplete: false }]
+      }
+    });
+
+    const findSpeakBtn = (idx) => {
+      const stack = [...ui.els.dictBody.children];
+      while (stack.length > 0) {
+        const node = stack.shift();
+        if (node.getAttribute && node.getAttribute('data-dict-speak-key') === `example-${idx}`) {
+          return node;
+        }
+        if (node.children && node.children.length > 0) {
+          stack.push(...node.children);
+        }
+      }
+      return null;
+    };
+
+    const btn0 = findSpeakBtn(0);
+    assert.ok(btn0, 'example-0 speak button should exist');
+    assert.equal(btn0.disabled, true);
+    assert.equal(btn0.title, '例句生成中...');
+
+    // Delta 2: example 0 becomes complete, example 1 starts streaming
+    ui.updateDictionaryCard({
+      isStreaming: true,
+      data: {
+        word: 'resilient',
+        meanings: [{ pos: 'adj.', zh: '有韧性的' }],
+        examples: [
+          { en: 'She is very resilient.', zh: '她非常有韧性。', enComplete: true },
+          { en: 'The system proved', zh: '', enComplete: false }
+        ]
+      }
+    });
+
+    const btn0AfterDelta2 = findSpeakBtn(0);
+    const btn1AfterDelta2 = findSpeakBtn(1);
+    assert.strictEqual(btn0AfterDelta2, btn0, 'example-0 speak button node must be preserved across streaming deltas');
+    assert.equal(btn0.disabled, false);
+    assert.equal(btn0.title, '朗读例句');
+    assert.ok(btn1AfterDelta2);
+    assert.equal(btn1AfterDelta2.disabled, true);
+
+    // Mark example-0 as speaking and apply Delta 3 (example 1 finishes streaming)
+    ui.setDictionarySpeakingKey('example-0');
+    assert.equal(btn0.classList.contains('speaking'), true);
+
+    ui.updateDictionaryCard({
+      isStreaming: false,
+      data: {
+        word: 'resilient',
+        meanings: [{ pos: 'adj.', zh: '有韧性的' }],
+        examples: [
+          { en: 'She is very resilient.', zh: '她非常有韧性。', enComplete: true },
+          { en: 'The system proved resilient under load.', zh: '系统在负载下表现出韧性。', enComplete: true }
+        ]
+      }
+    });
+
+    assert.strictEqual(findSpeakBtn(0), btn0, 'example-0 button must still be the exact same DOM node');
+    assert.strictEqual(findSpeakBtn(1), btn1AfterDelta2, 'example-1 button must be preserved too');
+    assert.equal(btn0.classList.contains('speaking'), true);
+    assert.equal(btn1AfterDelta2.disabled, false);
+    assert.equal(btn1AfterDelta2.title, '朗读例句');
+
+    // Clicking the original btn0 reference fires callback with the updated complete English text
+    btn0.dispatch('click');
+    assert.deepEqual(spoken, [{ text: 'She is very resilient.', key: 'example-0' }]);
+
+    btn1AfterDelta2.dispatch('click');
+    assert.deepEqual(spoken[1], { text: 'The system proved resilient under load.', key: 'example-1' });
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('R-12a: showDictionaryCard positions below vs flips above using bottom, and dismisses on outside mousedown', () => {
+  const env = setupDomEnv();
+  try {
+    const docListeners = {};
+    global.document.addEventListener = (type, fn) => {
+      if (!docListeners[type]) docListeners[type] = new Set();
+      docListeners[type].add(fn);
+    };
+    global.document.removeEventListener = (type, fn) => {
+      if (docListeners[type]) docListeners[type].delete(fn);
+    };
+
+    let closeCount = 0;
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({
+      onDictionaryClose: () => {
+        closeCount += 1;
+      }
+    });
+
+    // Viewport is 1000x800. Anchor near top -> enough space below -> positions below using top
+    ui.showDictionaryCard({
+      word: 'alpha',
+      anchorRect: { left: 100, top: 120, bottom: 140 }
+    });
+    assert.equal(ui.els.dictCard.style.left, '100px');
+    assert.equal(ui.els.dictCard.style.top, '148px');
+    assert.equal(ui.els.dictCard.style.bottom, 'auto');
+
+    // Anchor near bottom (bottom = 700, top = 680 -> spaceBelow = 82 < 220, spaceAbove = 662) -> flips above using bottom
+    ui.showDictionaryCard({
+      word: 'omega',
+      anchorRect: { left: 900, top: 680, bottom: 700 }
+    });
+    // cardWidth = 368, max left = 1000 - 368 - 12 = 620
+    assert.equal(ui.els.dictCard.style.left, '620px');
+    assert.equal(ui.els.dictCard.style.top, 'auto');
+    // bottom = 800 - 680 + 8 = 128px
+    assert.equal(ui.els.dictCard.style.bottom, '128px');
+
+    // Mousedown inside dictCard does NOT dismiss
+    for (const fn of [...(docListeners.mousedown || [])]) {
+      fn({ target: ui.els.dictBody, composedPath: () => [ui.els.dictBody, ui.els.dictCard, ui.host] });
+    }
+    assert.equal(ui.isDictionaryOpen(), true);
+    assert.equal(closeCount, 0);
+
+    // Mousedown inside selGroup does NOT dismiss
+    for (const fn of [...(docListeners.mousedown || [])]) {
+      fn({ target: ui.els.selDictBtn, composedPath: () => [ui.els.selDictBtn, ui.els.selGroup, ui.host] });
+    }
+    assert.equal(ui.isDictionaryOpen(), true);
+    assert.equal(closeCount, 0);
+
+    // Mousedown outside closes dictionary and notifies onDictionaryClose
+    for (const fn of [...(docListeners.mousedown || [])]) {
+      fn({ target: { tagName: 'P', parentNode: null } });
+    }
+    assert.equal(ui.isDictionaryOpen(), false);
+    assert.equal(ui.els.dictCard.classList.contains('visible'), false);
+    assert.equal(closeCount, 1);
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Packet P3-A [P3-6]: showSelectionButton hides selection button instead of showing empty group when all actions are false', () => {
+  const env = setupDomEnv();
+  try {
+    const ReaderUI = loadReaderUI();
+    const ui = new ReaderUI({});
+
+    // First show with valid actions so group is visible
+    ui.showSelectionButton(200, 120, {
+      showRead: true,
+      showDictionary: false,
+      showTranslate: false,
+      showSummary: false
+    });
+    assert.equal(ui.els.selGroup.classList.contains('visible'), true);
+    assert.equal(ui.els.selBtn.classList.contains('visible'), true);
+
+    // Calling with all four action flags false must hide the group instead of showing an empty .cr-sel-group
+    ui.showSelectionButton(200, 120, {
+      showRead: false,
+      showDictionary: false,
+      showTranslate: false,
+      showSummary: false
+    });
+    assert.equal(
+      ui.els.selGroup.classList.contains('visible'),
+      false,
+      'Empty .cr-sel-group must be hidden when all action flags are false'
+    );
+    assert.equal(ui.els.selBtn.classList.contains('visible'), false);
+
+    ui.dispose();
+  } finally {
+    env.cleanup();
+  }
+});

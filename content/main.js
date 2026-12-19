@@ -23,6 +23,50 @@
     const cancelTimeout = deps.clearTimeout || clearTimeout;
 
     const { DEFAULT_SETTINGS, EDGE_DEFAULT_VOICES, MSG } = defaults;
+    const textMetrics =
+      deps.textMetrics || win.ChromeReaderTextMetrics || defaults;
+    const getSelectionActionVisibility =
+      typeof textMetrics.getSelectionActionVisibility === 'function'
+        ? textMetrics.getSelectionActionVisibility
+        : () => ({
+            isForeign: false,
+            unitLength: 0,
+            showRead: false,
+            showDictionary: false,
+            showTranslate: false,
+            showSummary: false
+          });
+    const detectLanguageHint =
+      typeof textMetrics.detectLanguageHint === 'function'
+        ? textMetrics.detectLanguageHint
+        : (text) => {
+            const cjkCount = (String(text || '').match(/[\u4e00-\u9fff]/g) || []).length;
+            return cjkCount >= Math.max(2, String(text || '').length * 0.15) ? 'zh-CN' : 'en-US';
+          };
+    const parsePartialDictionaryJson =
+      typeof defaults.parsePartialDictionaryJson === 'function'
+        ? defaults.parsePartialDictionaryJson
+        : () => null;
+    const DEFAULT_DICTIONARY_ENGLISH_VOICE =
+      defaults.DEFAULT_DICTIONARY_ENGLISH_VOICE || 'en-US-JennyNeural';
+    const resolveDictionaryVoice =
+      typeof defaults.resolveDictionaryVoice === 'function'
+        ? defaults.resolveDictionaryVoice
+        : (voiceName) => {
+            const cur = typeof voiceName === 'string' ? voiceName.trim() : '';
+            return /^en-/i.test(cur) ? cur : DEFAULT_DICTIONARY_ENGLISH_VOICE;
+          };
+    const resolveDictionaryRate =
+      typeof defaults.resolveDictionaryRate === 'function'
+        ? defaults.resolveDictionaryRate
+        : (key, rate) =>
+            key === 'word'
+              ? 1.0
+              : Math.min(1.15, Math.max(0.85, Number(rate) || 1.0));
+    const extractDomRangeContextSentence =
+      typeof textMetrics.extractDomRangeContextSentence === 'function'
+        ? textMetrics.extractDomRangeContextSentence
+        : () => '';
     const normalizeSelectedText =
       typeof defaults.normalizeSelectedText === 'function'
         ? defaults.normalizeSelectedText
@@ -295,6 +339,7 @@
       }
       disconnectActiveLlmPort();
       edgePlayer.stop();
+      resetDictionaryAudioState();
       safeSendMessage({ type: MSG.STOP_SPEAK });
       highlighter.clear();
       ui.hideSelectionButton();
@@ -379,13 +424,421 @@
 
     let utteranceCounter = 0;
     let summaryRequestSeq = 0;
+    let dictRequestSeq = 0;
+    let dictSpeakSeq = 0;
+    let activeDictPort = null;
+    let dictNonStreamInFlight = false;
+    let dictStreamRenderTimer = null;
+    let dictUtteranceId = null;
+    let isDictAudioActive = false;
     let lastTriggerAt = 0;
     let isStarting = false;
+
+    function getDictionaryVoice() {
+      return resolveDictionaryVoice(settings && settings.edgeVoiceName);
+    }
+
+    function clearDictStreamRenderTimer() {
+      if (dictStreamRenderTimer) {
+        cancelTimeout(dictStreamRenderTimer);
+        dictStreamRenderTimer = null;
+      }
+    }
+
+    function closeActiveDictPort() {
+      clearDictStreamRenderTimer();
+      if (activeDictPort) {
+        try {
+          activeDictPort.disconnect();
+        } catch {
+          // ignore
+        }
+        activeDictPort = null;
+      }
+    }
+
+    function resetDictionaryAudioState() {
+      isDictAudioActive = false;
+      dictUtteranceId = null;
+      dictSpeakSeq += 1;
+      if (typeof ui.setDictionarySpeakingKey === 'function') {
+        ui.setDictionarySpeakingKey('');
+      }
+    }
+
+    function prefetchDictionaryWord(text) {
+      const cleanText = normalizeSelectedText(text);
+      if (
+        !cleanText ||
+        !isEdgeEngine(settings.ttsEngine) ||
+        now() < directEdgeOfflineUntil ||
+        typeof edgePlayer.prefetch !== 'function'
+      ) {
+        return;
+      }
+      try {
+        edgePlayer.prefetch(cleanText, {
+          voice: getDictionaryVoice(),
+          rate: 1.0,
+          pitch: settings.pitch || 1.0,
+          volume: settings.volume !== undefined ? settings.volume : 1.0
+        });
+      } catch {
+        // ignore prefetch failure; user click will still fetch on demand
+      }
+    }
+
+    function speakDictionaryViaSystemTts(cleanText, dictRate, mySeq) {
+      if (mySeq !== dictSpeakSeq) return;
+      try {
+        edgePlayer.stop();
+      } catch {
+        // ignore
+      }
+      const utteranceId = `cr-dict-${now()}-${++utteranceCounter}`;
+      dictUtteranceId = utteranceId;
+      safeSendMessage(
+        {
+          type: MSG.SPEAK_CHUNK,
+          utteranceId,
+          text: cleanText,
+          voiceName: '',
+          lang: 'en-US',
+          rate: dictRate,
+          pitch: settings.pitch || 1.0,
+          volume: settings.volume !== undefined ? settings.volume : 1.0
+        },
+        (resp) => {
+          if (mySeq !== dictSpeakSeq || dictUtteranceId !== utteranceId) return;
+          if (resp && resp.ok === false) {
+            dictUtteranceId = null;
+            isDictAudioActive = false;
+            if (typeof ui.setDictionarySpeakingKey === 'function') {
+              ui.setDictionarySpeakingKey('');
+            }
+            if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+              console.debug(
+                '[ChromeReader] Dictionary system TTS failed:',
+                resp.error || 'unknown'
+              );
+            }
+            ui.showToast('发音失败，请检查网络或切换语音引擎');
+          }
+        }
+      );
+    }
+
+    function speakDictionaryText(text, key = 'word') {
+      const cleanText = normalizeSelectedText(text);
+      if (!cleanText) return;
+      if (state.status === 'playing') {
+        togglePause();
+      }
+      const mySeq = ++dictSpeakSeq;
+      dictUtteranceId = null;
+      isDictAudioActive = true;
+      if (typeof ui.setDictionarySpeakingKey === 'function') {
+        ui.setDictionarySpeakingKey(key);
+      }
+      const dictRate = resolveDictionaryRate(key, settings && settings.rate);
+
+      const useEdge = isEdgeEngine(settings.ttsEngine) && now() >= directEdgeOfflineUntil;
+      if (!useEdge) {
+        speakDictionaryViaSystemTts(cleanText, dictRate, mySeq);
+        return;
+      }
+
+      edgePlayer.unlock(settings.volume);
+      const voice = getDictionaryVoice();
+      let fellBackToSystem = false;
+      const handleEdgeDictError = (err) => {
+        if (mySeq !== dictSpeakSeq || fellBackToSystem) return;
+        fellBackToSystem = true;
+        if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+          console.debug(
+            '[ChromeReader] Dictionary Edge TTS failed, falling back to system TTS:',
+            (err && (err.code || err.message)) || 'unknown'
+          );
+        }
+        speakDictionaryViaSystemTts(cleanText, dictRate, mySeq);
+      };
+
+      Promise.resolve(
+        edgePlayer.speak(
+          cleanText,
+          {
+            voice,
+            rate: dictRate,
+            pitch: settings.pitch || 1.0,
+            volume: settings.volume !== undefined ? settings.volume : 1.0
+          },
+          {
+            onEnd: () => {
+              if (mySeq !== dictSpeakSeq) return;
+              isDictAudioActive = false;
+              if (typeof ui.setDictionarySpeakingKey === 'function') {
+                ui.setDictionarySpeakingKey('');
+              }
+            },
+            onError: handleEdgeDictError
+          }
+        )
+      ).catch(handleEdgeDictError);
+    }
+
+    function cancelDictionaryLookup() {
+      dictRequestSeq += 1;
+      closeActiveDictPort();
+      if (dictNonStreamInFlight) {
+        dictNonStreamInFlight = false;
+        if (MSG.CANCEL_LLM) {
+          safeSendMessage({ type: MSG.CANCEL_LLM, task: 'dictionary' });
+        }
+      }
+      if (isDictAudioActive) {
+        const hadSysDict = Boolean(dictUtteranceId);
+        dictSpeakSeq += 1;
+        dictUtteranceId = null;
+        isDictAudioActive = false;
+        try {
+          edgePlayer.stop();
+        } catch {
+          // ignore
+        }
+        if (hadSysDict) {
+          safeSendMessage({ type: MSG.STOP_SPEAK, keepSummaryLlm: true });
+        }
+      }
+      if (typeof ui.setDictionarySpeakingKey === 'function') {
+        ui.setDictionarySpeakingKey('');
+      }
+    }
+
+    function extractSelectionContextSentence(sel, selectedWord) {
+      if (!sel || sel.rangeCount === 0 || !selectedWord) return '';
+      try {
+        const range = sel.getRangeAt(sel.rangeCount - 1);
+        return extractDomRangeContextSentence(range, selectedWord, 280);
+      } catch {
+        return '';
+      }
+    }
+
+    function startDictionaryLookup({
+      word = '',
+      contextSentence = '',
+      anchorRect = null,
+      silentIfEmpty = false
+    } = {}) {
+      let targetWord = normalizeSelectedText(word);
+      let targetContext = normalizeSelectedText(contextSentence);
+      let targetRect = anchorRect;
+
+      if (!targetWord) {
+        const sel = win.getSelection && win.getSelection();
+        if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+          targetWord = normalizeSelectedText(sel.toString());
+          if (!targetContext) {
+            targetContext = extractSelectionContextSentence(sel, targetWord);
+          }
+          if (!targetRect) {
+            const range = sel.getRangeAt(sel.rangeCount - 1);
+            const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : [];
+            targetRect =
+              rects && rects.length > 0
+                ? rects[rects.length - 1]
+                : typeof range.getBoundingClientRect === 'function'
+                  ? range.getBoundingClientRect()
+                  : null;
+          }
+        }
+      }
+
+      if (!targetWord) {
+        if (!silentIfEmpty) {
+          ui.showToast('请先选中要查询的英文单词或短语');
+        }
+        return false;
+      }
+
+      const reqSeq = ++dictRequestSeq;
+      closeActiveDictPort();
+      dictNonStreamInFlight = false;
+      ui.hideSelectionButton();
+      if (typeof ui.showDictionaryCard === 'function') {
+        ui.showDictionaryCard({
+          word: targetWord,
+          anchorRect: targetRect,
+          statusText: '正在查词...'
+        });
+      }
+
+      // Parallel Request 1: Silently prefetch Edge TTS audio for the word (do NOT auto-play until clicked)
+      prefetchDictionaryWord(targetWord);
+
+      // Parallel Request 2: Streaming LLM dictionary lookup
+      const canStream =
+        chromeApi && chromeApi.runtime && typeof chromeApi.runtime.connect === 'function';
+      if (canStream) {
+        let port = null;
+        try {
+          port = chromeApi.runtime.connect({ name: 'cr-llm-stream' });
+        } catch {
+          port = null;
+        }
+        if (port) {
+          activeDictPort = port;
+          let rawAccumulated = '';
+          let settled = false;
+          let lastRenderAt = 0;
+          const DICT_STREAM_THROTTLE_MS = 50;
+
+          const renderPartialDictionary = () => {
+            if (settled || reqSeq !== dictRequestSeq) return;
+            lastRenderAt = now();
+            const parsed = parsePartialDictionaryJson(rawAccumulated, { isFinal: false });
+            if (parsed && typeof ui.updateDictionaryCard === 'function') {
+              ui.updateDictionaryCard({ data: parsed, isStreaming: true });
+            }
+          };
+
+          port.onMessage.addListener((msg) => {
+            if (!msg || reqSeq !== dictRequestSeq) return;
+            if (msg.type === 'thinking') {
+              if (!rawAccumulated && typeof ui.updateDictionaryCard === 'function') {
+                ui.updateDictionaryCard({ data: null, isStreaming: true, statusText: 'AI 思考中...' });
+              }
+              return;
+            }
+            if (msg.type === 'delta' && msg.delta) {
+              rawAccumulated += msg.delta;
+              const elapsed = lastRenderAt > 0 ? now() - lastRenderAt : DICT_STREAM_THROTTLE_MS;
+              if (elapsed >= DICT_STREAM_THROTTLE_MS) {
+                clearDictStreamRenderTimer();
+                renderPartialDictionary();
+              } else if (!dictStreamRenderTimer) {
+                dictStreamRenderTimer = scheduleTimeout(() => {
+                  dictStreamRenderTimer = null;
+                  renderPartialDictionary();
+                }, Math.max(1, DICT_STREAM_THROTTLE_MS - elapsed));
+              }
+              return;
+            }
+            if (msg.type === 'done') {
+              settled = true;
+              clearDictStreamRenderTimer();
+              if (activeDictPort === port) activeDictPort = null;
+              try {
+                port.disconnect();
+              } catch {
+                // ignore
+              }
+              const finalData =
+                msg.dictionary ||
+                parsePartialDictionaryJson(msg.raw || rawAccumulated, { isFinal: true });
+              if (typeof ui.updateDictionaryCard === 'function') {
+                if (finalData) {
+                  ui.updateDictionaryCard({ data: finalData, isStreaming: false });
+                } else {
+                  ui.updateDictionaryCard({
+                    error: '模型未返回有效的词典结果，请重试',
+                    isStreaming: false
+                  });
+                }
+              }
+              return;
+            }
+            if (msg.type === 'error') {
+              settled = true;
+              clearDictStreamRenderTimer();
+              if (activeDictPort === port) activeDictPort = null;
+              try {
+                port.disconnect();
+              } catch {
+                // ignore
+              }
+              if (typeof ui.updateDictionaryCard === 'function') {
+                ui.updateDictionaryCard({
+                  error: msg.error || '查词失败，请检查模型配置或网络',
+                  isStreaming: false
+                });
+              }
+            }
+          });
+
+          port.onDisconnect.addListener(() => {
+            clearDictStreamRenderTimer();
+            if (activeDictPort === port) activeDictPort = null;
+            if (settled || reqSeq !== dictRequestSeq) return;
+            const fallbackData = parsePartialDictionaryJson(rawAccumulated, { isFinal: true });
+            if (typeof ui.updateDictionaryCard === 'function') {
+              if (fallbackData) {
+                ui.updateDictionaryCard({ data: fallbackData, isStreaming: false });
+              } else {
+                ui.updateDictionaryCard({
+                  error: '查词连接已中断，请重试',
+                  isStreaming: false
+                });
+              }
+            }
+          });
+
+          try {
+            port.postMessage({
+              task: 'dictionary',
+              text: targetWord,
+              context: targetContext
+            });
+            return true;
+          } catch {
+            closeActiveDictPort();
+          }
+        }
+      }
+
+      // Non-streaming fallback via sendMessage
+      dictNonStreamInFlight = true;
+      safeSendMessage(
+        {
+          type: MSG.LOOKUP_DICTIONARY,
+          text: targetWord,
+          context: targetContext
+        },
+        (resp) => {
+          if (reqSeq !== dictRequestSeq) return;
+          dictNonStreamInFlight = false;
+          if (resp && resp.ok && resp.dictionary) {
+            if (typeof ui.updateDictionaryCard === 'function') {
+              ui.updateDictionaryCard({ data: resp.dictionary, isStreaming: false });
+            }
+          } else if (typeof ui.updateDictionaryCard === 'function') {
+            ui.updateDictionaryCard({
+              error: (resp && resp.error) || '查词失败，请检查模型配置或网络',
+              isStreaming: false
+            });
+          }
+        }
+      );
+      return true;
+    }
 
     const ui = new ReaderUI({
       onReadSelection: () => {
         edgePlayer.unlock(settings.volume);
         startReadingCurrentSelection({ allowClipboardFallback: true });
+      },
+      onDictionarySelection: () => {
+        edgePlayer.unlock(settings.volume);
+        startDictionaryLookup({ silentIfEmpty: false });
+      },
+      onDictionarySpeakWord: (w) => {
+        speakDictionaryText(w, 'word');
+      },
+      onDictionarySpeakExample: (sentence, key) => {
+        speakDictionaryText(sentence, key);
+      },
+      onDictionaryClose: () => {
+        cancelDictionaryLookup();
       },
       onSummarizeSelection: () => {
         edgePlayer.unlock(settings.volume);
@@ -617,11 +1070,7 @@
     }
 
     function detectLangHint(text) {
-      const cjkCount = (text.match(/[\u4e00-\u9fff]/g) || []).length;
-      if (cjkCount >= Math.max(2, text.length * 0.15)) {
-        return 'zh-CN';
-      }
-      return 'en-US';
+      return detectLanguageHint(text);
     }
 
     async function extractSelectionWithFallback({
@@ -859,6 +1308,7 @@
         if (!reqSeq) reqSeq = ++summaryRequestSeq;
         disconnectActiveLlmPort();
         edgePlayer.stop();
+        resetDictionaryAudioState();
         safeSendMessage({ type: MSG.STOP_SPEAK });
         highlighter.clear();
         ui.hideSelectionButton();
@@ -1675,6 +2125,7 @@
     }
 
     function speakCurrentSentence({ forceScroll = false } = {}) {
+      resetDictionaryAudioState();
       if (state.currentIndex < 0 || state.currentIndex >= state.sentences.length) {
         finishReading();
         return;
@@ -1827,6 +2278,7 @@
     }
 
     function stopReading() {
+      resetDictionaryAudioState();
       saveSummarySnapshot();
       const wasLoading = state.status === 'loading';
       resetPlaybackState();
@@ -1865,6 +2317,37 @@
     }
 
     function handleTtsEvent(msg) {
+      if (dictUtteranceId && msg && msg.utteranceId === dictUtteranceId) {
+        if (
+          msg.eventType === 'end' ||
+          msg.eventType === 'interrupted' ||
+          msg.eventType === 'cancelled'
+        ) {
+          dictUtteranceId = null;
+          isDictAudioActive = false;
+          if (typeof ui.setDictionarySpeakingKey === 'function') {
+            ui.setDictionarySpeakingKey('');
+          }
+          return;
+        }
+        if (msg.eventType === 'error') {
+          dictUtteranceId = null;
+          isDictAudioActive = false;
+          if (typeof ui.setDictionarySpeakingKey === 'function') {
+            ui.setDictionarySpeakingKey('');
+          }
+          if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+            console.debug(
+              '[ChromeReader] Dictionary system TTS error:',
+              msg.errorMessage || 'unknown'
+            );
+          }
+          ui.showToast('发音失败，请检查网络或切换语音引擎');
+          return;
+        }
+        return;
+      }
+
       if (state.status !== 'playing') return;
 
       if (msg.eventType === 'interrupted' || msg.eventType === 'cancelled') {
@@ -1978,19 +2461,6 @@
         return;
       }
 
-      const hasForeignText = (text) => {
-        const clean = (text || '').replace(/\s+/g, '');
-        if (clean.length < 3) return false;
-        const kanaCount = (clean.match(/[\u3040-\u30FF]/g) || []).length;
-        if (kanaCount >= 2) return true;
-        const hangulCount = (clean.match(/[\uAC00-\uD7AF]/g) || []).length;
-        if (hangulCount >= 2) return true;
-        const foreignCount = (clean.match(/[A-Za-z\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]/g) || [])
-          .length;
-        const cjkCount = (clean.match(/[\u4E00-\u9FFF]/g) || []).length;
-        return foreignCount >= 3 && cjkCount / clean.length < 0.5;
-      };
-
       const sel = win.getSelection();
       const rawSelText =
         sel && !sel.isCollapsed && sel.rangeCount > 0 ? normalizeSelectedText(sel.toString()) : '';
@@ -2007,10 +2477,12 @@
         const rects = range.getClientRects();
         const lastRect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
         if (lastRect && (lastRect.width > 0 || lastRect.height > 0)) {
-          const nonWsLen = rawSelText.replace(/\s+/g, '').length;
+          const vis = getSelectionActionVisibility(rawSelText);
           ui.showSelectionButton(lastRect.right + 8, lastRect.bottom + 8, {
-            showSummary: nonWsLen >= 20,
-            showTranslate: hasForeignText(rawSelText),
+            showRead: vis.showRead,
+            showSummary: vis.showSummary,
+            showTranslate: vis.showTranslate,
+            showDictionary: vis.showDictionary,
             anchorTop: lastRect.top
           });
           return;
@@ -2028,10 +2500,12 @@
           ui.hideSelectionButton();
           return;
         }
-        const customTextLen = customText.replace(/\s+/g, '').length;
+        const vis = getSelectionActionVisibility(customText);
         ui.showSelectionButton(customRect.right + 8, customRect.bottom + 8, {
-          showSummary: customEls.length === 0 ? true : customTextLen >= 20,
-          showTranslate: customEls.length === 0 ? true : hasForeignText(customText),
+          showRead: customEls.length === 0 ? true : vis.showRead,
+          showSummary: customEls.length === 0 ? true : vis.showSummary,
+          showTranslate: customEls.length === 0 ? true : vis.showTranslate,
+          showDictionary: customEls.length === 0 ? false : vis.showDictionary,
           anchorTop: customRect.top
         });
         return;
@@ -2112,6 +2586,14 @@
           if (typeof ui.closePopover === 'function') ui.closePopover();
           return;
         }
+        if (typeof ui.isDictionaryOpen === 'function' && ui.isDictionaryOpen()) {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          if (typeof e.stopPropagation === 'function') e.stopPropagation();
+          if (typeof ui.hideDictionaryCard === 'function') {
+            ui.hideDictionaryCard({ notify: true });
+          }
+          return;
+        }
         if (state.status === 'idle' || state.finished) return;
         const activeEl = doc && doc.activeElement;
         const inReaderHost = Boolean(
@@ -2135,6 +2617,7 @@
         cancelTimeout(selectionMenuSyncTimer);
         selectionMenuSyncTimer = null;
       }
+      cancelDictionaryLookup();
       if (lastReportedSelectionState) {
         lastReportedSelectionState = false;
         safeSendMessage({ type: MSG.UPDATE_SELECTION_STATE, hasSelection: false });
@@ -2216,6 +2699,15 @@
         sendResponse({ ok: true });
         return false;
       }
+      if (message.type === MSG.START_DICTIONARY_SELECTION) {
+        const isFocusedFrame = doc.hasFocus();
+        const isTopFrame = win === win.top;
+        if (isFocusedFrame || isTopFrame) {
+          startDictionaryLookup({ silentIfEmpty: !isFocusedFrame });
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
       if (message.type === MSG.TOGGLE_PAUSE) {
         togglePause();
         sendResponse({ ok: true });
@@ -2283,6 +2775,9 @@
       startReadingCurrentSelection,
       startSummaryReading,
       startTranslateReading,
+      startDictionaryLookup,
+      cancelDictionaryLookup,
+      speakDictionaryText,
       registerPageTextExtractor,
       restoreLastSummary,
       getLiveRangesForSentence,

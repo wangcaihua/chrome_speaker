@@ -74,6 +74,7 @@
     filter: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon></svg>`,
     sparkle: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.5l-1.9-5.4L5 10.2l5.1-1.9L12 3z"></path></svg>`,
     translate: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="3" y1="12" x2="21" y2="12"></line><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg>`,
+    book: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>`,
     close: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`
   };
 
@@ -579,6 +580,307 @@
         max-width: 40px;
       }
     }
+
+    /* Dictionary Popover Card */
+    .cr-sel-btn.dict {
+      order: -1;
+      background: linear-gradient(135deg, #10b981, #059669);
+      color: #ffffff;
+    }
+    .cr-sel-btn.dict:hover {
+      filter: brightness(1.08);
+    }
+    .cr-dict-card {
+      position: fixed;
+      z-index: 2147483647;
+      display: none;
+      flex-direction: column;
+      width: 368px;
+      max-width: calc(100vw - 24px);
+      max-height: min(520px, 72vh);
+      border-radius: 14px;
+      background: rgba(18, 22, 32, 0.96);
+      color: #f3f6fb;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      overflow: hidden;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .cr-dict-card.visible {
+      display: flex;
+    }
+    .cr-dict-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .cr-dict-head-left {
+      min-width: 0;
+      flex: 1;
+    }
+    .cr-dict-word-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cr-dict-word {
+      font-size: 17px;
+      font-weight: 700;
+      color: #ffffff;
+      word-break: break-word;
+    }
+    .cr-dict-lemma {
+      display: none;
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(96, 165, 250, 0.18);
+      color: #93c5fd;
+    }
+    .cr-dict-lemma.visible {
+      display: inline-block;
+    }
+    .cr-dict-phonetic {
+      margin-top: 3px;
+      font-size: 12px;
+      color: #9ca3af;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .cr-dict-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .cr-dict-speak-btn,
+    .cr-dict-close-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.06);
+      color: #e5e7eb;
+      cursor: pointer;
+      padding: 0;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .cr-dict-speak-btn:hover:not(:disabled),
+    .cr-dict-close-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+    }
+    .cr-dict-speak-btn.speaking {
+      background: rgba(16, 185, 129, 0.24);
+      border-color: rgba(16, 185, 129, 0.6);
+      color: #6ee7b7;
+    }
+    .cr-dict-speak-btn:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+    .cr-dict-body {
+      padding: 12px 14px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .cr-dict-status {
+      color: #9ca3af;
+      font-size: 12.5px;
+    }
+    .cr-dict-error {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12.5px;
+    }
+    .cr-dict-context {
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(16, 185, 129, 0.14);
+      border-left: 3px solid #10b981;
+      color: #d1fae5;
+      font-size: 12.5px;
+    }
+    .cr-dict-context-label {
+      font-weight: 600;
+      color: #6ee7b7;
+      margin-right: 4px;
+    }
+    .cr-dict-meanings {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .cr-dict-meaning-row {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+    }
+    .cr-dict-pos {
+      flex-shrink: 0;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.1);
+      color: #fbbf24;
+    }
+    .cr-dict-zh {
+      color: #f3f6fb;
+      font-size: 13.5px;
+    }
+    .cr-dict-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .cr-dict-section-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #9ca3af;
+      letter-spacing: 0.02em;
+    }
+    .cr-dict-tip {
+      font-size: 12.5px;
+      color: #dbeafe;
+      padding-left: 10px;
+      position: relative;
+    }
+    .cr-dict-tip::before {
+      content: "•";
+      position: absolute;
+      left: 0;
+      color: #60a5fa;
+    }
+    .cr-dict-example {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .cr-dict-example-en-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .cr-dict-example-en {
+      flex: 1;
+      color: #f9fafb;
+      font-size: 12.8px;
+      line-height: 1.45;
+    }
+    .cr-dict-example-speak {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+    .cr-dict-example-zh {
+      color: #9ca3af;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .cr-dict-cursor {
+      display: inline-block;
+      width: 6px;
+      height: 13px;
+      margin-left: 3px;
+      vertical-align: -2px;
+      background: #10b981;
+      border-radius: 1px;
+      animation: cr-dict-blink 0.9s steps(2, start) infinite;
+    }
+    @keyframes cr-dict-blink {
+      to { visibility: hidden; }
+    }
+    .cr-dict-card.cr-theme-light {
+      background: rgba(255, 255, 255, 0.97);
+      color: #111827;
+      border-color: rgba(15, 23, 42, 0.12);
+      box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-head {
+      border-bottom-color: rgba(15, 23, 42, 0.08);
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-word {
+      color: #0f172a;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-lemma {
+      background: rgba(37, 99, 235, 0.1);
+      color: #1d4ed8;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-phonetic,
+    .cr-dict-card.cr-theme-light .cr-dict-status,
+    .cr-dict-card.cr-theme-light .cr-dict-section-title,
+    .cr-dict-card.cr-theme-light .cr-dict-example-zh {
+      color: #4b5563;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-speak-btn,
+    .cr-dict-card.cr-theme-light .cr-dict-close-btn {
+      border-color: rgba(15, 23, 42, 0.12);
+      background: rgba(15, 23, 42, 0.04);
+      color: #374151;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-speak-btn:hover:not(:disabled),
+    .cr-dict-card.cr-theme-light .cr-dict-close-btn:hover {
+      background: rgba(15, 23, 42, 0.1);
+      color: #111827;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-speak-btn.speaking {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(5, 150, 105, 0.5);
+      color: #047857;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-context {
+      background: rgba(16, 185, 129, 0.1);
+      color: #065f46;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-context-label {
+      color: #047857;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-pos {
+      background: rgba(245, 158, 11, 0.16);
+      color: #b45309;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-zh,
+    .cr-dict-card.cr-theme-light .cr-dict-example-en {
+      color: #111827;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-section {
+      border-top-color: rgba(15, 23, 42, 0.08);
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-tip {
+      color: #1e3a8a;
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-example {
+      background: rgba(15, 23, 42, 0.04);
+    }
+    .cr-dict-card.cr-theme-light .cr-dict-error {
+      color: #b91c1c;
+      background: rgba(239, 68, 68, 0.08);
+      border-color: rgba(239, 68, 68, 0.25);
+    }
   `;
 
   class ReaderUI {
@@ -597,6 +899,14 @@
       this._activeDragCleanup = null;
       this._activeResizeCleanup = null;
       this._popoverOutsideBound = false;
+      this._dictOutsideBound = false;
+      this._dictVisible = false;
+      this._dictWord = '';
+      this._dictSpeakingKey = '';
+      this._dictSlots = null;
+      this._dictExampleRows = [];
+      this._dictCursorEl = null;
+      this._dictStatusEl = null;
       this._windowResizeBound = false;
       this._onDocumentMouseDown = (e) => {
         if (!this.popoverOpen || !this.host || !this.els) return;
@@ -607,6 +917,24 @@
           return;
         }
         this.closePopover();
+      };
+      this._onDictOutsideMouseDown = (e) => {
+        if (!this._dictVisible || !this.host || !this.els) return;
+        if (
+          this._isEventInsideEl(e, this.els.dictCard) ||
+          this._isEventInsideEl(e, this.els.selGroup)
+        ) {
+          return;
+        }
+        this.hideDictionaryCard({ notify: true });
+      };
+      this._onDictKeyDown = (e) => {
+        if (!this._dictVisible) return;
+        if (e && e.key === 'Escape') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          if (typeof e.stopPropagation === 'function') e.stopPropagation();
+          this.hideDictionaryCard({ notify: true });
+        }
       };
       this._onWindowResize = () => {
         this._clampPlayerToViewport();
@@ -669,6 +997,10 @@
 
     isPopoverOpen() {
       return Boolean(this.popoverOpen);
+    }
+
+    isDictionaryOpen() {
+      return Boolean(this._dictVisible);
     }
 
     _openPopover() {
@@ -830,9 +1162,26 @@
         this.callbacks.onTranslateSelection && this.callbacks.onTranslateSelection();
       });
 
+      const selDictBtn = document.createElement('button');
+      selDictBtn.className = 'cr-sel-btn dict';
+      selDictBtn.type = 'button';
+      selDictBtn.innerHTML = `${ICONS.book}<span>查词</span>`;
+      selDictBtn.style.display = 'none';
+      selDictBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      selDictBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.hideSelectionButton();
+        this.callbacks.onDictionarySelection && this.callbacks.onDictionarySelection();
+      });
+
       selGroup.appendChild(selBtn);
       selGroup.appendChild(selTranslateBtn);
       selGroup.appendChild(selSummaryBtn);
+      selGroup.appendChild(selDictBtn);
       this.shadow.appendChild(selGroup);
 
       // 2. Floating mini player
@@ -896,14 +1245,44 @@
       toast.className = 'cr-toast';
       this.shadow.appendChild(toast);
 
+      // 4. Dictionary popover card
+      const dictCard = document.createElement('div');
+      dictCard.className = 'cr-dict-card';
+      dictCard.id = 'cr-dict-card';
+      dictCard.innerHTML = `
+        <div class="cr-dict-head">
+          <div class="cr-dict-head-left">
+            <div class="cr-dict-word-row">
+              <span class="cr-dict-word" id="cr-dict-word"></span>
+              <span class="cr-dict-lemma" id="cr-dict-lemma"></span>
+            </div>
+            <div class="cr-dict-phonetic" id="cr-dict-phonetic"></div>
+          </div>
+          <div class="cr-dict-head-actions">
+            <button class="cr-dict-speak-btn" id="cr-dict-speak-word" type="button" title="朗读单词">${ICONS.speaker}</button>
+            <button class="cr-dict-close-btn" id="cr-dict-close" type="button" title="关闭词典">${ICONS.close}</button>
+          </div>
+        </div>
+        <div class="cr-dict-body" id="cr-dict-body"></div>
+      `;
+      this.shadow.appendChild(dictCard);
+
       (document.body || document.documentElement).appendChild(this.host);
 
       const q = (sel) => this.shadow.querySelector(sel);
       this.els = {
         selGroup,
         selBtn,
+        selDictBtn,
         selTranslateBtn,
         selSummaryBtn,
+        dictCard,
+        dictWord: q('#cr-dict-word'),
+        dictLemma: q('#cr-dict-lemma'),
+        dictPhonetic: q('#cr-dict-phonetic'),
+        dictSpeakWordBtn: q('#cr-dict-speak-word'),
+        dictCloseBtn: q('#cr-dict-close'),
+        dictBody: q('#cr-dict-body'),
         player,
         toast,
         summaryCard: q('#cr-summary-card'),
@@ -955,6 +1334,20 @@
       els.toggleBtn.addEventListener('click', () => callbacks.onTogglePause && callbacks.onTogglePause());
       els.nextBtn.addEventListener('click', () => callbacks.onNext && callbacks.onNext());
       els.stopBtn.addEventListener('click', () => callbacks.onStop && callbacks.onStop());
+      if (els.dictCloseBtn) {
+        els.dictCloseBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.hideDictionaryCard({ notify: true });
+        });
+      }
+      if (els.dictSpeakWordBtn) {
+        els.dictSpeakWordBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (this._dictWord && callbacks.onDictionarySpeakWord) {
+            callbacks.onDictionarySpeakWord(this._dictWord);
+          }
+        });
+      }
       els.continueBtn.addEventListener('click', () => {
         const nextVal = !els.continueBtn.classList.contains('active');
         els.continueBtn.classList.toggle('active', nextVal);
@@ -1216,10 +1609,24 @@
       }
     }
 
-    showSelectionButton(x, y, { showSummary = true, showTranslate = true, anchorTop } = {}) {
+    showSelectionButton(
+      x,
+      y,
+      { showRead = true, showSummary = true, showTranslate = true, showDictionary = false, anchorTop } = {}
+    ) {
+      if (!(showRead || showDictionary || showTranslate || showSummary)) {
+        this.hideSelectionButton();
+        return;
+      }
       this._ensureMounted();
       const group = this.els.selGroup;
       const btn = this.els.selBtn;
+      if (btn) {
+        btn.style.display = showRead ? '' : 'none';
+      }
+      if (this.els.selDictBtn) {
+        this.els.selDictBtn.style.display = showDictionary ? '' : 'none';
+      }
       if (this.els.selTranslateBtn) {
         this.els.selTranslateBtn.style.display = showTranslate ? '' : 'none';
       }
@@ -1228,7 +1635,12 @@
       }
       const winWidth = (typeof window !== 'undefined' && window.innerWidth) || 1280;
       const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
-      const estWidth = 90 + (showTranslate ? 64 : 0) + (showSummary ? 74 : 0);
+      const estWidth =
+        16 +
+        (showRead ? 74 : 0) +
+        (showDictionary ? 68 : 0) +
+        (showTranslate ? 64 : 0) +
+        (showSummary ? 74 : 0);
       const clampedX = Math.max(12, Math.min(Math.max(12, winWidth - estWidth), x));
       let clampedY;
       if (y + 42 > winHeight && typeof anchorTop === 'number' && Number.isFinite(anchorTop)) {
@@ -1241,13 +1653,416 @@
         group.style.top = `${clampedY}px`;
         group.classList.add('visible');
       }
-      btn.classList.add('visible');
+      if (btn) btn.classList.toggle('visible', Boolean(showRead));
     }
 
     hideSelectionButton() {
       if (!this.host) return;
       if (this.els.selGroup) this.els.selGroup.classList.remove('visible');
       this.els.selBtn.classList.remove('visible');
+    }
+
+    _bindDictOutsideListeners() {
+      if (this._dictOutsideBound) return;
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('mousedown', this._onDictOutsideMouseDown, true);
+        document.addEventListener('keydown', this._onDictKeyDown, true);
+        this._dictOutsideBound = true;
+      }
+    }
+
+    _unbindDictOutsideListeners() {
+      if (!this._dictOutsideBound) return;
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('mousedown', this._onDictOutsideMouseDown, true);
+        document.removeEventListener('keydown', this._onDictKeyDown, true);
+      }
+      this._dictOutsideBound = false;
+    }
+
+    _resetDictBodyState() {
+      this._dictSlots = null;
+      this._dictExampleRows = [];
+      this._dictCursorEl = null;
+      this._dictStatusEl = null;
+    }
+
+    _clearDictBody(body) {
+      if (body) {
+        while (body.firstChild) body.removeChild(body.firstChild);
+      }
+      this._resetDictBodyState();
+    }
+
+    _attachDictSlot(body, el, nextSibling) {
+      if (!body || !el || el.parentNode === body) return;
+      if (nextSibling && nextSibling.parentNode === body && typeof body.insertBefore === 'function') {
+        body.insertBefore(el, nextSibling);
+      } else {
+        body.appendChild(el);
+      }
+    }
+
+    showDictionaryCard({ word = '', anchorRect = null, statusText = '正在查词...' } = {}) {
+      this._ensureMounted();
+      const card = this.els.dictCard;
+      if (!card) return;
+      this._dictWord = String(word || '').trim();
+      this._dictVisible = true;
+      this._dictSpeakingKey = '';
+
+      if (this.els.dictWord) this.els.dictWord.textContent = this._dictWord;
+      if (this.els.dictLemma) {
+        this.els.dictLemma.textContent = '';
+        this.els.dictLemma.classList.remove('visible');
+      }
+      if (this.els.dictPhonetic) this.els.dictPhonetic.textContent = '';
+      if (this.els.dictSpeakWordBtn) {
+        this.els.dictSpeakWordBtn.classList.remove('speaking');
+        this.els.dictSpeakWordBtn.disabled = !this._dictWord;
+      }
+      if (this.els.dictBody) {
+        this._clearDictBody(this.els.dictBody);
+        const statusEl = document.createElement('div');
+        statusEl.className = 'cr-dict-status';
+        statusEl.textContent = statusText;
+        const cursor = document.createElement('span');
+        cursor.className = 'cr-dict-cursor';
+        statusEl.appendChild(cursor);
+        this.els.dictBody.appendChild(statusEl);
+        this._dictStatusEl = statusEl;
+        this._dictCursorEl = cursor;
+      }
+
+      const winWidth = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+      const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
+      const cardWidth = Math.min(368, Math.max(240, winWidth - 24));
+      let left = Math.round((winWidth - cardWidth) / 2);
+      if (anchorRect && typeof anchorRect.left === 'number' && typeof anchorRect.bottom === 'number') {
+        left = Math.max(12, Math.min(winWidth - cardWidth - 12, Math.round(anchorRect.left)));
+        const anchorTop = typeof anchorRect.top === 'number' ? anchorRect.top : anchorRect.bottom;
+        const spaceBelow = winHeight - anchorRect.bottom - 18;
+        const spaceAbove = anchorTop - 18;
+        if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+          const top = Math.max(12, Math.round(anchorRect.bottom + 8));
+          card.style.top = `${top}px`;
+          card.style.bottom = 'auto';
+          card.style.maxHeight = `${Math.max(160, Math.min(480, Math.round(winHeight - top - 12)))}px`;
+        } else {
+          const bottom = Math.max(12, Math.round(winHeight - anchorTop + 8));
+          card.style.top = 'auto';
+          card.style.bottom = `${bottom}px`;
+          card.style.maxHeight = `${Math.max(160, Math.min(480, Math.round(anchorTop - 20)))}px`;
+        }
+      } else {
+        card.style.top = '72px';
+        card.style.bottom = 'auto';
+        card.style.maxHeight = `${Math.max(160, Math.min(480, winHeight - 96))}px`;
+      }
+      card.style.left = `${left}px`;
+      card.classList.add('visible');
+      this._bindDictOutsideListeners();
+    }
+
+    updateDictionaryCard({ data = null, isStreaming = false, statusText = '', error = '' } = {}) {
+      if (!this.host || !this.els || !this.els.dictCard) return;
+      if (data && data.word) {
+        this._dictWord = data.word;
+        if (this.els.dictWord) this.els.dictWord.textContent = data.word;
+        if (this.els.dictSpeakWordBtn) this.els.dictSpeakWordBtn.disabled = false;
+      }
+      if (this.els.dictLemma) {
+        const lemma = data && data.lemma ? data.lemma : '';
+        this.els.dictLemma.textContent = lemma;
+        this.els.dictLemma.classList.toggle('visible', Boolean(lemma));
+      }
+      if (this.els.dictPhonetic) {
+        const displayWord = String(this._dictWord || '').trim();
+        const isSingleWord = Boolean(displayWord) && !/\s/.test(displayWord);
+        const us = isSingleWord && data && data.phonetic && data.phonetic.us ? data.phonetic.us : '';
+        const uk = isSingleWord && data && data.phonetic && data.phonetic.uk ? data.phonetic.uk : '';
+        const parts = [];
+        if (us) parts.push(`美 ${us}`);
+        if (uk && uk !== us) parts.push(`英 ${uk}`);
+        else if (uk && !us) parts.push(`英 ${uk}`);
+        this.els.dictPhonetic.textContent = parts.join('   ');
+      }
+
+      const body = this.els.dictBody;
+      if (!body) return;
+
+      if (error) {
+        this._clearDictBody(body);
+        const errEl = document.createElement('div');
+        errEl.className = 'cr-dict-error';
+        errEl.textContent = error;
+        body.appendChild(errEl);
+        this._dictStatusEl = errEl;
+        return;
+      }
+
+      const hasAnyContent = Boolean(
+        data &&
+          (data.context_meaning ||
+            (data.meanings && data.meanings.length > 0) ||
+            (data.tips && data.tips.length > 0) ||
+            (data.examples && data.examples.length > 0))
+      );
+
+      if (!hasAnyContent) {
+        this._clearDictBody(body);
+        if (!isStreaming) {
+          const errEl = document.createElement('div');
+          errEl.className = 'cr-dict-error';
+          errEl.textContent = '未获取到有效释义，请重试';
+          body.appendChild(errEl);
+          this._dictStatusEl = errEl;
+          return;
+        }
+        const statusEl = document.createElement('div');
+        statusEl.className = 'cr-dict-status';
+        statusEl.textContent = statusText || '正在查词...';
+        const cursor = document.createElement('span');
+        cursor.className = 'cr-dict-cursor';
+        statusEl.appendChild(cursor);
+        body.appendChild(statusEl);
+        this._dictStatusEl = statusEl;
+        this._dictCursorEl = cursor;
+        return;
+      }
+
+      if (this._dictStatusEl && this._dictStatusEl.parentNode === body) {
+        body.removeChild(this._dictStatusEl);
+      }
+      this._dictStatusEl = null;
+
+      if (this._dictCursorEl && this._dictCursorEl.parentNode) {
+        this._dictCursorEl.parentNode.removeChild(this._dictCursorEl);
+      }
+      this._dictCursorEl = null;
+
+      if (!this._dictSlots) {
+        this._dictSlots = { context: null, contextVal: null, meanings: null, tips: null, examples: null };
+      }
+      const slots = this._dictSlots;
+      let lastTextTarget = null;
+
+      if (data.context_meaning) {
+        if (!slots.context) {
+          const ctxEl = document.createElement('div');
+          ctxEl.className = 'cr-dict-context';
+          const label = document.createElement('span');
+          label.className = 'cr-dict-context-label';
+          label.textContent = '语境义';
+          const val = document.createElement('span');
+          ctxEl.appendChild(label);
+          ctxEl.appendChild(val);
+          slots.context = ctxEl;
+          slots.contextVal = val;
+        }
+        slots.contextVal.textContent = data.context_meaning;
+        this._attachDictSlot(body, slots.context, slots.meanings || slots.tips || slots.examples);
+        lastTextTarget = slots.contextVal;
+      } else if (slots.context) {
+        if (slots.context.parentNode === body) body.removeChild(slots.context);
+        slots.context = null;
+        slots.contextVal = null;
+      }
+
+      if (Array.isArray(data.meanings) && data.meanings.length > 0) {
+        if (!slots.meanings) {
+          const listEl = document.createElement('div');
+          listEl.className = 'cr-dict-meanings';
+          slots.meanings = listEl;
+        }
+        const listEl = slots.meanings;
+        while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+        for (const item of data.meanings) {
+          const row = document.createElement('div');
+          row.className = 'cr-dict-meaning-row';
+          if (item.pos) {
+            const posEl = document.createElement('span');
+            posEl.className = 'cr-dict-pos';
+            posEl.textContent = item.pos;
+            row.appendChild(posEl);
+          }
+          const zhEl = document.createElement('span');
+          zhEl.className = 'cr-dict-zh';
+          zhEl.textContent = item.zh || '';
+          row.appendChild(zhEl);
+          listEl.appendChild(row);
+          lastTextTarget = zhEl;
+        }
+        this._attachDictSlot(body, listEl, slots.tips || slots.examples);
+      } else if (slots.meanings) {
+        if (slots.meanings.parentNode === body) body.removeChild(slots.meanings);
+        slots.meanings = null;
+      }
+
+      if (Array.isArray(data.tips) && data.tips.length > 0) {
+        if (!slots.tips) {
+          const sec = document.createElement('div');
+          sec.className = 'cr-dict-section';
+          const title = document.createElement('div');
+          title.className = 'cr-dict-section-title';
+          title.textContent = '记忆技巧';
+          sec.appendChild(title);
+          slots.tips = sec;
+          slots.tipsTitle = title;
+        }
+        const sec = slots.tips;
+        while (sec.children.length > 1) {
+          sec.removeChild(sec.children[sec.children.length - 1]);
+        }
+        for (const tip of data.tips) {
+          const tipEl = document.createElement('div');
+          tipEl.className = 'cr-dict-tip';
+          tipEl.textContent = tip;
+          sec.appendChild(tipEl);
+          lastTextTarget = tipEl;
+        }
+        this._attachDictSlot(body, sec, slots.examples);
+      } else if (slots.tips) {
+        if (slots.tips.parentNode === body) body.removeChild(slots.tips);
+        slots.tips = null;
+        slots.tipsTitle = null;
+      }
+
+      if (Array.isArray(data.examples) && data.examples.length > 0) {
+        if (!slots.examples) {
+          const sec = document.createElement('div');
+          sec.className = 'cr-dict-section';
+          const title = document.createElement('div');
+          title.className = 'cr-dict-section-title';
+          title.textContent = '例句（点击喇叭朗读）';
+          sec.appendChild(title);
+          slots.examples = sec;
+        }
+        const sec = slots.examples;
+        this._attachDictSlot(body, sec, null);
+
+        data.examples.forEach((ex, idx) => {
+          const exKey = `example-${idx}`;
+          let rowState = this._dictExampleRows[idx];
+          if (!rowState) {
+            const exEl = document.createElement('div');
+            exEl.className = 'cr-dict-example';
+
+            const enRow = document.createElement('div');
+            enRow.className = 'cr-dict-example-en-row';
+
+            const enSpan = document.createElement('span');
+            enSpan.className = 'cr-dict-example-en';
+            enRow.appendChild(enSpan);
+
+            const speakBtn = document.createElement('button');
+            speakBtn.type = 'button';
+            speakBtn.className = 'cr-dict-speak-btn cr-dict-example-speak';
+            speakBtn.setAttribute('data-dict-speak-key', exKey);
+            speakBtn.innerHTML = ICONS.speaker;
+
+            rowState = {
+              exKey,
+              exEl,
+              enRow,
+              enSpan,
+              speakBtn,
+              zhEl: null,
+              enText: '',
+              enComplete: false
+            };
+
+            speakBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              if (!rowState.enText || !rowState.enComplete) return;
+              if (this.callbacks.onDictionarySpeakExample) {
+                this.callbacks.onDictionarySpeakExample(rowState.enText, exKey);
+              }
+            });
+
+            enRow.appendChild(speakBtn);
+            exEl.appendChild(enRow);
+            sec.appendChild(exEl);
+            this._dictExampleRows[idx] = rowState;
+          }
+
+          rowState.enText = ex.en || '';
+          rowState.enComplete = Boolean(ex.enComplete);
+          rowState.enSpan.textContent = rowState.enText;
+          rowState.speakBtn.title = rowState.enComplete ? '朗读例句' : '例句生成中...';
+          rowState.speakBtn.disabled = !rowState.enComplete;
+          rowState.speakBtn.classList.toggle('speaking', this._dictSpeakingKey === exKey);
+          lastTextTarget = rowState.enSpan;
+
+          if (ex.zh) {
+            if (!rowState.zhEl) {
+              const zhEl = document.createElement('div');
+              zhEl.className = 'cr-dict-example-zh';
+              rowState.exEl.appendChild(zhEl);
+              rowState.zhEl = zhEl;
+            }
+            rowState.zhEl.textContent = ex.zh;
+            lastTextTarget = rowState.zhEl;
+          } else if (rowState.zhEl) {
+            if (rowState.zhEl.parentNode === rowState.exEl) {
+              rowState.exEl.removeChild(rowState.zhEl);
+            }
+            rowState.zhEl = null;
+          }
+        });
+
+        while (this._dictExampleRows.length > data.examples.length) {
+          const removed = this._dictExampleRows.pop();
+          if (removed && removed.exEl && removed.exEl.parentNode === sec) {
+            sec.removeChild(removed.exEl);
+          }
+        }
+      } else if (slots.examples) {
+        if (slots.examples.parentNode === body) body.removeChild(slots.examples);
+        slots.examples = null;
+        this._dictExampleRows = [];
+      }
+
+      if (isStreaming && lastTextTarget) {
+        const cursor = document.createElement('span');
+        cursor.className = 'cr-dict-cursor';
+        lastTextTarget.appendChild(cursor);
+        this._dictCursorEl = cursor;
+      }
+    }
+
+    setDictionarySpeakingKey(key = '') {
+      this._dictSpeakingKey = key || '';
+      if (!this.host || !this.els) return;
+      if (this.els.dictSpeakWordBtn) {
+        this.els.dictSpeakWordBtn.classList.toggle('speaking', this._dictSpeakingKey === 'word');
+      }
+      if (this.els.dictBody && typeof this.els.dictBody.querySelectorAll === 'function') {
+        const btns = this.els.dictBody.querySelectorAll('[data-dict-speak-key]');
+        for (const btn of btns) {
+          const btnKey = btn.getAttribute('data-dict-speak-key');
+          btn.classList.toggle('speaking', Boolean(btnKey && btnKey === this._dictSpeakingKey));
+        }
+      } else if (Array.isArray(this._dictExampleRows)) {
+        for (const row of this._dictExampleRows) {
+          if (row && row.speakBtn) {
+            row.speakBtn.classList.toggle('speaking', Boolean(row.exKey && row.exKey === this._dictSpeakingKey));
+          }
+        }
+      }
+    }
+
+    hideDictionaryCard({ notify = false } = {}) {
+      const wasVisible = this._dictVisible;
+      this._dictVisible = false;
+      this._dictSpeakingKey = '';
+      this._unbindDictOutsideListeners();
+      if (this.host && this.els && this.els.dictCard) {
+        this.els.dictCard.classList.remove('visible');
+      }
+      if (notify && wasVisible && this.callbacks.onDictionaryClose) {
+        this.callbacks.onDictionaryClose();
+      }
     }
 
     showSummaryLoading(label = '正在提炼重点...') {
@@ -1624,6 +2439,7 @@
       this._cleanupActivePointerInteractions();
       this._unbindWindowResize();
       this.hideSelectionButton();
+      this.hideDictionaryCard({ notify: false });
       this.hidePlayer();
       if (this.host && this.els && this.els.toast) {
         this.els.toast.classList.remove('visible');
@@ -1743,6 +2559,7 @@
       const useLight = uiTheme === 'light' || prefersLight;
       this.els.player.classList.toggle('cr-theme-light', useLight);
       if (this.els.selGroup) this.els.selGroup.classList.toggle('cr-theme-light', useLight);
+      if (this.els.dictCard) this.els.dictCard.classList.toggle('cr-theme-light', useLight);
     }
 
     updatePlaybackState(payload) {

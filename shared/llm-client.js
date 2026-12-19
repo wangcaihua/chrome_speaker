@@ -1,12 +1,22 @@
 (function (globalScope) {
+  const defaults =
+    globalScope.ChromeReaderDefaults ||
+    (typeof require === 'function' ? require('./defaults.js') : null);
+  const textMetrics =
+    globalScope.ChromeReaderTextMetrics ||
+    defaults ||
+    (typeof require === 'function' ? require('./text-metrics.js') : null);
   const DEFAULT_LLM_BASE_URL = 'https://api.openai.com/v1';
   const DEFAULT_LLM_MODEL = 'gpt-4o-mini';
   const DEFAULT_SUMMARY_TIMEOUT_MS = 45000;
   const DEFAULT_TRANSLATE_TIMEOUT_MS = 60000;
+  const DEFAULT_DICTIONARY_TIMEOUT_MS = 30000;
   const DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS = 180000;
   const DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS = 300000;
+  const DEFAULT_DICTIONARY_TOTAL_TIMEOUT_MS = 90000;
   const DEFAULT_MAX_SSE_BUFFER_CHARS = 512 * 1024;
   const DEFAULT_TRANSLATE_MAX_TOKENS = 2048;
+  const DEFAULT_DICTIONARY_MAX_TOKENS = 1024;
   const DEFAULT_MAX_INPUT_CHARS = 16000;
   const SHORT_SUMMARY_THRESHOLD_CHARS = 300;
   const SHORT_SUMMARY_CONSTRAINT =
@@ -44,6 +54,38 @@
 1. **保留段落结构**：严格保持原文的段落划分，每段独立成段并用换行分隔，方便对照浏览与逐句高亮播报。
 2. **纯文本无 Markdown**：严禁输出任何 Markdown 标记（如 \`#\`、\`**\`、\`-\`、\`*\`、代码块）、URL 链接或 Emoji；将符号转化为适合朗读的表达（例如用“超过百分之五十”替代 \`>50%\`）。
 3. **直接输出译文正文**：不要添加“以下是译文：”等任何前缀、注释或结尾客套话。`;
+
+  const DEFAULT_DICTIONARY_SYSTEM_PROMPT = `你是一位精准、极简的英汉学习词典引擎。请严格输出单个合法 JSON 对象，禁止输出任何 Markdown 代码块标记（如 \`\`\`json）、前言或解释文字。
+
+### 输出 JSON 结构（必须严格按以下键名与顺序输出）
+{
+  "word": "查询词的标准拼写（若输入有轻微拼错则填纠正后的词）",
+  "phonetic": {
+    "us": "仅当查询词为单个单词时填美式 IPA 音标，如 /rɪˈzɪliənt/；超过一个单词必须留空字符串",
+    "uk": "仅当查询词为单个单词时填英式 IPA 音标，如 /rɪˈzɪliənt/；超过一个单词必须留空字符串"
+  },
+  "lemma": "若为变形词填原型及形态（如 run 的过去式），否则留空字符串",
+  "context_meaning": "若提供了所在原句，给出一句最贴合该语境的中文义；未提供原句则留空字符串",
+  "meanings": [
+    { "pos": "词性缩写，如 n. / v. / adj. / phr.", "zh": "核心中文释义，用分号隔开" }
+  ],
+  "tips": [
+    "1条实用记忆技巧"
+  ],
+  "examples": [
+    { "en": "纯净英文例句", "zh": "对应中文翻译" }
+  ]
+}
+
+### 长度与内容强约束（必须严格遵守）
+1. **严格限长**：
+   - \`lemma\`：不超过 15 个汉字。
+   - \`context_meaning\`：不超过 18 个汉字。
+   - \`meanings\`：**1～3 条**；每条 \`zh\` 最多 3 个核心义项，不超过 20 个汉字。
+   - \`tips\`：**1～2 条**；每条不超过 32 个汉字。优先词根词缀、画面联想或易混词对比，禁止生硬谐音梗和废话。
+   - \`examples\`：**固定 2 条**；每条 \`en\` 控制在 **8～15 个英文词**，\`zh\` 不超过 25 个汉字。
+2. **例句适配 TTS**：\`examples[].en\` 必须为纯净英文句子和正常英文标点，严禁包含序号、星号、括号注释或任何中文字符。
+3. **合法 JSON**：仅使用双引号，严禁尾部逗号，所有字段必须存在（无内容时用空字符串 \`""\` 或空数组 \`[]\`，不要省略字段）。`;
 
   function isLocalHostname(hostname) {
     return (
@@ -290,39 +332,75 @@
     }
   }
 
-  function buildUserMessage({ isTranslate, scope, title, trimmedText }) {
+  function buildUserMessage({ isTranslate, isDictionary, scope, title, trimmedText, context = '' }) {
+    if (isDictionary) {
+      const cleanWord = String(trimmedText || '').trim().slice(0, 120);
+      const cleanContext = String(context || '').trim().slice(0, 400);
+      if (cleanContext) {
+        return `查询词：${cleanWord}\n所在原句：${cleanContext}`;
+      }
+      return `查询词：${cleanWord}`;
+    }
     const isPage = scope === 'page';
     const scopeLabel = isPage ? '以下网页全文' : '以下选中内容';
     const titlePrefix = isPage && title && title.trim() ? `标题：${title.trim()}\n\n` : '';
     if (isTranslate) {
       return `请将${scopeLabel}完整翻译为自然流畅的简体中文（不做总结、保留段落结构，直接输出适合语音朗读的译文正文）：\n\n${titlePrefix}${trimmedText}`;
     }
-    const shortHint =
-      trimmedText.length < SHORT_SUMMARY_THRESHOLD_CHARS ? SHORT_SUMMARY_CONSTRAINT : '';
+    const unitLen =
+      textMetrics && typeof textMetrics.countTextUnits === 'function'
+        ? textMetrics.countTextUnits(trimmedText, {
+            maxScanChars: 4096,
+            maxLexicalUnits: SHORT_SUMMARY_THRESHOLD_CHARS
+          })
+        : trimmedText.length;
+    const shortHint = unitLen < SHORT_SUMMARY_THRESHOLD_CHARS ? SHORT_SUMMARY_CONSTRAINT : '';
     return `请为${scopeLabel}提炼核心重点，无论原文是什么语言，请务必用流畅的简体中文直接输出适合语音朗读的正文${shortHint}：\n\n${titlePrefix}${trimmedText}`;
   }
 
-  async function runOpenAiTextTask({
+  function parseDictionaryResult(rawText) {
+    if (defaults && typeof defaults.parsePartialDictionaryJson === 'function') {
+      return defaults.parsePartialDictionaryJson(rawText, { isFinal: true });
+    }
+    try {
+      const stripped = String(rawText || '')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```\s*$/i, '')
+        .trim();
+      return JSON.parse(stripped);
+    } catch {
+      return null;
+    }
+  }
+
+  function prepareOpenAiTaskContext({
     task = 'summary',
     baseUrl,
     apiKey,
     model,
     text,
+    context = '',
     title = '',
     scope = 'selection',
     systemPrompt = '',
-    temperature = 0.3,
+    temperature,
     maxTokens,
     timeoutMs,
-    maxRetries = 1,
-    retryDelayMs = 600,
     fetchImpl,
     signal
   } = {}) {
     const isTranslate = task === 'translate';
+    const isDictionary = task === 'dictionary';
     const trimmedText = truncateInputText(text);
     if (!trimmedText) {
-      throw new Error(isTranslate ? '没有可供翻译的文本内容' : '没有可供总结的文本内容');
+      throw new Error(
+        isDictionary
+          ? '没有可供查询的单词或短语'
+          : isTranslate
+            ? '没有可供翻译的文本内容'
+            : '没有可供总结的文本内容'
+      );
     }
 
     const endpoint = normalizeChatCompletionsUrl(baseUrl);
@@ -333,17 +411,24 @@
 
     const finalModel =
       typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
-    const defaultPrompt = isTranslate
-      ? DEFAULT_TRANSLATE_SYSTEM_PROMPT
-      : DEFAULT_SUMMARY_SYSTEM_PROMPT;
+    const defaultPrompt = isDictionary
+      ? DEFAULT_DICTIONARY_SYSTEM_PROMPT
+      : isTranslate
+        ? DEFAULT_TRANSLATE_SYSTEM_PROMPT
+        : DEFAULT_SUMMARY_SYSTEM_PROMPT;
     const finalPrompt =
       typeof systemPrompt === 'string' && systemPrompt.trim()
         ? systemPrompt.trim()
         : defaultPrompt;
 
-    const tempNum = Number(temperature);
-    const safeTemp = Number.isFinite(tempNum) ? Math.max(0, Math.min(2, tempNum)) : 0.3;
-    const defaultMaxTok = isTranslate ? DEFAULT_TRANSLATE_MAX_TOKENS : 800;
+    const defaultTemp = isDictionary ? 0.2 : 0.3;
+    const tempNum = temperature === undefined ? defaultTemp : Number(temperature);
+    const safeTemp = Number.isFinite(tempNum) ? Math.max(0, Math.min(2, tempNum)) : defaultTemp;
+    const defaultMaxTok = isDictionary
+      ? DEFAULT_DICTIONARY_MAX_TOKENS
+      : isTranslate
+        ? DEFAULT_TRANSLATE_MAX_TOKENS
+        : 800;
     const maxTokNum = Number(maxTokens);
     const safeMaxTokens =
       Number.isFinite(maxTokNum) && maxTokNum >= 64
@@ -352,11 +437,20 @@
     const effectiveTimeoutMs =
       typeof timeoutMs === 'number' && timeoutMs > 0
         ? timeoutMs
-        : isTranslate
-          ? DEFAULT_TRANSLATE_TIMEOUT_MS
-          : DEFAULT_SUMMARY_TIMEOUT_MS;
+        : isDictionary
+          ? DEFAULT_DICTIONARY_TIMEOUT_MS
+          : isTranslate
+            ? DEFAULT_TRANSLATE_TIMEOUT_MS
+            : DEFAULT_SUMMARY_TIMEOUT_MS;
 
-    const userMessage = buildUserMessage({ isTranslate, scope, title, trimmedText });
+    const userMessage = buildUserMessage({
+      isTranslate,
+      isDictionary,
+      scope,
+      title,
+      trimmedText,
+      context
+    });
 
     const doFetch =
       fetchImpl ||
@@ -369,12 +463,73 @@
     const onOuterAbort = () => controller.abort();
     if (signal) {
       if (signal.aborted) {
-        const err = new Error(isTranslate ? '已取消翻译' : '已取消总结');
+        const err = new Error(isDictionary ? '已取消查词' : isTranslate ? '已取消翻译' : '已取消总结');
         err.name = 'AbortError';
         throw err;
       }
       signal.addEventListener('abort', onOuterAbort, { once: true });
     }
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (cleanKey) {
+      headers.Authorization = `Bearer ${cleanKey}`;
+    }
+
+    return {
+      isTranslate,
+      isDictionary,
+      endpoint,
+      headers,
+      finalModel,
+      finalPrompt,
+      safeTemp,
+      safeMaxTokens,
+      effectiveTimeoutMs,
+      userMessage,
+      doFetch,
+      controller,
+      onOuterAbort
+    };
+  }
+
+  function finalizeOpenAiTaskOutput({ isDictionary, isTranslate, rawContent, finalModel, truncated }) {
+    if (isDictionary) {
+      const rawTrimmed = String(rawContent || '').trim();
+      const dictionary = parseDictionaryResult(rawTrimmed);
+      if (!dictionary) {
+        if (truncated) {
+          throw new Error('模型输出被最大 Token 截断（思考过程耗尽额度），请调大 Max Tokens 或切换非思考模型');
+        }
+        throw new Error('模型未返回有效的词典 JSON 数据');
+      }
+      return { dictionary, raw: rawTrimmed, summary: rawTrimmed, model: finalModel, truncated };
+    }
+    const output = cleanSummaryForTts(rawContent);
+    if (!output) {
+      throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
+    }
+    return isTranslate
+      ? { translation: output, summary: output, model: finalModel, truncated }
+      : { summary: output, model: finalModel, truncated };
+  }
+
+  async function runOpenAiTextTask(opts = {}) {
+    const { maxRetries = 1, retryDelayMs = 600, signal } = opts;
+    const {
+      isTranslate,
+      isDictionary,
+      endpoint,
+      headers,
+      finalModel,
+      finalPrompt,
+      safeTemp,
+      safeMaxTokens,
+      effectiveTimeoutMs,
+      userMessage,
+      doFetch,
+      controller,
+      onOuterAbort
+    } = prepareOpenAiTaskContext(opts);
 
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -383,11 +538,6 @@
     }, effectiveTimeoutMs);
 
     try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (cleanKey) {
-        headers.Authorization = `Bearer ${cleanKey}`;
-      }
-
       const body = await postChatCompletionWithResilience({
         doFetch,
         endpoint,
@@ -407,17 +557,17 @@
       });
 
       const rawContent = extractMessageContent(body);
-      const output = cleanSummaryForTts(rawContent);
       const truncated = extractFinishReason(body) === 'length';
-      if (!output) {
-        throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
-      }
-      return isTranslate
-        ? { translation: output, summary: output, model: finalModel, truncated }
-        : { summary: output, model: finalModel, truncated };
+      return finalizeOpenAiTaskOutput({
+        isDictionary,
+        isTranslate,
+        rawContent,
+        finalModel,
+        truncated
+      });
     } catch (err) {
       if (timedOut) {
-        const label = isTranslate ? '模型翻译超时' : '模型摘要超时';
+        const label = isDictionary ? '模型查词超时' : isTranslate ? '模型翻译超时' : '模型摘要超时';
         throw new Error(`${label}（>${Math.round(effectiveTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
       }
       if (err && err.name === 'AbortError') {
@@ -430,93 +580,44 @@
     }
   }
 
-  async function streamOpenAiTextTask({
-    task = 'summary',
-    baseUrl,
-    apiKey,
-    model,
-    text,
-    title = '',
-    scope = 'selection',
-    systemPrompt = '',
-    temperature = 0.3,
-    maxTokens,
-    timeoutMs,
-    totalTimeoutMs,
-    maxBufferChars,
-    maxRetries = 1,
-    retryDelayMs = 600,
-    onDelta,
-    onThinking,
-    fetchImpl,
-    signal
-  } = {}) {
-    const isTranslate = task === 'translate';
-    const trimmedText = truncateInputText(text);
-    if (!trimmedText) {
-      throw new Error(isTranslate ? '没有可供翻译的文本内容' : '没有可供总结的文本内容');
-    }
+  async function streamOpenAiTextTask(opts = {}) {
+    const {
+      totalTimeoutMs,
+      maxBufferChars,
+      maxRetries = 1,
+      retryDelayMs = 600,
+      onDelta,
+      onThinking,
+      signal
+    } = opts;
+    const {
+      isTranslate,
+      isDictionary,
+      endpoint,
+      headers,
+      finalModel,
+      finalPrompt,
+      safeTemp,
+      safeMaxTokens,
+      effectiveTimeoutMs,
+      userMessage,
+      doFetch,
+      controller,
+      onOuterAbort
+    } = prepareOpenAiTaskContext(opts);
 
-    const endpoint = normalizeChatCompletionsUrl(baseUrl);
-    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
-    if (!cleanKey && !isLocalEndpoint(endpoint)) {
-      throw new Error('请先在插件弹窗中配置 API Key');
-    }
-
-    const finalModel =
-      typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
-    const defaultPrompt = isTranslate
-      ? DEFAULT_TRANSLATE_SYSTEM_PROMPT
-      : DEFAULT_SUMMARY_SYSTEM_PROMPT;
-    const finalPrompt =
-      typeof systemPrompt === 'string' && systemPrompt.trim()
-        ? systemPrompt.trim()
-        : defaultPrompt;
-
-    const tempNum = Number(temperature);
-    const safeTemp = Number.isFinite(tempNum) ? Math.max(0, Math.min(2, tempNum)) : 0.3;
-    const defaultMaxTok = isTranslate ? DEFAULT_TRANSLATE_MAX_TOKENS : 800;
-    const maxTokNum = Number(maxTokens);
-    const safeMaxTokens =
-      Number.isFinite(maxTokNum) && maxTokNum >= 64
-        ? Math.min(8192, Math.round(maxTokNum))
-        : defaultMaxTok;
-    const effectiveTimeoutMs =
-      typeof timeoutMs === 'number' && timeoutMs > 0
-        ? timeoutMs
-        : isTranslate
-          ? DEFAULT_TRANSLATE_TIMEOUT_MS
-          : DEFAULT_SUMMARY_TIMEOUT_MS;
     const effectiveTotalTimeoutMs =
       typeof totalTimeoutMs === 'number' && totalTimeoutMs > 0
         ? totalTimeoutMs
-        : isTranslate
-          ? DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS
-          : DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS;
+        : isDictionary
+          ? DEFAULT_DICTIONARY_TOTAL_TIMEOUT_MS
+          : isTranslate
+            ? DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS
+            : DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS;
     const effectiveMaxBufferChars =
       typeof maxBufferChars === 'number' && maxBufferChars > 0
         ? maxBufferChars
         : DEFAULT_MAX_SSE_BUFFER_CHARS;
-
-    const userMessage = buildUserMessage({ isTranslate, scope, title, trimmedText });
-
-    const doFetch =
-      fetchImpl ||
-      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
-    if (typeof doFetch !== 'function') {
-      throw new Error('当前环境不支持网络请求');
-    }
-
-    const controller = new AbortController();
-    const onOuterAbort = () => controller.abort();
-    if (signal) {
-      if (signal.aborted) {
-        const err = new Error(isTranslate ? '已取消翻译' : '已取消总结');
-        err.name = 'AbortError';
-        throw err;
-      }
-      signal.addEventListener('abort', onOuterAbort, { once: true });
-    }
 
     let timedOut = false;
     let totalTimedOut = false;
@@ -537,9 +638,6 @@
     let reader = null;
     let streamCompleted = false;
     try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
-
       const res = await fetchChatCompletionResponse({
         doFetch,
         endpoint,
@@ -569,15 +667,16 @@
       if (!hasReader || contentType.includes('application/json')) {
         const body = await res.json();
         const rawContent = extractMessageContent(body);
-        const output = cleanSummaryForTts(rawContent);
         const truncated = extractFinishReason(body) === 'length';
-        if (!output) {
-          throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
-        }
-        if (typeof onDelta === 'function') onDelta(output, output);
-        return isTranslate
-          ? { translation: output, summary: output, model: finalModel, truncated }
-          : { summary: output, model: finalModel, truncated };
+        const result = finalizeOpenAiTaskOutput({
+          isDictionary,
+          isTranslate,
+          rawContent,
+          finalModel,
+          truncated
+        });
+        if (typeof onDelta === 'function') onDelta(result.summary, result.summary);
+        return result;
       }
 
       reader = res.body.getReader();
@@ -659,20 +758,24 @@
         }
       }
 
-      const output = cleanSummaryForTts(rawAccumulated);
-      if (!output) {
-        throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
-      }
-      return isTranslate
-        ? { translation: output, summary: output, model: finalModel, truncated }
-        : { summary: output, model: finalModel, truncated };
+      return finalizeOpenAiTaskOutput({
+        isDictionary,
+        isTranslate,
+        rawContent: rawAccumulated,
+        finalModel,
+        truncated
+      });
     } catch (err) {
       if (totalTimedOut) {
-        const label = isTranslate ? '模型翻译总时长超时' : '模型摘要总时长超时';
+        const label = isDictionary
+          ? '模型查词总时长超时'
+          : isTranslate
+            ? '模型翻译总时长超时'
+            : '模型摘要总时长超时';
         throw new Error(`${label}（>${Math.round(effectiveTotalTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
       }
       if (timedOut) {
-        const label = isTranslate ? '模型翻译超时' : '模型摘要超时';
+        const label = isDictionary ? '模型查词超时' : isTranslate ? '模型翻译超时' : '模型摘要超时';
         throw new Error(`${label}（>${Math.round(effectiveTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
       }
       throw err;
@@ -769,25 +872,40 @@
     return streamOpenAiTextTask({ ...opts, task: 'translate' });
   }
 
+  function lookupDictionaryWithOpenAI(opts = {}) {
+    return runOpenAiTextTask({ ...opts, task: 'dictionary' });
+  }
+
+  function lookupDictionaryStreamWithOpenAI(opts = {}) {
+    return streamOpenAiTextTask({ ...opts, task: 'dictionary' });
+  }
+
   const exportsObj = {
     DEFAULT_LLM_BASE_URL,
     DEFAULT_LLM_MODEL,
     DEFAULT_SUMMARY_TIMEOUT_MS,
     DEFAULT_TRANSLATE_TIMEOUT_MS,
+    DEFAULT_DICTIONARY_TIMEOUT_MS,
     DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS,
     DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS,
+    DEFAULT_DICTIONARY_TOTAL_TIMEOUT_MS,
     DEFAULT_MAX_SSE_BUFFER_CHARS,
     DEFAULT_TRANSLATE_MAX_TOKENS,
+    DEFAULT_DICTIONARY_MAX_TOKENS,
     DEFAULT_MAX_INPUT_CHARS,
     DEFAULT_SUMMARY_SYSTEM_PROMPT,
     DEFAULT_TRANSLATE_SYSTEM_PROMPT,
+    DEFAULT_DICTIONARY_SYSTEM_PROMPT,
     normalizeChatCompletionsUrl,
     cleanSummaryForTts,
     truncateInputText,
+    parsePartialDictionaryJson: parseDictionaryResult,
     summarizeWithOpenAI,
     translateWithOpenAI,
     summarizeStreamWithOpenAI,
     translateStreamWithOpenAI,
+    lookupDictionaryWithOpenAI,
+    lookupDictionaryStreamWithOpenAI,
     testOpenAiConnection
   };
 

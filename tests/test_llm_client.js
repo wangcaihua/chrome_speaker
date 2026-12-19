@@ -1041,3 +1041,123 @@ test('llm-client (P1-5): selection scope omits page title and short summary appe
   assert.ok(!streamTransSel.includes('Stream Page Title'), 'streaming selection translate must omit page title');
   assert.ok(!streamTransSel.includes('原文较短'), 'streaming translate must not include summary short-text constraint');
 });
+
+test('llm-client (R-15b): lookupDictionaryWithOpenAI / lookupDictionaryStreamWithOpenAI parse JSON and report truncation on unclosed <think> blocks across all 3 paths', async () => {
+  const validDictJson = JSON.stringify({
+    word: 'resilient',
+    phonetic: { us: '/rɪˈzɪliənt/', uk: '/rɪˈzɪliənt/' },
+    lemma: '',
+    context_meaning: '有韧性的',
+    meanings: [{ pos: 'adj.', zh: '有韧性的' }],
+    tips: ['词根记忆'],
+    examples: [{ en: 'Teams remain resilient during outages.', zh: '团队在故障期间保持韧性。' }]
+  });
+
+  // 1. Happy path for lookupDictionaryWithOpenAI
+  let capturedBody = null;
+  const okRes = await llm.lookupDictionaryWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'resilient',
+    context: 'Teams remain resilient during outages.',
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: validDictJson }, finish_reason: 'stop' }]
+        })
+      };
+    }
+  });
+  assert.equal(okRes.dictionary.word, 'resilient');
+  assert.equal(okRes.truncated, false);
+  assert.equal(capturedBody.messages[0].content, llm.DEFAULT_DICTIONARY_SYSTEM_PROMPT);
+  assert.ok(capturedBody.messages[1].content.includes('查询词：resilient'));
+  assert.ok(capturedBody.messages[1].content.includes('所在原句：Teams remain resilient during outages.'));
+
+  const unclosedThink = '<think>Let me carefully analyze the etymology and nuances of the word resilient...';
+  const expectedTruncMsg = /模型输出被最大 Token 截断（思考过程耗尽额度），请调大 Max Tokens 或切换非思考模型/;
+
+  // 2. Path 1: runOpenAiTextTask (lookupDictionaryWithOpenAI) with non-empty unclosed <think> and finish_reason=length
+  await assert.rejects(
+    () =>
+      llm.lookupDictionaryWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'resilient',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { content: unclosedThink }, finish_reason: 'length' }]
+          })
+        })
+      }),
+    expectedTruncMsg
+  );
+
+  // 3. Path 2: streamOpenAiTextTask JSON fallback with non-empty unclosed <think> and finish_reason=length
+  await assert.rejects(
+    () =>
+      llm.lookupDictionaryStreamWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'resilient',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            choices: [{ message: { content: unclosedThink }, finish_reason: 'length' }]
+          })
+        })
+      }),
+    expectedTruncMsg
+  );
+
+  // 4. Path 3: streamOpenAiTextTask SSE finish with non-empty unclosed <think> and finish_reason=length
+  const encoder = new TextEncoder();
+  const sseChunks = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: unclosedThink } }] })}\n\n`,
+    'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+    'data: [DONE]\n\n'
+  ];
+  let idx = 0;
+  await assert.rejects(
+    () =>
+      llm.lookupDictionaryStreamWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'resilient',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/event-stream' },
+          body: {
+            getReader: () => ({
+              read: async () =>
+                idx < sseChunks.length
+                  ? { value: encoder.encode(sseChunks[idx++]), done: false }
+                  : { value: undefined, done: true }
+            })
+          }
+        })
+      }),
+    expectedTruncMsg
+  );
+
+  // 5. Non-truncated invalid output still throws generic invalid dictionary JSON error
+  await assert.rejects(
+    () =>
+      llm.lookupDictionaryWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'resilient',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { content: 'not json at all' }, finish_reason: 'stop' }]
+          })
+        })
+      }),
+    /模型未返回有效的词典 JSON 数据/
+  );
+});

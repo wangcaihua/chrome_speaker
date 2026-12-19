@@ -105,6 +105,9 @@ function createHarness(overrides = {}) {
     },
     runtime: {
       lastError: null,
+      connect: overrides.onConnect
+        ? (opts) => overrides.onConnect(opts, mockChrome)
+        : undefined,
       sendMessage(payload, cb) {
         sentMessages.push(payload);
         if (overrides.onSendMessage) {
@@ -151,10 +154,15 @@ function createHarness(overrides = {}) {
     updateSummaryStreamingPreview: [],
     updateSummaryActiveSentence: [],
     hideSummaryCard: 0,
+    showDictionaryCard: [],
+    updateDictionaryCard: [],
+    setDictionarySpeakingKey: [],
+    hideDictionaryCard: [],
     closePopover: 0,
     dispose: 0
   };
   let popoverOpen = Boolean(overrides.popoverOpen);
+  let dictionaryOpen = Boolean(overrides.dictionaryOpen);
   let uiCallbacks = null;
   class MockUI {
     constructor(cbs) {
@@ -166,6 +174,27 @@ function createHarness(overrides = {}) {
     closePopover() {
       uiCalls.closePopover += 1;
       popoverOpen = false;
+    }
+    isDictionaryOpen() {
+      return dictionaryOpen;
+    }
+    showDictionaryCard(opts) {
+      dictionaryOpen = true;
+      uiCalls.showDictionaryCard.push(opts);
+    }
+    updateDictionaryCard(opts) {
+      uiCalls.updateDictionaryCard.push(opts);
+    }
+    setDictionarySpeakingKey(key) {
+      uiCalls.setDictionarySpeakingKey.push(key);
+    }
+    hideDictionaryCard(opts) {
+      const wasOpen = dictionaryOpen;
+      dictionaryOpen = false;
+      uiCalls.hideDictionaryCard.push(opts || {});
+      if (opts && opts.notify && wasOpen && uiCallbacks && uiCallbacks.onDictionaryClose) {
+        uiCallbacks.onDictionaryClose();
+      }
     }
     showSelectionButton(x, y, opts) {
       uiCalls.showSelectionButton.push({ x, y, opts });
@@ -391,6 +420,9 @@ function createHarness(overrides = {}) {
     getUiCallbacks: () => uiCallbacks,
     setPopoverOpen: (v) => {
       popoverOpen = Boolean(v);
+    },
+    setDictionaryOpen: (v) => {
+      dictionaryOpen = Boolean(v);
     },
     getHlScrollCb: () => hlScrollCb,
     getQuerySelectorAllCalls: () => querySelectorAllCalls,
@@ -3627,4 +3659,740 @@ test('P2-2 & P2-10: registerPageTextExtractor registration/unregistration, async
     assert.equal(llmCalled, 0, 'Must NOT send LLM request after stopReading() during async extraction');
     assert.equal(h.controller.getState().status, 'idle');
   }
+});
+
+test('Packet E [R-02]: speakDictionaryText pauses active main reading, and speakCurrentSentence/stopReading reset dictionary audio state', async () => {
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '第一句话。第二句话。',
+      removeAllRanges() {}
+    })
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().status, 'playing');
+
+  // Speaking dictionary word while main reading is active MUST pause main reading cleanly
+  h.controller.speakDictionaryText('resilient', 'word');
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.ok(
+    h.sentMessages.some((m) => m.type === defaults.MSG.STOP_SPEAK),
+    'Pausing main reading must send STOP_SPEAK'
+  );
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), 'word');
+  const dictSpeakCall = h.edgeCalls.speak.at(-1);
+  assert.equal(dictSpeakCall.text, 'resilient');
+
+  // Resuming main reading via togglePause -> speakCurrentSentence resets dictionary speaking key & invalidates stale dict callbacks
+  const keyCountBeforeResume = h.uiCalls.setDictionarySpeakingKey.length;
+  h.controller.togglePause();
+  assert.equal(h.controller.getState().status, 'playing');
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+  assert.ok(h.uiCalls.setDictionarySpeakingKey.length > keyCountBeforeResume);
+
+  // Stale dictionary onEnd after main reading resumed must NOT touch speaking key or state
+  const keyCountAfterResume = h.uiCalls.setDictionarySpeakingKey.length;
+  dictSpeakCall.cbs.onEnd();
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.length, keyCountAfterResume);
+
+  // Speaking dictionary text again pauses main reading, then stopReading() resets dictionary audio state too
+  h.controller.speakDictionaryText('ephemeral', 'example-0');
+  assert.equal(h.controller.getState().status, 'paused');
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), 'example-0');
+  const dictSpeakCall2 = h.edgeCalls.speak.at(-1);
+
+  h.controller.stopReading();
+  assert.equal(h.controller.getState().status, 'idle');
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+  const keyCountAfterStop = h.uiCalls.setDictionarySpeakingKey.length;
+  dictSpeakCall2.cbs.onEnd();
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.length, keyCountAfterStop);
+});
+
+test('Packet E [R-05] & [R-15c]: system TTS support, Edge cooldown skip, Edge error fallback to system TTS, and error feedback', async () => {
+  // Case 1: System TTS engine -> skips Edge prefetch, speaks via MSG.SPEAK_CHUNK (lang: en-US), handles end & error
+  {
+    const debugLogs = [];
+    const origDebug = console.debug;
+    console.debug = (...args) => debugLogs.push(args);
+    try {
+      const h = createHarness({
+        initialSettings: { ttsEngine: 'system', rate: 1.4, pitch: 1.1, volume: 0.8 }
+      });
+
+      h.controller.startDictionaryLookup({ word: 'resilient' });
+      assert.equal(h.edgeCalls.prefetch.length, 0, 'System engine must skip Edge prefetch');
+
+      h.controller.speakDictionaryText('resilient', 'word');
+      assert.equal(h.edgeCalls.speak.length, 0, 'System engine must not call edgePlayer.speak');
+      const sysMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK);
+      assert.equal(sysMsgs.length, 1);
+      assert.equal(sysMsgs[0].text, 'resilient');
+      assert.equal(sysMsgs[0].lang, 'en-US');
+      assert.equal(sysMsgs[0].rate, 1.0);
+      assert.equal(sysMsgs[0].pitch, 1.1);
+      assert.equal(sysMsgs[0].volume, 0.8);
+      assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), 'word');
+
+      // System TTS end clears speaking key even while main player is idle
+      h.controller.handleTtsEvent({ utteranceId: sysMsgs[0].utteranceId, eventType: 'end' });
+      assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+
+      // System TTS error logs console.debug, clears speaking key, and shows error toast
+      h.controller.speakDictionaryText('Our system is resilient.', 'example-0');
+      const sysMsg2 = h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK).at(-1);
+      assert.equal(sysMsg2.rate, 1.15); // clamped from 1.4 -> 1.15
+      h.controller.handleTtsEvent({
+        utteranceId: sysMsg2.utteranceId,
+        eventType: 'error',
+        errorMessage: 'synth_failed'
+      });
+      assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+      assert.equal(
+        h.uiCalls.showToast.at(-1).text,
+        '发音失败，请检查网络或切换语音引擎'
+      );
+      assert.ok(debugLogs.length >= 1, 'Should log console.debug on dictionary TTS failure');
+
+      // cancelDictionaryLookup while system TTS dictionary audio is active sends STOP_SPEAK
+      h.controller.speakDictionaryText('cancel me', 'word');
+      const stopBefore = h.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK).length;
+      h.controller.cancelDictionaryLookup();
+      assert.equal(
+        h.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK).length,
+        stopBefore + 1
+      );
+      assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+    } finally {
+      console.debug = origDebug;
+    }
+  }
+
+  // Case 2: Edge in offline cooldown -> skips prefetch and speaks via System TTS directly
+  {
+    const h = createHarness({
+      edgeOfflineCooldownMs: 30000,
+      getSelection: () => ({
+        isCollapsed: false,
+        toString: () => '测试冷却期。',
+        removeAllRanges() {}
+      })
+    });
+    await h.controller.startReadingCurrentSelection();
+    // Trigger Edge offline cooldown
+    h.edgeCalls.speak[0].cbs.onError({ offline: true, message: 'HTTP 403' });
+    h.controller.stopReading();
+
+    const prefetchBefore = h.edgeCalls.prefetch.length;
+    const edgeSpeakBefore = h.edgeCalls.speak.length;
+    const sysBefore = h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK).length;
+
+    h.controller.startDictionaryLookup({ word: 'cooldown' });
+    assert.equal(h.edgeCalls.prefetch.length, prefetchBefore, 'Must skip prefetch during Edge cooldown');
+
+    h.controller.speakDictionaryText('cooldown', 'word');
+    assert.equal(h.edgeCalls.speak.length, edgeSpeakBefore, 'Must not call Edge speak during cooldown');
+    const sysAfter = h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK);
+    assert.equal(sysAfter.length, sysBefore + 1);
+    assert.equal(sysAfter.at(-1).lang, 'en-US');
+  }
+
+  // Case 3: Edge onError in speakDictionaryText falls back to System TTS; failed sendMessage shows toast
+  {
+    const debugLogs = [];
+    const origDebug = console.debug;
+    console.debug = (...args) => debugLogs.push(args);
+    let failSysSpeak = false;
+    try {
+      const h = createHarness({
+        onSendMessage: (payload, cb) => {
+          if (payload.type === defaults.MSG.SPEAK_CHUNK && failSysSpeak) {
+            cb && cb({ ok: false, error: 'tts_unavailable' });
+            return;
+          }
+          cb && cb({ ok: true, voices: [] });
+        }
+      });
+
+      h.controller.speakDictionaryText('fallback', 'word');
+      assert.equal(h.edgeCalls.speak.length, 1);
+      h.edgeCalls.speak[0].cbs.onError({ code: 'WS_ERROR', message: 'connect failed' });
+
+      const sysMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.SPEAK_CHUNK);
+      assert.equal(sysMsgs.length, 1, 'Edge onError must fall back to System TTS');
+      assert.equal(sysMsgs[0].text, 'fallback');
+      assert.equal(sysMsgs[0].lang, 'en-US');
+      assert.ok(debugLogs.length >= 1, 'Edge onError must log console.debug');
+
+      // Now simulate System TTS failing synchronously via response { ok: false }
+      failSysSpeak = true;
+      h.controller.speakDictionaryText('doublefail', 'word');
+      h.edgeCalls.speak[1].cbs.onError({ code: 'WS_ERROR', message: 'offline' });
+      assert.equal(
+        h.uiCalls.showToast.at(-1).text,
+        '发音失败，请检查网络或切换语音引擎'
+      );
+      assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+    } finally {
+      console.debug = origDebug;
+    }
+  }
+});
+
+test('Packet E [R-07]: pagehide calls cancelDictionaryLookup to disconnect port and stop dictionary audio', () => {
+  let portDisconnected = 0;
+  const h = createHarness({
+    onConnect: () => ({
+      onMessage: { addListener() {} },
+      onDisconnect: { addListener() {} },
+      postMessage() {},
+      disconnect() {
+        portDisconnected += 1;
+      }
+    })
+  });
+
+  h.controller.startDictionaryLookup({ word: 'lifecycle' });
+  h.controller.speakDictionaryText('lifecycle', 'word');
+  const stopBefore = h.edgeCalls.stop;
+
+  h.mockWindow.dispatch('pagehide');
+  assert.equal(portDisconnected, 1, 'pagehide must disconnect active dictionary stream port');
+  assert.ok(h.edgeCalls.stop > stopBefore, 'pagehide must stop active dictionary audio');
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+});
+
+test('Packet E [R-12b]: dictionary streaming deltas are throttled (~50ms), flush on done, and cancel timer on error/disconnect', () => {
+  let msgListener = null;
+  let disconnectListener = null;
+  const h = createHarness({
+    onConnect: () => ({
+      onMessage: {
+        addListener(fn) {
+          msgListener = fn;
+        }
+      },
+      onDisconnect: {
+        addListener(fn) {
+          disconnectListener = fn;
+        }
+      },
+      postMessage() {},
+      disconnect() {}
+    })
+  });
+
+  h.controller.startDictionaryLookup({ word: 'throttle' });
+  assert.equal(typeof msgListener, 'function');
+
+  // thinking event updates status text
+  msgListener({ type: 'thinking' });
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).statusText, 'AI 思考中...');
+
+  // Delta 1 at t=10000 -> renders immediately (leading edge)
+  msgListener({ type: 'delta', delta: '{"word":"throttle","phonetic":{"us":"/ˈθrɑːtəl/"}' });
+  const streamingUpdates1 = h.uiCalls.updateDictionaryCard.filter((u) => u.isStreaming && u.data);
+  assert.equal(streamingUpdates1.length, 1);
+
+  // Deltas 2 & 3 within 50ms -> throttled, timer scheduled
+  h.advanceTime(10);
+  msgListener({ type: 'delta', delta: ',"meanings":[{"pos":"v.",' });
+  h.advanceTime(10);
+  msgListener({ type: 'delta', delta: '"zh":"节流；限制"}]}' });
+  const streamingUpdates2 = h.uiCalls.updateDictionaryCard.filter((u) => u.isStreaming && u.data);
+  assert.equal(streamingUpdates2.length, 1, 'Deltas within 50ms must be throttled');
+  assert.ok(h.getPendingTimersCount() >= 1, 'Trailing throttle timer must be scheduled');
+
+  // After 50ms window, timer fires and renders accumulated JSON
+  h.advanceTime(40);
+  h.runTimers();
+  const streamingUpdates3 = h.uiCalls.updateDictionaryCard.filter((u) => u.isStreaming && u.data);
+  assert.equal(streamingUpdates3.length, 2);
+  assert.equal(streamingUpdates3[1].data.meanings[0].zh, '节流；限制');
+
+  // Another delta within 50ms schedules a timer, then done cancels it and flushes immediately
+  h.advanceTime(10);
+  msgListener({ type: 'delta', delta: ' ' });
+  assert.ok(h.getPendingTimersCount() >= 1);
+  msgListener({
+    type: 'done',
+    dictionary: { word: 'throttle', meanings: [{ pos: 'v.', zh: '节流' }], examples: [] }
+  });
+  assert.equal(h.getPendingTimersCount(), 0, 'done must cancel pending throttle timer');
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).isStreaming, false);
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).data.word, 'throttle');
+
+  // Test error & unexpected disconnect cancel pending timer and update card
+  h.controller.startDictionaryLookup({ word: 'errword' });
+  msgListener({ type: 'delta', delta: '{"word":"errword"' });
+  h.advanceTime(10);
+  msgListener({ type: 'delta', delta: ',"lemma":"err"' });
+  assert.ok(h.getPendingTimersCount() >= 1);
+  msgListener({ type: 'error', error: 'rate limited' });
+  assert.equal(h.getPendingTimersCount(), 0, 'error must cancel pending throttle timer');
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).error, 'rate limited');
+
+  // Test done with invalid JSON -> error message
+  h.controller.startDictionaryLookup({ word: 'badjson' });
+  msgListener({ type: 'done', raw: 'not valid json' });
+  assert.equal(
+    h.uiCalls.updateDictionaryCard.at(-1).error,
+    '模型未返回有效的词典结果，请重试'
+  );
+
+  // Test unexpected onDisconnect with partial data -> fallbackData
+  h.controller.startDictionaryLookup({ word: 'disc1' });
+  msgListener({ type: 'delta', delta: '{"word":"disc1","meanings":[{"pos":"n.","zh":"断开"}]}' });
+  disconnectListener();
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).isStreaming, false);
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).data.word, 'disc1');
+
+  // Test unexpected onDisconnect with no data -> disconnect error
+  h.controller.startDictionaryLookup({ word: 'disc2' });
+  disconnectListener();
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).error, '查词连接已中断，请重试');
+});
+
+test('Packet E [R-14b]: Escape closes open dictionary card without stopping active reading', async () => {
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      toString: () => '正在朗读的正文内容。',
+      removeAllRanges() {}
+    })
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().status, 'playing');
+
+  // Open dictionary card while reading is active
+  h.controller.startDictionaryLookup({ word: 'resilient' });
+  assert.equal(h.uiCalls.showDictionaryCard.length, 1);
+
+  // First Escape closes dictionary card ONLY — main reading MUST keep playing!
+  h.mockWindow.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.uiCalls.hideDictionaryCard.length, 1);
+  assert.deepEqual(h.uiCalls.hideDictionaryCard[0], { notify: true });
+  assert.equal(
+    h.controller.getState().status,
+    'playing',
+    'Escape while dictionary card is open must NOT stop active reading'
+  );
+
+  // Second Escape (dictionary now closed) stops active reading
+  h.mockWindow.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.controller.getState().status, 'idle');
+});
+
+test('Packet E [R-19]: fallback getSelectionActionVisibility stub includes showRead: false', () => {
+  const minimalDefaults = {
+    DEFAULT_SETTINGS: defaults.DEFAULT_SETTINGS,
+    EDGE_DEFAULT_VOICES: defaults.EDGE_DEFAULT_VOICES,
+    MSG: defaults.MSG
+  };
+  const h = createHarness({
+    defaults: minimalDefaults,
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'resilient',
+      getRangeAt: () => ({
+        commonAncestorContainer: null,
+        getClientRects: () => [{ right: 200, bottom: 100, top: 80, width: 60, height: 20 }],
+        getBoundingClientRect: () => ({ right: 200, bottom: 100, top: 80, width: 60, height: 20 })
+      })
+    })
+  });
+
+  h.controller.checkSelectionButton();
+  assert.equal(h.uiCalls.showSelectionButton.length, 1);
+  assert.equal(h.uiCalls.showSelectionButton[0].opts.showRead, false);
+  assert.equal(h.uiCalls.showSelectionButton[0].opts.showDictionary, false);
+});
+
+test('Packet E [R-09a]: extractSelectionContextSentence, MSG.LOOKUP_DICTIONARY fallback, and START_DICTIONARY_SELECTION message', () => {
+  // 1. Context sentence extraction from selection + MSG.LOOKUP_DICTIONARY fallback (no runtime.connect)
+  const parentP = {
+    nodeType: 1,
+    tagName: 'P',
+    textContent: 'First sentence is unrelated. Our distributed system is resilient against network partitions. Final sentence.',
+    parentElement: null
+  };
+  const textNode = {
+    nodeType: 3,
+    parentElement: parentP
+  };
+  let lookupResp = {
+    ok: true,
+    dictionary: { word: 'resilient', meanings: [{ pos: 'adj.', zh: '有弹性的' }], examples: [] }
+  };
+
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'resilient',
+      getRangeAt: () => ({
+        commonAncestorContainer: textNode,
+        getClientRects: () => [{ left: 100, top: 120, right: 180, bottom: 140, width: 80, height: 20 }],
+        getBoundingClientRect: () => ({ left: 100, top: 120, right: 180, bottom: 140, width: 80, height: 20 })
+      })
+    }),
+    onSendMessage: (payload, cb) => {
+      if (payload.type === defaults.MSG.LOOKUP_DICTIONARY) {
+        cb && cb(lookupResp);
+        return;
+      }
+      cb && cb({ ok: true, voices: [] });
+    }
+  });
+
+  // Trigger via UI callback onDictionarySelection
+  h.getUiCallbacks().onDictionarySelection();
+  const lookupMsg = h.sentMessages.filter((m) => m.type === defaults.MSG.LOOKUP_DICTIONARY).at(-1);
+  assert.ok(lookupMsg, 'Should fall back to MSG.LOOKUP_DICTIONARY when runtime.connect is unavailable');
+  assert.equal(lookupMsg.text, 'resilient');
+  assert.equal(lookupMsg.context, 'Our distributed system is resilient against network partitions.');
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).data.word, 'resilient');
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).isStreaming, false);
+
+  // Trigger error path on MSG.LOOKUP_DICTIONARY fallback
+  lookupResp = { ok: false, error: 'missing API key' };
+  h.mockChrome.runtime.onMessage.emit({ type: defaults.MSG.START_DICTIONARY_SELECTION });
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).error, 'missing API key');
+
+  // Trigger UI callback onDictionaryClose
+  h.getUiCallbacks().onDictionaryClose();
+  assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+
+  // 2. Empty selection shows toast when silentIfEmpty is false, silent when true
+  const hEmpty = createHarness({
+    getSelection: () => ({ isCollapsed: true, rangeCount: 0, toString: () => '' })
+  });
+  assert.equal(hEmpty.controller.startDictionaryLookup({ silentIfEmpty: false }), false);
+  assert.equal(hEmpty.uiCalls.showToast.at(-1).text, '请先选中要查询的英文单词或短语');
+  const toastBefore = hEmpty.uiCalls.showToast.length;
+  assert.equal(hEmpty.controller.startDictionaryLookup({ silentIfEmpty: true }), false);
+  assert.equal(hEmpty.uiCalls.showToast.length, toastBefore);
+
+  // 3. runtime.connect throws -> gracefully falls back to MSG.LOOKUP_DICTIONARY
+  const hThrow = createHarness({
+    onConnect: () => {
+      throw new Error('port connect error');
+    },
+    onSendMessage: (payload, cb) => {
+      if (payload.type === defaults.MSG.LOOKUP_DICTIONARY) {
+        cb && cb({ ok: true, dictionary: { word: 'fallback', meanings: [], examples: [] } });
+        return;
+      }
+      cb && cb({ ok: true, voices: [] });
+    }
+  });
+  hThrow.controller.startDictionaryLookup({ word: 'fallback' });
+  assert.equal(
+    hThrow.sentMessages.some((m) => m.type === defaults.MSG.LOOKUP_DICTIONARY),
+    true
+  );
+  assert.equal(hThrow.uiCalls.updateDictionaryCard.at(-1).data.word, 'fallback');
+});
+
+test('Stage 2 Packet 4 [P2-1]: cancelDictionaryLookup during System TTS sends STOP_SPEAK with keepSummaryLlm: true', () => {
+  const h = createHarness({
+    initialSettings: { ttsEngine: 'system' }
+  });
+
+  h.controller.speakDictionaryText('resilient', 'word');
+  const stopBefore = h.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK).length;
+
+  h.controller.cancelDictionaryLookup();
+
+  const stopMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK);
+  assert.equal(stopMsgs.length, stopBefore + 1);
+  assert.equal(
+    stopMsgs.at(-1).keepSummaryLlm,
+    true,
+    'cancelDictionaryLookup must pass keepSummaryLlm: true so closing dictionary card never aborts an in-flight summary/translate stream'
+  );
+});
+
+test('Stage 2 Packet 4 [P2-2]: startDictionaryLookup centers 280-char context window around selected word past char 280', () => {
+  const prefix =
+    'In modern distributed systems architecture, engineers frequently design multi-region replication pipelines with strict durability guarantees, adaptive backpressure queues, deterministic consensus protocols, and automated failover controllers across heterogeneous cloud zones so that every service remains ';
+  assert.ok(prefix.length > 280, `Test precondition: prefix length (${prefix.length}) must exceed 280`);
+  const fullSentence = `${prefix}resilient under cascading network partitions and transient hardware failures.`;
+
+  const parentP = {
+    nodeType: 1,
+    tagName: 'P',
+    textContent: fullSentence,
+    parentElement: null
+  };
+  const textNode = {
+    nodeType: 3,
+    parentElement: parentP
+  };
+
+  const postedMessages = [];
+  const h = createHarness({
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'resilient',
+      getRangeAt: () => ({
+        commonAncestorContainer: textNode,
+        getClientRects: () => [{ left: 100, top: 120, right: 180, bottom: 140, width: 80, height: 20 }],
+        getBoundingClientRect: () => ({ left: 100, top: 120, right: 180, bottom: 140, width: 80, height: 20 })
+      })
+    }),
+    onConnect: (opts) => {
+      assert.equal(opts.name, 'cr-llm-stream');
+      return {
+        onMessage: { addListener() {} },
+        onDisconnect: { addListener() {} },
+        postMessage(msg) {
+          postedMessages.push(msg);
+        },
+        disconnect() {}
+      };
+    }
+  });
+
+  const started = h.controller.startDictionaryLookup();
+  assert.equal(started, true);
+  assert.equal(postedMessages.length, 1);
+  assert.equal(postedMessages[0].task, 'dictionary');
+  assert.equal(postedMessages[0].text, 'resilient');
+  assert.ok(
+    postedMessages[0].context.includes('resilient'),
+    `Expected centered context to include "resilient", got: ${postedMessages[0].context}`
+  );
+  assert.ok(
+    postedMessages[0].context.length <= 280,
+    `Expected centered context length <= 280, got ${postedMessages[0].context.length}`
+  );
+});
+
+test('Stage 2 Packet 4 [P2-3]: getDictionaryVoice and speakDictionaryText delegate to defaults.resolveDictionaryVoice and resolveDictionaryRate with safe fallbacks', () => {
+  // 1. Delegation to defaults.resolveDictionaryVoice & defaults.resolveDictionaryRate
+  const voiceCalls = [];
+  const rateCalls = [];
+  const customDefaults = {
+    ...defaults,
+    resolveDictionaryVoice: (v) => {
+      voiceCalls.push(v);
+      return 'en-GB-SoniaNeural';
+    },
+    resolveDictionaryRate: (key, rate) => {
+      rateCalls.push({ key, rate });
+      return key === 'word' ? 0.95 : 1.05;
+    }
+  };
+  const h = createHarness({
+    defaults: customDefaults,
+    initialSettings: {
+      ttsEngine: 'edge-direct',
+      edgeVoiceName: 'zh-CN-XiaoxiaoNeural',
+      rate: 1.5
+    }
+  });
+
+  h.controller.startDictionaryLookup({ word: 'resilient' });
+  assert.deepEqual(voiceCalls, ['zh-CN-XiaoxiaoNeural']);
+  assert.equal(h.edgeCalls.prefetch.at(-1).opts.voice, 'en-GB-SoniaNeural');
+
+  h.controller.speakDictionaryText('resilient', 'word');
+  assert.deepEqual(rateCalls.at(-1), { key: 'word', rate: 1.5 });
+  assert.equal(h.edgeCalls.speak.at(-1).opts.voice, 'en-GB-SoniaNeural');
+  assert.equal(h.edgeCalls.speak.at(-1).opts.rate, 0.95);
+
+  h.controller.speakDictionaryText('The system is resilient.', 'example-0');
+  assert.deepEqual(rateCalls.at(-1), { key: 'example-0', rate: 1.5 });
+  assert.equal(h.edgeCalls.speak.at(-1).opts.rate, 1.05);
+
+  // 2. Safe fallbacks when helpers are absent on minimal defaults
+  const minimalDefaults = {
+    DEFAULT_SETTINGS: defaults.DEFAULT_SETTINGS,
+    EDGE_DEFAULT_VOICES: defaults.EDGE_DEFAULT_VOICES,
+    MSG: defaults.MSG
+  };
+  const hFallback = createHarness({
+    defaults: minimalDefaults,
+    initialSettings: {
+      ttsEngine: 'edge-direct',
+      edgeVoiceName: 'en-US-AndrewNeural',
+      rate: 1.4
+    }
+  });
+  hFallback.controller.speakDictionaryText('resilient', 'word');
+  assert.equal(hFallback.edgeCalls.speak.at(-1).opts.voice, 'en-US-AndrewNeural');
+  assert.equal(hFallback.edgeCalls.speak.at(-1).opts.rate, 1.0);
+
+  hFallback.controller.speakDictionaryText('Example sentence.', 'example-0');
+  assert.equal(hFallback.edgeCalls.speak.at(-1).opts.rate, 1.15);
+});
+
+test('Packet P3-A [P3-1]: Escape keydown when dictionary is open calls preventDefault and stopPropagation before hiding card', () => {
+  const h = createHarness();
+  h.controller.startDictionaryLookup({ word: 'resilient' });
+  assert.equal(h.uiCalls.showDictionaryCard.length, 1);
+
+  const order = [];
+  const origHide = h.uiCalls.hideDictionaryCard;
+  let preventCalled = false;
+  let stopPropCalled = false;
+
+  h.mockWindow.dispatch('keydown', {
+    key: 'Escape',
+    preventDefault() {
+      preventCalled = true;
+      order.push('preventDefault');
+    },
+    stopPropagation() {
+      stopPropCalled = true;
+      order.push('stopPropagation');
+    }
+  });
+
+  assert.equal(preventCalled, true, 'Escape while dictionary is open must call e.preventDefault()');
+  assert.equal(stopPropCalled, true, 'Escape while dictionary is open must call e.stopPropagation()');
+  assert.deepEqual(order, ['preventDefault', 'stopPropagation']);
+  assert.equal(origHide.length, 1);
+  assert.deepEqual(origHide[0], { notify: true });
+});
+
+test('Packet P3-A [P3-3]: startSummaryReading and restoreLastSummary call resetDictionaryAudioState alongside edgePlayer.stop()', async () => {
+  // 1. startSummaryReading resets dictionary audio state immediately on start (while LLM is still loading)
+  {
+    let pendingSummaryCb = null;
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      extractFullPageText: () => ({ text: 'Page content for summary.', title: 'P3-3' }),
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+          pendingSummaryCb = cb;
+          return;
+        }
+        cb && cb({ ok: true, voices: [] });
+      }
+    });
+    h.mockChrome.runtime.connect = undefined;
+
+    // Start speaking a dictionary word -> sets speaking key 'word' and isDictAudioActive = true
+    h.controller.speakDictionaryText('resilient', 'word');
+    assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), 'word');
+
+    const keysBefore = h.uiCalls.setDictionarySpeakingKey.length;
+    const summaryPromise = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.ok(
+      h.uiCalls.setDictionarySpeakingKey.length > keysBefore,
+      'startSummaryReading must reset dictionary speaking key via resetDictionaryAudioState() immediately alongside edgePlayer.stop()'
+    );
+    assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+
+    // Calling cancelDictionaryLookup afterwards must NOT stop edgePlayer again (isDictAudioActive was reset)
+    const edgeStopBeforeCancel = h.edgeCalls.stop;
+    h.controller.cancelDictionaryLookup();
+    assert.equal(
+      h.edgeCalls.stop,
+      edgeStopBeforeCancel,
+      'isDictAudioActive should already be false after startSummaryReading'
+    );
+
+    if (pendingSummaryCb) pendingSummaryCb({ ok: true, summary: '完成。', model: 'gpt-4o-mini' });
+    await summaryPromise;
+  }
+
+  // 2. restoreLastSummary (finished snapshot) resets dictionary audio state alongside edgePlayer.stop()
+  {
+    const h = createHarness({
+      initialSettings: { ttsEngine: 'edge-direct' },
+      extractFullPageText: () => ({ text: 'Page content for restore.', title: 'P3-3 Restore' }),
+      onSendMessage: (msg, cb) => {
+        if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
+          cb && cb({ ok: true, summary: '可恢复的摘要句。', model: 'gpt-4o-mini' });
+          return;
+        }
+        cb && cb({ ok: true, voices: [] });
+      }
+    });
+    h.mockChrome.runtime.connect = undefined;
+
+    await h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
+    // Finish reading so lastSummarySnapshot has finished: true (restoreLastSummary will not call speakCurrentSentence)
+    h.controller.finishReading();
+    h.controller.stopReading();
+
+    // Speak dictionary word while idle
+    h.controller.speakDictionaryText('resilient', 'word');
+    assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), 'word');
+
+    const keysBefore = h.uiCalls.setDictionarySpeakingKey.length;
+    const restored = h.controller.restoreLastSummary();
+    assert.equal(restored, true);
+    assert.ok(
+      h.uiCalls.setDictionarySpeakingKey.length > keysBefore,
+      'restoreLastSummary must reset dictionary speaking key via resetDictionaryAudioState() alongside edgePlayer.stop()'
+    );
+    assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
+
+    const edgeStopBeforeCancel = h.edgeCalls.stop;
+    h.controller.cancelDictionaryLookup();
+    assert.equal(
+      h.edgeCalls.stop,
+      edgeStopBeforeCancel,
+      'isDictAudioActive should already be false after restoreLastSummary'
+    );
+  }
+});
+
+test('Packet P3-A [P3-5]: cancelDictionaryLookup sends CANCEL_LLM with task dictionary when non-streaming lookup is in flight', () => {
+  let pendingCb = null;
+  const h = createHarness({
+    onSendMessage: (payload, cb) => {
+      if (payload.type === defaults.MSG.LOOKUP_DICTIONARY) {
+        pendingCb = cb;
+        return;
+      }
+      cb && cb({ ok: true, voices: [] });
+    }
+  });
+  h.mockChrome.runtime.connect = undefined;
+
+  // Start non-streaming dictionary lookup (remains in flight)
+  const started = h.controller.startDictionaryLookup({ word: 'resilient' });
+  assert.equal(started, true);
+  assert.equal(typeof pendingCb, 'function');
+
+  // Cancel while in flight -> must send CANCEL_LLM with task: 'dictionary'
+  h.controller.cancelDictionaryLookup();
+  const cancelMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM);
+  assert.equal(cancelMsgs.length, 1, 'cancelDictionaryLookup must send MSG.CANCEL_LLM when non-streaming lookup is in flight');
+  assert.deepEqual(cancelMsgs[0], { type: defaults.MSG.CANCEL_LLM, task: 'dictionary' });
+
+  // Second cancel must NOT send duplicate CANCEL_LLM
+  h.controller.cancelDictionaryLookup();
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length,
+    1,
+    'Second cancelDictionaryLookup must not send duplicate CANCEL_LLM'
+  );
+
+  // Late response from cancelled lookup is ignored
+  const updatesBefore = h.uiCalls.updateDictionaryCard.length;
+  pendingCb({ ok: true, dictionary: { word: 'resilient', meanings: [], examples: [] } });
+  assert.equal(h.uiCalls.updateDictionaryCard.length, updatesBefore);
+
+  // When a non-streaming lookup completes normally, subsequent cancelDictionaryLookup does NOT send CANCEL_LLM
+  pendingCb = null;
+  h.controller.startDictionaryLookup({ word: 'settled' });
+  pendingCb({ ok: true, dictionary: { word: 'settled', meanings: [], examples: [] } });
+  h.controller.cancelDictionaryLookup();
+  assert.equal(
+    h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length,
+    1,
+    'Settled non-streaming lookup must clear dictNonStreamInFlight so cancel does not send CANCEL_LLM'
+  );
 });

@@ -1,5 +1,6 @@
 (function (globalScope) {
   if (typeof importScripts === 'function') {
+    if (!globalScope.ChromeReaderTextMetrics) importScripts('shared/text-metrics.js');
     if (!globalScope.ChromeReaderDefaults) importScripts('shared/defaults.js');
     if (!globalScope.ChromeReaderPdfUtils) importScripts('shared/pdf-utils.js');
     if (!globalScope.ChromeReaderLlmClient) importScripts('shared/llm-client.js');
@@ -29,13 +30,15 @@
   const CONTEXT_MENU_SUMMARY_PAGE_ID = 'chrome-reader-summary-page';
   const CONTEXT_MENU_TRANSLATE_SEL_ID = 'chrome-reader-translate-selection';
   const CONTEXT_MENU_TRANSLATE_PAGE_ID = 'chrome-reader-translate-page';
+  const CONTEXT_MENU_DICTIONARY_SEL_ID = 'chrome-reader-dictionary-selection';
   const CONTEXT_MENU_OPEN_PDF_VIEWER_ID = 'chrome-reader-open-pdf-viewer';
   const PDF_BYPASS_TTL_MS = 15000;
   const PDF_REDIRECT_DEDUPE_MS = 1500;
   const SELECTION_CONTEXT_MENU_IDS = [
     CONTEXT_MENU_ID,
     CONTEXT_MENU_SUMMARY_SEL_ID,
-    CONTEXT_MENU_TRANSLATE_SEL_ID
+    CONTEXT_MENU_TRANSLATE_SEL_ID,
+    CONTEXT_MENU_DICTIONARY_SEL_ID
   ];
   const SESSION_STORAGE_KEY = 'cr_active_session';
   const BYPASSED_PDF_TABS_KEY = 'cr_bypassed_pdf_tabs';
@@ -255,10 +258,11 @@
       }
     }
 
-    function getLlmKey(tabId, frameId) {
-      if (typeof tabId !== 'number') return 'global';
+    function getLlmKey(tabId, frameId, group = 'summary') {
+      const normalizedGroup = group === 'dict' || group === 'dictionary' ? 'dict' : 'summary';
+      if (typeof tabId !== 'number') return `global:${normalizedGroup}`;
       const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
-      return `${tabId}:${normalizedFrameId}`;
+      return `${tabId}:${normalizedFrameId}:${normalizedGroup}`;
     }
 
     function abortLlmForKey(key) {
@@ -555,6 +559,12 @@
           visible: false
         });
         chromeApi.contextMenus.create({
+          id: CONTEXT_MENU_DICTIONARY_SEL_ID,
+          title: 'AI 查词典',
+          contexts,
+          visible: false
+        });
+        chromeApi.contextMenus.create({
           id: CONTEXT_MENU_SUMMARY_PAGE_ID,
           title: '全文说重点',
           contexts
@@ -693,7 +703,8 @@
         [CONTEXT_MENU_SUMMARY_SEL_ID]: MSG.START_SUMMARY_SELECTION,
         [CONTEXT_MENU_SUMMARY_PAGE_ID]: MSG.START_SUMMARY_PAGE,
         [CONTEXT_MENU_TRANSLATE_SEL_ID]: MSG.START_TRANSLATE_SELECTION,
-        [CONTEXT_MENU_TRANSLATE_PAGE_ID]: MSG.START_TRANSLATE_PAGE
+        [CONTEXT_MENU_TRANSLATE_PAGE_ID]: MSG.START_TRANSLATE_PAGE,
+        [CONTEXT_MENU_DICTIONARY_SEL_ID]: MSG.START_DICTIONARY_SELECTION
       };
       const msgType = menuToMsg[info.menuItemId];
       if (!msgType) return;
@@ -839,6 +850,54 @@
           resolve('');
         }
       });
+
+    function buildLlmRunnerOptions({ syncCfg, storedApiKey, req, task, signal, onDelta, onThinking }) {
+      const isTranslate = task === 'translate';
+      const isDictionary = task === 'dictionary';
+      const defaultDictTokens = llmClient.DEFAULT_DICTIONARY_MAX_TOKENS || 1024;
+      const defaultMaxTokens = isDictionary
+        ? typeof defaults.resolveDictionaryMaxTokens === 'function'
+          ? defaults.resolveDictionaryMaxTokens(syncCfg.llmMaxTokens, defaultDictTokens)
+          : Math.max(defaultDictTokens, Math.min(2048, Number(syncCfg.llmMaxTokens) || defaultDictTokens))
+        : isTranslate
+          ? Math.max(
+              llmClient.DEFAULT_TRANSLATE_MAX_TOKENS || 2048,
+              Number(syncCfg.llmMaxTokens) || 2048
+            )
+          : syncCfg.llmMaxTokens;
+      const opts = {
+        baseUrl: syncCfg.llmBaseUrl,
+        apiKey: storedApiKey,
+        model: isDictionary ? syncCfg.llmModel : req.model || syncCfg.llmModel,
+        text: req.text,
+        context: req.context || '',
+        title: req.title || '',
+        scope: req.scope || 'selection',
+        systemPrompt: isDictionary
+          ? ''
+          : req.systemPrompt !== undefined
+            ? req.systemPrompt
+            : isTranslate
+              ? syncCfg.llmTranslatePrompt
+              : syncCfg.llmSystemPrompt,
+        temperature:
+          req.temperature !== undefined
+            ? req.temperature
+            : isDictionary
+              ? 0.2
+              : syncCfg.llmTemperature,
+        maxTokens: isDictionary
+          ? defaultMaxTokens
+          : req.maxTokens !== undefined
+            ? req.maxTokens
+            : defaultMaxTokens,
+        fetchImpl,
+        signal
+      };
+      if (typeof onDelta === 'function') opts.onDelta = onDelta;
+      if (typeof onThinking === 'function') opts.onThinking = onThinking;
+      return opts;
+    }
 
     function handleEdgeTtsPort(port) {
       let disconnected = false;
@@ -999,7 +1058,6 @@
         const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
         const senderFrameId =
           port.sender && typeof port.sender.frameId === 'number' ? port.sender.frameId : 0;
-        const llmKey = getLlmKey(tabId, senderFrameId);
         let disconnected = false;
         let activeController = null;
 
@@ -1026,6 +1084,9 @@
         port.onMessage.addListener((msg) => {
           if (!msg || disconnected) return;
           const isTranslate = msg.task === 'translate';
+          const isDictionary = msg.task === 'dictionary';
+          const task = isDictionary ? 'dictionary' : isTranslate ? 'translate' : 'summary';
+          const llmKey = getLlmKey(tabId, senderFrameId, isDictionary ? 'dict' : 'summary');
           abortLlmForKey(llmKey);
           const controller = new AbortController();
           activeController = controller;
@@ -1035,51 +1096,51 @@
 
           Promise.all([readSyncSettings(), readApiKey()])
             .then(([syncCfg, storedApiKey]) => {
-              const defaultMaxTokens = isTranslate
-                ? Math.max(
-                    llmClient.DEFAULT_TRANSLATE_MAX_TOKENS || 2048,
-                    Number(syncCfg.llmMaxTokens) || 2048
-                  )
-                : syncCfg.llmMaxTokens;
-              const runner = isTranslate
-                ? llmClient.translateStreamWithOpenAI
-                : llmClient.summarizeStreamWithOpenAI;
-              return runner({
-                baseUrl: syncCfg.llmBaseUrl,
-                apiKey: storedApiKey,
-                model: msg.model || syncCfg.llmModel,
-                text: msg.text,
-                title: msg.title || '',
-                scope: msg.scope || 'selection',
-                systemPrompt:
-                  msg.systemPrompt !== undefined
-                    ? msg.systemPrompt
-                    : isTranslate
-                      ? syncCfg.llmTranslatePrompt
-                      : syncCfg.llmSystemPrompt,
-                temperature:
-                  msg.temperature !== undefined ? msg.temperature : syncCfg.llmTemperature,
-                maxTokens: msg.maxTokens !== undefined ? msg.maxTokens : defaultMaxTokens,
-                onDelta: (delta) => safePost({ type: 'delta', delta }),
-                onThinking: () => safePost({ type: 'thinking' }),
-                fetchImpl,
-                signal: controller.signal
-              });
+              const runner = isDictionary
+                ? llmClient.lookupDictionaryStreamWithOpenAI
+                : isTranslate
+                  ? llmClient.translateStreamWithOpenAI
+                  : llmClient.summarizeStreamWithOpenAI;
+              return runner(
+                buildLlmRunnerOptions({
+                  syncCfg,
+                  storedApiKey,
+                  req: msg,
+                  task,
+                  signal: controller.signal,
+                  onDelta: (delta) => safePost({ type: 'delta', delta }),
+                  onThinking: () => safePost({ type: 'thinking' })
+                })
+              );
             })
             .then((result) => {
               safePost({
                 type: 'done',
                 summary: result.summary,
                 translation: result.translation || result.summary,
+                dictionary: result.dictionary || null,
+                raw: result.raw || result.summary,
                 model: result.model,
                 truncated: Boolean(result.truncated)
               });
             })
             .catch((err) => {
-              if (disconnected || (err && err.name === 'AbortError')) return;
+              if (disconnected) return;
+              if (err && err.name === 'AbortError') {
+                safePost({ type: 'error', aborted: true, error: '请求已取消' });
+                disconnected = true;
+                try {
+                  if (typeof port.disconnect === 'function') port.disconnect();
+                } catch {
+                  // ignore
+                }
+                return;
+              }
               safePost({
                 type: 'error',
-                error: (err && err.message) || (isTranslate ? '模型翻译失败' : '模型摘要失败')
+                error:
+                  (err && err.message) ||
+                  (isDictionary ? '模型查词失败' : isTranslate ? '模型翻译失败' : '模型摘要失败')
               });
             })
             .finally(() => {
@@ -1180,7 +1241,9 @@
       if (message.type === MSG.STOP_SPEAK) {
         const tabId = sender && sender.tab ? sender.tab.id : null;
         const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
-        abortLlmForKey(getLlmKey(tabId, senderFrameId));
+        if (!message.keepSummaryLlm) {
+          abortLlmForKey(getLlmKey(tabId, senderFrameId, 'summary'));
+        }
         ready.then(() => {
           if (
             tabId === null ||
@@ -1198,7 +1261,8 @@
       if (message.type === MSG.CANCEL_LLM) {
         const tabId = sender && sender.tab ? sender.tab.id : null;
         const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
-        abortLlmForKey(getLlmKey(tabId, senderFrameId));
+        const group = message.task === 'dictionary' || message.group === 'dict' ? 'dict' : 'summary';
+        abortLlmForKey(getLlmKey(tabId, senderFrameId, group));
         sendResponse({ ok: true });
         return false;
       }
@@ -1400,11 +1464,17 @@
         return true;
       }
 
-      if (message.type === MSG.SUMMARIZE_TEXT || message.type === MSG.TRANSLATE_TEXT) {
+      if (
+        message.type === MSG.SUMMARIZE_TEXT ||
+        message.type === MSG.TRANSLATE_TEXT ||
+        message.type === MSG.LOOKUP_DICTIONARY
+      ) {
         const isTranslate = message.type === MSG.TRANSLATE_TEXT;
+        const isDictionary = message.type === MSG.LOOKUP_DICTIONARY;
+        const task = isDictionary ? 'dictionary' : isTranslate ? 'translate' : 'summary';
         const tabId = sender && sender.tab ? sender.tab.id : null;
         const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
-        const llmKey = getLlmKey(tabId, senderFrameId);
+        const llmKey = getLlmKey(tabId, senderFrameId, isDictionary ? 'dict' : 'summary');
 
         abortLlmForKey(llmKey);
         const controller = new AbortController();
@@ -1414,40 +1484,28 @@
 
         Promise.all([readSyncSettings(), readApiKey()])
           .then(([syncCfg, storedApiKey]) => {
-            const defaultMaxTokens = isTranslate
-              ? Math.max(llmClient.DEFAULT_TRANSLATE_MAX_TOKENS || 2048, Number(syncCfg.llmMaxTokens) || 2048)
-              : syncCfg.llmMaxTokens;
-            const runner = isTranslate
-              ? llmClient.translateWithOpenAI
-              : llmClient.summarizeWithOpenAI;
-            return runner({
-              baseUrl: syncCfg.llmBaseUrl,
-              apiKey: storedApiKey,
-              model: message.model || syncCfg.llmModel,
-              text: message.text,
-              title: message.title || '',
-              scope: message.scope || 'selection',
-              systemPrompt:
-                message.systemPrompt !== undefined
-                  ? message.systemPrompt
-                  : isTranslate
-                    ? syncCfg.llmTranslatePrompt
-                    : syncCfg.llmSystemPrompt,
-              temperature:
-                message.temperature !== undefined
-                  ? message.temperature
-                  : syncCfg.llmTemperature,
-              maxTokens:
-                message.maxTokens !== undefined ? message.maxTokens : defaultMaxTokens,
-              fetchImpl,
-              signal: controller.signal
-            });
+            const runner = isDictionary
+              ? llmClient.lookupDictionaryWithOpenAI
+              : isTranslate
+                ? llmClient.translateWithOpenAI
+                : llmClient.summarizeWithOpenAI;
+            return runner(
+              buildLlmRunnerOptions({
+                syncCfg,
+                storedApiKey,
+                req: message,
+                task,
+                signal: controller.signal
+              })
+            );
           })
           .then((result) => {
             sendResponse({
               ok: true,
               summary: result.summary,
               translation: result.translation || result.summary,
+              dictionary: result.dictionary || null,
+              raw: result.raw || result.summary,
               model: result.model,
               truncated: Boolean(result.truncated)
             });
@@ -1455,7 +1513,9 @@
           .catch((err) => {
             sendResponse({
               ok: false,
-              error: (err && err.message) || (isTranslate ? '模型翻译失败' : '模型摘要失败')
+              error:
+                (err && err.message) ||
+                (isDictionary ? '模型查词失败' : isTranslate ? '模型翻译失败' : '模型摘要失败')
             });
           })
           .finally(() => {

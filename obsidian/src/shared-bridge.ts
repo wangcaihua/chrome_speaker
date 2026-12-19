@@ -1,5 +1,6 @@
 // Direct CommonJS imports from the shared Chrome Reader core modules (zero duplication).
 // esbuild bundles these directly into obsidian/main.js.
+import textMetricsMod from '../../shared/text-metrics.js';
 import defaultsMod from '../../shared/defaults.js';
 import edgeProtocolMod from '../../shared/edge-protocol.js';
 import edgeDirectMod from '../../edge-direct.js';
@@ -11,6 +12,7 @@ import highlighterMod from '../../content/highlighter.js';
 import edgePlayerMod from '../../content/edge-player.js';
 import uiMod from '../../content/ui.js';
 
+export const ChromeReaderTextMetrics: any = textMetricsMod;
 export const ChromeReaderDefaults: any = defaultsMod;
 export const ChromeReaderEdgeProtocol: any = edgeProtocolMod;
 export const ChromeReaderEdgeDirect: any = edgeDirectMod;
@@ -23,6 +25,7 @@ export const ChromeReaderEdgePlayer: any = edgePlayerMod;
 export const ChromeReaderUI: any = uiMod;
 
 const GLOBAL_KEYS = [
+  'ChromeReaderTextMetrics',
   'ChromeReaderDefaults',
   'ChromeReaderEdgeProtocol',
   'ChromeReaderEdgeDirect',
@@ -42,6 +45,7 @@ const GLOBAL_KEYS = [
  */
 export function registerSharedGlobals(): void {
   const g = globalThis as Record<string, any>;
+  g.ChromeReaderTextMetrics = ChromeReaderTextMetrics;
   g.ChromeReaderDefaults = ChromeReaderDefaults;
   g.ChromeReaderEdgeProtocol = ChromeReaderEdgeProtocol;
   g.ChromeReaderEdgeDirect = ChromeReaderEdgeDirect;

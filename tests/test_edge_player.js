@@ -2841,4 +2841,284 @@ describe('EdgeAudioPlayer - P1-1 proxy prefetch cache, exception safety & async 
       'Original error must still be emitted when switchToProxy fails'
     );
   });
+
+  it('R-04: mid-stream MSE failure after playConfirmed=true followed by tail chunks + done must NOT poison proxyAudioCache with truncated tail-only bytes', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer({ sourceOpenTimeoutMs: 500 });
+    const opts = { engine: 'edge-direct', voice: 'v1', rate: 1, pitch: 1, volume: 0.9 };
+    const text = 'mid-stream mse failure sentence';
+
+    let ended = false;
+    let errFired = null;
+    await player.speak(text, opts, {
+      onEnd: () => (ended = true),
+      onError: (e) => (errFired = e)
+    });
+
+    const stream = env.streams[0];
+    const ms = env.createdMediaSources[0];
+    const audio = env.createdAudios[0];
+
+    ms.triggerSourceOpen();
+    // First chunk arrives and MSE playback is confirmed (clears fallbackChunks)
+    stream.emitMessage({ type: 'audio', bytes: new Uint8Array([1, 2, 3, 4]) });
+    await sleep(10);
+    assert.equal(audio.playCalls, 1);
+
+    // Mid-stream MSE failure occurs AFTER playConfirmed=true
+    audio.triggerError(new Error('Mid-stream MSE decode error'));
+    assert.equal(player.mseSupported, false);
+
+    // Tail chunks arrive after MSE failed, followed by done
+    stream.emitMessage({ type: 'audio', bytes: new Uint8Array([5, 6]) });
+    stream.emitMessage({ type: 'audio', bytes: new Uint8Array([7, 8]) });
+    stream.emitMessage({ type: 'done' });
+    await sleep(15);
+
+    // proxyAudioCache must NOT be poisoned with truncated tail-only bytes [5,6,7,8]
+    const cacheKey = player._cacheKey(text, opts);
+    assert.equal(
+      player._getProxyAudioCache(cacheKey),
+      null,
+      'proxyAudioCache must NOT store truncated tail-only bytes after playConfirmed=true cleared head chunks'
+    );
+    assert.equal(player.proxyAudioCache.size, 0, 'proxyAudioCache must remain empty');
+
+    // Fallback playback of tail bytes still completes cleanly
+    assert.equal(errFired, null);
+    assert.equal(env.createdSources.length, 1);
+    env.createdSources[0].triggerEnded();
+    assert.equal(ended, true);
+  });
+
+  it('R-17: done merges fallbackChunks once and reuses mergedBytes across _setProxyAudioCache and triggerFallback/_playDecodedBytes without double-concatenating', async () => {
+    const EdgeAudioPlayer = loadPlayerClass();
+    const player = new EdgeAudioPlayer({ sourceOpenTimeoutMs: 5000 });
+    const opts = { engine: 'edge-direct', voice: 'v1', rate: 1, pitch: 1, volume: 0.8 };
+
+    let cachedBytesRef = null;
+    let playedBytesRef = null;
+    const origSetCache = player._setProxyAudioCache.bind(player);
+    player._setProxyAudioCache = (key, entry) => {
+      cachedBytesRef = entry.audioBytes;
+      return origSetCache(key, entry);
+    };
+    const origPlayDecoded = player._playDecodedBytes.bind(player);
+    player._playDecodedBytes = (token, bytes, ...rest) => {
+      playedBytesRef = bytes;
+      return origPlayDecoded(token, bytes, ...rest);
+    };
+
+    // Path 1: done arrives before sourceopen -> calls _setProxyAudioCache then triggerFallback -> _playDecodedBytes
+    await player.speak('single concat via triggerFallback', opts, {});
+    const stream1 = env.streams[0];
+    stream1.emitMessage({ type: 'audio', bytes: new Uint8Array([1, 2]) });
+    stream1.emitMessage({ type: 'audio', bytes: new Uint8Array([3, 4]) });
+    stream1.emitMessage({ type: 'done' });
+    await sleep(15);
+
+    assert.ok(cachedBytesRef instanceof Uint8Array, 'Expected cached audioBytes Uint8Array');
+    assert.deepEqual(Array.from(cachedBytesRef), [1, 2, 3, 4]);
+    assert.equal(
+      playedBytesRef,
+      cachedBytesRef,
+      'triggerFallback must reuse the exact mergedBytes instance from done without double-concatenating'
+    );
+
+    // Path 2: mseFailed=true from start -> done calls _setProxyAudioCache then _playDecodedBytes directly
+    cachedBytesRef = null;
+    playedBytesRef = null;
+    player.mseSupported = false;
+    await player.speak('single concat direct mseFailed', opts, {});
+    const stream2 = env.streams[1];
+    stream2.emitMessage({ type: 'audio', bytes: new Uint8Array([10, 20]) });
+    stream2.emitMessage({ type: 'audio', bytes: new Uint8Array([30, 40]) });
+    stream2.emitMessage({ type: 'done' });
+    await sleep(15);
+
+    assert.ok(cachedBytesRef instanceof Uint8Array);
+    assert.deepEqual(Array.from(cachedBytesRef), [10, 20, 30, 40]);
+    assert.equal(
+      playedBytesRef,
+      cachedBytesRef,
+      'mseFailed done path must reuse mergedBytes directly without extra cache lookup or re-concatenation'
+    );
+  });
+
+  it('TTFA-1: _createDirectStreamPort switches to proxy and aborts direct immediately on securitypolicyviolation', async () => {
+  const winListeners = {};
+  const prevWin = global.window;
+  const prevDoc = global.document;
+  global.window = {
+    addEventListener(evt, fn) {
+      (winListeners[evt] = winListeners[evt] || []).push(fn);
+    },
+    removeEventListener(evt, fn) {
+      if (winListeners[evt]) winListeners[evt] = winListeners[evt].filter((f) => f !== fn);
+    }
+  };
+  global.document = undefined;
+
+  try {
+    let directSignal = null;
+    let proxyConnectCount = 0;
+    const directClient = {
+      synthesizeStream({ signal }) {
+        directSignal = signal;
+        // Simulate a slow direct attempt stuck in clock sync / retry
+        return new Promise(() => {});
+      }
+    };
+    const mockChrome = {
+      runtime: {
+        connect({ name }) {
+          assert.equal(name, 'cr-edge-tts');
+          proxyConnectCount += 1;
+          let onMsg = null;
+          return {
+            onMessage: { addListener: (fn) => (onMsg = fn) },
+            onDisconnect: { addListener() {} },
+            disconnect() {},
+            postMessage(req) {
+              queueMicrotask(() => {
+                onMsg({ type: 'audio', requestId: req.requestId, bytes: new Uint8Array([9, 8, 7]) });
+                onMsg({ type: 'done', requestId: req.requestId });
+              });
+            }
+          };
+        }
+      }
+    };
+
+    const EdgeAudioPlayer = require('../content/edge-player.js');
+    const player = new EdgeAudioPlayer({ chromeApi: mockChrome });
+    const port = player._createDirectStreamPort(directClient);
+    const events = [];
+    const donePromise = new Promise((resolve) => {
+      port.onMessage.addListener((ev) => {
+        events.push(ev.type);
+        if (ev.type === 'done') resolve();
+      });
+    });
+
+    port.postMessage({ text: 'fast failover', voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 });
+    assert.ok(directSignal && !directSignal.aborted);
+    assert.equal(proxyConnectCount, 0);
+
+    // Fire CSP violation immediately (while directClient is still hanging in retry/clock-sync)
+    for (const fn of [...(winListeners.securitypolicyviolation || [])]) {
+      fn({
+        violatedDirective: 'connect-src',
+        blockedURI: 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+      });
+    }
+
+    assert.equal(directSignal.aborted, true, 'CSP violation must immediately abort direct stream');
+    assert.equal(proxyConnectCount, 1, 'CSP violation must immediately switch to background proxy');
+    assert.equal(player.useBackgroundProxy, true);
+    await donePromise;
+    assert.ok(events.includes('proxy_fallback'));
+    assert.ok(events.includes('audio'));
+    assert.ok(events.includes('done'));
+  } finally {
+    global.window = prevWin;
+    global.document = prevDoc;
+  }
+  });
+
+  it('TTFA-2: _fetchSynthesis (prefetch) fails over immediately on securitypolicyviolation and on WS_CONNECT_ERROR', async () => {
+  const winListeners = {};
+  const prevWin = global.window;
+  const prevDoc = global.document;
+  global.window = {
+    addEventListener(evt, fn) {
+      (winListeners[evt] = winListeners[evt] || []).push(fn);
+    },
+    removeEventListener(evt, fn) {
+      if (winListeners[evt]) winListeners[evt] = winListeners[evt].filter((f) => f !== fn);
+    }
+  };
+  global.document = undefined;
+
+  try {
+    let proxyCalls = 0;
+    const mockChrome = {
+      runtime: {
+        connect({ name }) {
+          assert.equal(name, 'cr-edge-tts');
+          proxyCalls += 1;
+          let onMsg = null;
+          return {
+            onMessage: { addListener: (fn) => (onMsg = fn) },
+            onDisconnect: { addListener() {} },
+            disconnect() {},
+            postMessage(req) {
+              queueMicrotask(() => {
+                onMsg({ type: 'audio', requestId: req.requestId, bytes: new Uint8Array([4, 5, 6]) });
+                onMsg({ type: 'done', requestId: req.requestId });
+              });
+            }
+          };
+        }
+      }
+    };
+
+    // Case A: CSP violation arrives while directClient.synthesize is still pending
+    const EdgeAudioPlayer = require('../content/edge-player.js');
+    let directAbort1 = null;
+    const player1 = new EdgeAudioPlayer({ chromeApi: mockChrome });
+    player1._directClient = {
+      synthesize({ signal }) {
+        directAbort1 = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+    };
+
+    const p1 = player1._fetchSynthesis(
+      'resilient',
+      { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 },
+      { prefetch: true }
+    );
+    assert.ok(directAbort1 && !directAbort1.aborted);
+    for (const fn of [...(winListeners.securitypolicyviolation || [])]) {
+      fn({
+        violatedDirective: 'connect-src',
+        blockedURI: 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+      });
+    }
+    const res1 = await p1;
+    assert.equal(directAbort1.aborted, true, 'CSP violation must abort pending direct prefetch');
+    assert.equal(player1.useBackgroundProxy, true);
+    assert.deepEqual(Array.from(res1.audioBytes), [4, 5, 6]);
+    assert.equal(proxyCalls, 1);
+
+    // Case B: directClient.synthesize rejects with WS_CONNECT_ERROR -> falls back to proxy
+    const player2 = new EdgeAudioPlayer({ chromeApi: mockChrome });
+    player2._directClient = {
+      synthesize() {
+        const err = new Error('WS failed');
+        err.code = 'WS_CONNECT_ERROR';
+        err.offline = true;
+        return Promise.reject(err);
+      }
+    };
+    const res2 = await player2._fetchSynthesis(
+      'ephemeral',
+      { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 },
+      { prefetch: true }
+    );
+    assert.equal(player2.useBackgroundProxy, true);
+    assert.deepEqual(Array.from(res2.audioBytes), [4, 5, 6]);
+    assert.equal(proxyCalls, 2);
+  } finally {
+    global.window = prevWin;
+    global.document = prevDoc;
+  }
+  });
 });

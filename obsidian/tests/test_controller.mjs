@@ -55,6 +55,7 @@ class FakePlugin {
     this._savedData = null;
     this._domEvents = [];
     this._events = [];
+    this._commands = [];
   }
   registerEditorExtension() {}
   addStatusBarItem() {
@@ -80,12 +81,14 @@ class FakePlugin {
   registerEvent(ev) {
     this._events.push(ev);
   }
-  registerDomEvent(target, event, cb) {
-    this._domEvents.push({ target, event, cb });
+  registerDomEvent(target, event, cb, options) {
+    this._domEvents.push({ target, event, cb, options });
   }
   addSettingTab() {}
   addRibbonIcon() {}
-  addCommand() {}
+  addCommand(cmd) {
+    this._commands.push(cmd);
+  }
   async loadData() {
     return this._savedData;
   }
@@ -199,7 +202,15 @@ function createMockCm6View(docText, selFrom = 0, selTo = 0) {
     state: {
       doc: {
         toString: () => docText,
-        length: docText.length
+        length: docText.length,
+        lineAt: (pos) => {
+          const clamped = Math.max(0, Math.min(pos, docText.length));
+          const prevNl = docText.lastIndexOf('\n', clamped - 1);
+          const from = prevNl === -1 ? 0 : prevNl + 1;
+          const nextNl = docText.indexOf('\n', clamped);
+          const to = nextNl === -1 ? docText.length : nextNl;
+          return { from, to, text: docText.slice(from, to) };
+        }
       },
       selection: {
         main: {
@@ -221,6 +232,7 @@ function createMockCm6View(docText, selFrom = 0, selTo = 0) {
 function createMockDeps() {
   const calls = {
     edgeSpeak: [],
+    edgePrefetch: [],
     edgeStop: 0,
     edgeClearPrefetch: 0,
     edgeSuspend: 0,
@@ -243,6 +255,9 @@ function createMockDeps() {
     uiShowSummaryContent: [],
     uiAppendSummary: [],
     uiStreamingPreview: [],
+    uiShowDictCard: [],
+    uiUpdateDictCard: [],
+    uiDictSpeakingKey: [],
     uiHostRemoved: 0,
     uiDispose: 0,
     toasts: []
@@ -260,7 +275,9 @@ function createMockDeps() {
     speak: (text, opts, cbs) => {
       calls.edgeSpeak.push({ text, opts, cbs });
     },
-    prefetch: () => {},
+    prefetch: (text, opts) => {
+      calls.edgePrefetch.push({ text, opts });
+    },
     stop: () => {
       calls.edgeStop += 1;
     },
@@ -375,6 +392,19 @@ function createMockDeps() {
     updatePlaybackState: () => {},
     showToast: (msg) => {
       calls.toasts.push(msg);
+    },
+    showDictionaryCard: (payload) => {
+      calls.uiShowDictCard.push(payload);
+    },
+    updateDictionaryCard: (payload) => {
+      calls.uiUpdateDictCard.push(payload);
+    },
+    setDictionarySpeakingKey: (key) => {
+      calls.uiDictSpeakingKey.push(key);
+    },
+    _dictOpen: false,
+    isDictionaryOpen() {
+      return this._dictOpen;
     },
     dispose: () => {
       calls.uiDispose += 1;
@@ -1975,6 +2005,721 @@ test('CM6 continuation merges skippedStats, and prevSentence / jumpToIndex / rep
     assert.equal(h2.calls.edgeSpeak[1].text, '摘要第二句。');
     assert.equal(h2.controller.getPlaybackStatus().currentIndex, 1);
   } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// ============================================================================
+// Packet F: Obsidian Dictionary Parity TDD Tests
+// ============================================================================
+
+test('R-02: speakDictionaryText pauses active reading; playCurrentSentence & stop clear dict audio state', () => {
+  const docText = 'First sentence here. Second sentence here.';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, calls } = createControllerHarness({ activeView: view });
+
+  // Start active reading
+  controller.startReadFromSelection(true);
+  assert.equal(controller.getPlaybackStatus().isPlaying, true);
+  assert.equal(calls.edgeSpeak.length, 1);
+
+  // Speaking a dictionary word while main reading is active MUST pause main reading first
+  controller.speakDictionaryText('ephemeral', 'word');
+  assert.equal(controller.getPlaybackStatus().isPlaying, false, 'Main reading must be paused before dictionary speech');
+  assert.equal(controller.isPaused, true, 'Main reading must enter paused state');
+  assert.equal(controller.isDictAudioActive, true);
+  assert.equal(calls.edgeSpeak.length, 2);
+  assert.equal(calls.edgeSpeak[1].text, 'ephemeral');
+  assert.equal(calls.uiDictSpeakingKey[calls.uiDictSpeakingKey.length - 1], 'word');
+
+  const dictOnEnd = calls.edgeSpeak[1].cbs.onEnd;
+
+  // Resuming main playback (playCurrentSentence) MUST clear isDictAudioActive, bump dictSpeakSeq, and clear UI key
+  const seqBeforeResume = controller.dictSpeakSeq;
+  controller.togglePause();
+  assert.equal(controller.getPlaybackStatus().isPlaying, true);
+  assert.equal(controller.isDictAudioActive, false, 'playCurrentSentence must clear isDictAudioActive');
+  assert.ok(controller.dictSpeakSeq > seqBeforeResume, 'playCurrentSentence must increment dictSpeakSeq');
+  assert.equal(calls.uiDictSpeakingKey[calls.uiDictSpeakingKey.length - 1], '');
+
+  // Stale dictionary onEnd after main playback resumed must be ignored
+  const keyCountBeforeStale = calls.uiDictSpeakingKey.length;
+  dictOnEnd();
+  assert.equal(calls.uiDictSpeakingKey.length, keyCountBeforeStale, 'Stale dict onEnd must be ignored');
+
+  // Start dictionary audio again, then call stop() -> must clear dict audio state & UI key
+  controller.speakDictionaryText('ephemeral', 'ex-0');
+  assert.equal(controller.isDictAudioActive, true);
+  const seqBeforeStop = controller.dictSpeakSeq;
+  controller.stop();
+  assert.equal(controller.isDictAudioActive, false, 'stop() must clear isDictAudioActive');
+  assert.ok(controller.dictSpeakSeq > seqBeforeStop, 'stop() must increment dictSpeakSeq');
+  assert.equal(calls.uiDictSpeakingKey[calls.uiDictSpeakingKey.length - 1], '');
+});
+
+test('R-05 & R-15d: System TTS dictionary support, skip Edge prefetch in system mode, Edge->System fallback & toast on double failure', async () => {
+  const origDebug = console.debug;
+  const debugLogs = [];
+  console.debug = (...args) => debugLogs.push(args);
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. In System TTS mode: startDictionaryLookup skips Edge prefetch; speakDictionaryText uses systemPlayer
+    const dictJson = JSON.stringify({
+      word: 'ephemeral',
+      phonetic: '/ɪˈfem.ər.əl/',
+      meanings: [{ pos: 'adj.', zh: '短暂的' }]
+    });
+    globalThis.fetch = createSseFetchMock([dictJson]);
+
+    const cm = createMockCm6View('The ephemeral sunset faded.', 4, 13);
+    const view = new FakeMarkdownView({ mode: 'source', cm });
+    const hSys = createControllerHarness({
+      activeView: view,
+      settings: { ttsEngine: 'system', llmApiKey: 'sk-test' }
+    });
+
+    await hSys.controller.startDictionaryLookup();
+    assert.equal(hSys.calls.edgePrefetch.length, 0, 'Must skip Edge prefetch when !isUsingEdge()');
+    assert.equal(hSys.calls.edgeSpeak.length, 0, 'Must NOT auto-play word on lookup');
+    assert.equal(hSys.calls.systemSpeak.length, 0, 'Must NOT auto-play word on lookup');
+
+    hSys.controller.speakDictionaryText('ephemeral', 'word');
+    assert.equal(hSys.calls.edgeSpeak.length, 0, 'System mode must not call edgePlayer.speak');
+    assert.equal(hSys.calls.systemSpeak.length, 1, 'System mode must call systemPlayer.speak');
+    assert.equal(hSys.calls.systemSpeak[0].text, 'ephemeral');
+    assert.equal(hSys.calls.uiDictSpeakingKey[hSys.calls.uiDictSpeakingKey.length - 1], 'word');
+    hSys.calls.systemSpeak[0].cbs.onEnd();
+    assert.equal(hSys.calls.uiDictSpeakingKey[hSys.calls.uiDictSpeakingKey.length - 1], '');
+
+    // 2. In Edge mode: Edge onError falls back to systemPlayer.speak; if systemPlayer also errors -> console.debug + toast
+    const hEdge = createControllerHarness({
+      activeView: view,
+      settings: { ttsEngine: 'edge-direct', llmApiKey: 'sk-test' }
+    });
+    hEdge.controller.speakDictionaryText('ephemeral', 'word');
+    assert.equal(hEdge.calls.edgeSpeak.length, 1);
+    assert.equal(hEdge.calls.systemSpeak.length, 0);
+
+    // Trigger Edge onError -> must fall back to systemPlayer.speak
+    hEdge.calls.edgeSpeak[0].cbs.onError(new Error('Edge WS timeout'));
+    assert.equal(hEdge.calls.systemSpeak.length, 1, 'Edge onError must fall back to systemPlayer.speak');
+    assert.equal(hEdge.calls.systemSpeak[0].text, 'ephemeral');
+
+    // Trigger System onError -> must log console.debug and show toast
+    hEdge.calls.systemSpeak[0].cbs.onError(new Error('System TTS unavailable'));
+    assert.ok(debugLogs.length > 0, 'Double TTS failure must log via console.debug');
+    assert.ok(
+      hEdge.calls.toasts.some((t) => t.includes('发音失败，请检查网络或切换语音引擎')),
+      `Expected failure toast, got: ${JSON.stringify(hEdge.calls.toasts)}`
+    );
+    assert.equal(hEdge.controller.isDictAudioActive, false);
+    assert.equal(hEdge.calls.uiDictSpeakingKey[hEdge.calls.uiDictSpeakingKey.length - 1], '');
+  } finally {
+    console.debug = origDebug;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('R-15d: startDictionaryLookup pre-checks API key for non-local URLs and allows local Ollama', async () => {
+  const origFetch = globalThis.fetch;
+  let fetchCalled = 0;
+  globalThis.fetch = async (...args) => {
+    fetchCalled += 1;
+    return createSseFetchMock([
+      JSON.stringify({ word: 'resilient', phonetic: '/rɪˈzɪl.jənt/', meanings: [{ pos: 'adj.', zh: '有韧性的' }] })
+    ])(...args);
+  };
+
+  try {
+    notices.length = 0;
+    const cm = createMockCm6View('A resilient architecture survives faults.', 2, 11);
+    const view = new FakeMarkdownView({ mode: 'source', cm });
+
+    // Missing API key with remote URL -> must abort before fetch and show Obsidian error
+    const hNoKey = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: '', llmBaseUrl: 'https://api.openai.com/v1' }
+    });
+    await hNoKey.controller.startDictionaryLookup();
+    assert.equal(fetchCalled, 0, 'Should not call fetch when API key is missing for remote URL');
+    assert.equal(hNoKey.calls.uiShowDictCard.length, 0, 'Should not open dictionary card when API key is missing');
+    assert.ok(
+      notices.some((n) => n.includes('API Key')) || hNoKey.calls.toasts.some((t) => t.includes('API Key')),
+      'Should notify user to configure API Key'
+    );
+
+    // Local Ollama URL without API key -> allowed
+    const hOllama = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: '', llmBaseUrl: 'http://127.0.0.1:11434/v1' }
+    });
+    await hOllama.controller.startDictionaryLookup();
+    assert.equal(fetchCalled, 1, 'Local Ollama URL should be allowed without API key');
+    assert.equal(hOllama.calls.uiShowDictCard.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('R-07: dispose() calls cancelDictionaryLookup(), aborting in-flight lookup and stopping dict audio', async () => {
+  const origFetch = globalThis.fetch;
+  let capturedSignal = null;
+  globalThis.fetch = async (_url, opts) => {
+    capturedSignal = opts.signal;
+    return new Promise((_resolve, reject) => {
+      opts.signal.addEventListener('abort', () => {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+  };
+
+  try {
+    const cm = createMockCm6View('The ephemeral cloud passed.', 4, 13);
+    const view = new FakeMarkdownView({ mode: 'source', cm });
+    const { controller, calls } = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: 'sk-test' }
+    });
+
+    const lookupPromise = controller.startDictionaryLookup();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(capturedSignal, 'Lookup should have started fetch with AbortSignal');
+    assert.equal(capturedSignal.aborted, false);
+
+    // Also start dictionary audio
+    controller.speakDictionaryText('ephemeral', 'word');
+    assert.equal(controller.isDictAudioActive, true);
+    const edgeStopBefore = calls.edgeStop;
+
+    controller.dispose();
+    await Promise.race([
+      lookupPromise,
+      new Promise((r) => setTimeout(r, 50))
+    ]);
+
+    assert.equal(capturedSignal.aborted, true, 'dispose() must abort in-flight dictionary lookup');
+    assert.equal(controller.isDictAudioActive, false, 'dispose() must clear isDictAudioActive');
+    assert.ok(calls.edgeStop > edgeStopBefore, 'dispose() must stop active dictionary audio');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('R-10b & R-09b: CM6 centered context & Reading View context + anchorRect + silent Edge prefetch', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  const capturedBodies = [];
+
+  globalThis.fetch = async (_url, opts) => {
+    capturedBodies.push(JSON.parse(opts.body));
+    return createSseFetchMock([
+      JSON.stringify({
+        word: 'ephemeral',
+        phonetic: '/ɪˈfem.ər.əl/',
+        context_meaning: '短暂的',
+        meanings: [{ pos: 'adj.', zh: '短暂的' }]
+      })
+    ])();
+  };
+
+  try {
+    // 1. CM6: long line (>320 chars) where selected word is near the end (>300 chars in)
+    const longPrefix = 'A'.repeat(300) + '. ';
+    const targetSentence = 'The ephemeral beauty of autumn leaves amazed everyone.';
+    const fullLine = longPrefix + targetSentence + ' Another trailing sentence.';
+    const wordOffset = fullLine.indexOf('ephemeral');
+    const cm = createMockCm6View(fullLine, wordOffset, wordOffset + 'ephemeral'.length);
+    const cmView = new FakeMarkdownView({ mode: 'source', cm });
+
+    const hCm = createControllerHarness({
+      activeView: cmView,
+      settings: { ttsEngine: 'edge-direct', llmApiKey: 'sk-test' }
+    });
+
+    await hCm.controller.startDictionaryLookup();
+    assert.equal(hCm.calls.uiShowDictCard.length, 1);
+    assert.equal(hCm.calls.uiShowDictCard[0].word, 'ephemeral');
+    assert.ok(hCm.calls.uiShowDictCard[0].anchorRect, 'CM6 lookup must pass anchorRect');
+    assert.equal(hCm.calls.edgePrefetch.length, 1, 'Edge mode must silently prefetch word pronunciation');
+    assert.equal(hCm.calls.edgePrefetch[0].text, 'ephemeral');
+    assert.equal(hCm.calls.edgeSpeak.length, 0, 'Silent prefetch must NOT auto-play');
+
+    const cmPrompt = JSON.stringify(capturedBodies[0]);
+    assert.ok(
+      cmPrompt.includes('ephemeral beauty of autumn leaves'),
+      `CM6 context must center around selected word instead of blind slice(0, 280), got: ${cmPrompt}`
+    );
+
+    // 2. Reading View (preview mode): capturePreviewSelectionSnapshot snapshots pendingAnchorRect
+    //    and startDictionaryLookup extracts surrounding sentence from range.commonAncestorContainer
+    const pEl = {
+      nodeType: 1,
+      tagName: 'P',
+      textContent: 'First intro sentence. Her ephemeral fame vanished overnight. Last sentence.',
+      parentElement: null
+    };
+    const textNode = {
+      nodeType: 3,
+      textContent: 'Her ephemeral fame vanished overnight.',
+      parentElement: pEl
+    };
+    const fakeRange = {
+      commonAncestorContainer: textNode,
+      cloneRange() {
+        return { ...this };
+      },
+      getClientRects: () => [{ left: 40, top: 80, right: 120, bottom: 100, width: 80, height: 20 }],
+      getBoundingClientRect: () => ({ left: 40, top: 80, right: 120, bottom: 100, width: 80, height: 20 })
+    };
+
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: true,
+        rangeCount: 0,
+        toString: () => ''
+      })
+    };
+
+    const previewView = new FakeMarkdownView({
+      mode: 'preview',
+      previewMode: { containerEl: { contains: () => true } }
+    });
+    const hPreview = createControllerHarness({
+      activeView: previewView,
+      settings: { ttsEngine: 'edge-direct', llmApiKey: 'sk-test' }
+    });
+
+    hPreview.controller.capturePreviewSelectionSnapshot(fakeRange, 'ephemeral', 'note-a.md');
+    assert.deepEqual(
+      hPreview.controller.pendingAnchorRect,
+      { left: 40, top: 80, right: 120, bottom: 100 },
+      'capturePreviewSelectionSnapshot must snapshot pendingAnchorRect'
+    );
+
+    await hPreview.controller.startDictionaryLookup();
+    assert.equal(hPreview.calls.uiShowDictCard.length, 1);
+    assert.deepEqual(hPreview.calls.uiShowDictCard[0].anchorRect, {
+      left: 40,
+      top: 80,
+      right: 120,
+      bottom: 100
+    });
+    const previewPrompt = JSON.stringify(capturedBodies[1]);
+    assert.ok(
+      previewPrompt.includes('Her ephemeral fame vanished overnight'),
+      `Reading View lookup must extract surrounding context sentence, got: ${previewPrompt}`
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('R-12b: startDictionaryLookup throttles streaming parsePartialDictionaryJson + updateDictionaryCard updates (~50ms)', async () => {
+  const origFetch = globalThis.fetch;
+  // Send 15 tiny JSON chunks synchronously in the same tick
+  const fullJson = JSON.stringify({
+    word: 'serendipity',
+    phonetic: '/ˌser.ənˈdɪp.ə.ti/',
+    meanings: [{ pos: 'n.', zh: '意外发现珍奇事物的本领' }],
+    examples: [{ en: 'It was pure serendipity.', zh: '这纯属机缘巧合。' }]
+  });
+  const chunks = [];
+  for (let i = 0; i < fullJson.length; i += 10) {
+    chunks.push(fullJson.slice(i, i + 10));
+  }
+  globalThis.fetch = createSseFetchMock(chunks);
+
+  try {
+    const cm = createMockCm6View('Pure serendipity led us here.', 5, 16);
+    const view = new FakeMarkdownView({ mode: 'source', cm });
+    const { controller, calls } = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: 'sk-test' }
+    });
+
+    await controller.startDictionaryLookup();
+    const streamingUpdates = calls.uiUpdateDictCard.filter((u) => u.isStreaming === true);
+    const finalUpdates = calls.uiUpdateDictCard.filter((u) => u.isStreaming === false);
+
+    assert.equal(finalUpdates.length, 1, 'Must emit final non-streaming update');
+    assert.equal(finalUpdates[0].data.word, 'serendipity');
+    assert.ok(
+      streamingUpdates.length <= 2,
+      `Rapid same-tick chunks should be throttled (~50ms), expected <=2 streaming updates, got ${streamingUpdates.length}`
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('R-08 & R-14c: Command Palette, editor-menu, Reading View contextmenu parity & Escape precedence', async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+
+  const fakeHead = { appendChild: () => {} };
+  globalThis.document = {
+    head: fakeHead,
+    body: { classList: { contains: () => true }, appendChild: () => {}, contains: () => false },
+    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
+    getElementById: () => null,
+    createElement: (tag) => ({
+      id: '',
+      tagName: String(tag || 'DIV').toUpperCase(),
+      style: {},
+      textContent: '',
+      remove: () => {},
+      attachShadow: () => ({ appendChild: () => {} })
+    }),
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+  globalThis.window = {
+    getSelection: () => ({ isCollapsed: true, rangeCount: 0, toString: () => '' }),
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+
+  const { default: ObsidianReaderPlugin } = loadTsModule('../src/main.ts');
+  const workspaceHandlers = new Map();
+  let activeView = null;
+  const app = {
+    workspace: {
+      iterateAllLeaves: () => {},
+      onLayoutReady: () => {},
+      on: (event, cb) => {
+        workspaceHandlers.set(event, cb);
+        return { event, cb };
+      },
+      getActiveViewOfType: () => activeView
+    }
+  };
+
+  try {
+    const plugin = new ObsidianReaderPlugin(app);
+    await plugin.onload();
+
+    // 1. Command Palette has ai-dictionary-selection
+    const dictCmd = plugin._commands.find((c) => c.id === 'ai-dictionary-selection');
+    assert.ok(dictCmd, 'Command palette must register ai-dictionary-selection');
+    assert.equal(dictCmd.name, 'AI 查词典（选中词）');
+
+    // 2. editor-menu includes "📖 AI 查词典" when hasSel is true, and omits when false
+    const editorMenuHandler = workspaceHandlers.get('editor-menu');
+    assert.ok(editorMenuHandler, 'editor-menu listener must be registered');
+
+    const menuWithSel = new FakeMenu();
+    editorMenuHandler(menuWithSel, { getSelection: () => 'ephemeral' }, {});
+    assert.ok(
+      menuWithSel.items.some((it) => it.title === '📖 AI 查词典'),
+      'editor-menu must include 📖 AI 查词典 when text is selected'
+    );
+
+    const menuNoSel = new FakeMenu();
+    editorMenuHandler(menuNoSel, { getSelection: () => '   ' }, {});
+    assert.ok(
+      !menuNoSel.items.some((it) => it.title === '📖 AI 查词典'),
+      'editor-menu should not include 📖 AI 查词典 when no text is selected'
+    );
+
+    // 3. Reading View contextmenu includes "📖 AI 查词典" when hasSel is true
+    const previewContainer = { contains: () => true };
+    activeView = new FakeMarkdownView({
+      mode: 'preview',
+      previewMode: { containerEl: previewContainer }
+    });
+    const fakeRange = {
+      commonAncestorContainer: { nodeType: 3, parentElement: previewContainer },
+      cloneRange() {
+        return { ...this };
+      },
+      getClientRects: () => [{ left: 10, top: 20, right: 50, bottom: 40, width: 40, height: 20 }],
+      getBoundingClientRect: () => ({ left: 10, top: 20, right: 50, bottom: 40, width: 40, height: 20 })
+    };
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => 'ephemeral',
+        getRangeAt: () => fakeRange
+      })
+    };
+
+    FakeMenu.instances.length = 0;
+    const ctxListener = plugin._domEvents.find((e) => e.event === 'contextmenu');
+    assert.ok(ctxListener, 'contextmenu listener must be registered');
+    ctxListener.cb({
+      target: { nodeType: 1, closest: () => null },
+      preventDefault: () => {},
+      stopPropagation: () => {}
+    });
+    assert.equal(FakeMenu.instances.length, 1);
+    assert.ok(
+      FakeMenu.instances[0].items.some((it) => it.title === '📖 AI 查词典'),
+      'Reading View contextmenu must include 📖 AI 查词典 when text is selected'
+    );
+
+    // 4. R-14c: Escape precedence — closing dictionary card on keydown must NOT stop active reading on keyup
+    let dictOpen = true;
+    let stopCalled = 0;
+    plugin.controller.isDictionaryOpen = () => dictOpen;
+    plugin.controller.isRunning = () => true;
+    plugin.controller.stop = () => {
+      stopCalled += 1;
+    };
+
+    const keydownListener = plugin._domEvents.find((e) => e.event === 'keydown');
+    const keyupListener = plugin._domEvents.find((e) => e.event === 'keyup');
+    assert.ok(keyupListener, 'keyup listener must be registered');
+
+    // Simulate user pressing Escape while dictionary is open:
+    // keydown fires -> ChromeReaderUI closes dictionary (dictOpen becomes false) -> keyup fires
+    if (keydownListener) {
+      keydownListener.cb({ key: 'Escape' });
+    }
+    dictOpen = false;
+    keyupListener.cb({ key: 'Escape' });
+    assert.equal(
+      stopCalled,
+      0,
+      'Escape closing dictionary on keydown must NOT call controller.stop() on keyup'
+    );
+
+    // Pressing Escape a second time (dictionary now closed) MUST stop active reading
+    if (keydownListener) {
+      keydownListener.cb({ key: 'Escape' });
+    }
+    keyupListener.cb({ key: 'Escape' });
+    assert.equal(stopCalled, 1, 'Subsequent Escape when dictionary is closed must stop active reading');
+
+    plugin.onunload();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+});
+
+test('P2-2 & P2-3: controller delegates context extraction and dictionary voice/rate/maxTokens to ChromeReaderDefaults', async () => {
+  const fs = require('node:fs');
+  const controllerSrc = fs.readFileSync(path.resolve(__dirname, '../src/controller.ts'), 'utf8');
+
+  // P2-2: No local duplicate implementations of extractCenteredSentence / extractPreviewContextSentence
+  assert.ok(
+    !/function\s+extractCenteredSentence\s*\(/.test(controllerSrc),
+    'controller.ts must not duplicate extractCenteredSentence locally'
+  );
+  assert.ok(
+    !/function\s+extractPreviewContextSentence\s*\(/.test(controllerSrc),
+    'controller.ts must not duplicate extractPreviewContextSentence locally'
+  );
+  assert.ok(
+    controllerSrc.includes('ChromeReaderDefaults.extractCenteredSentence('),
+    'controller.ts must reuse ChromeReaderDefaults.extractCenteredSentence'
+  );
+  assert.ok(
+    controllerSrc.includes('ChromeReaderDefaults.extractDomRangeContextSentence('),
+    'controller.ts must reuse ChromeReaderDefaults.extractDomRangeContextSentence'
+  );
+
+  // P2-3: Reuse shared dictionary voice/rate/maxTokens resolvers
+  assert.ok(
+    controllerSrc.includes('ChromeReaderDefaults.resolveDictionaryVoice('),
+    'controller.ts must reuse ChromeReaderDefaults.resolveDictionaryVoice'
+  );
+  assert.ok(
+    controllerSrc.includes('ChromeReaderDefaults.resolveDictionaryRate('),
+    'controller.ts must reuse ChromeReaderDefaults.resolveDictionaryRate'
+  );
+  assert.ok(
+    controllerSrc.includes('ChromeReaderDefaults.resolveDictionaryMaxTokens('),
+    'controller.ts must reuse ChromeReaderDefaults.resolveDictionaryMaxTokens'
+  );
+
+  // Runtime behavior verification for P2-3 resolvers
+  const origFetch = globalThis.fetch;
+  const capturedBodies = [];
+  globalThis.fetch = async (_url, opts) => {
+    capturedBodies.push(JSON.parse(opts.body));
+    return createSseFetchMock([
+      JSON.stringify({
+        word: 'ephemeral',
+        meanings: [{ pos: 'adj.', zh: '短暂的' }]
+      })
+    ])();
+  };
+
+  try {
+    // 1. resolveDictionaryVoice trims English voice & falls back for Chinese voice
+    const hTrimmedEn = createControllerHarness({
+      settings: {
+        ttsEngine: 'edge-direct',
+        edgeVoiceName: '  en-GB-SoniaNeural  ',
+        rate: 1.5,
+        llmApiKey: 'sk-test',
+        llmMaxTokens: 4096
+      }
+    });
+    hTrimmedEn.controller.speakDictionaryText('ephemeral', 'word');
+    assert.equal(hTrimmedEn.calls.edgeSpeak[0].opts.voice, 'en-GB-SoniaNeural');
+    assert.equal(hTrimmedEn.calls.edgeSpeak[0].opts.rate, 1.0);
+
+    hTrimmedEn.controller.speakDictionaryText('It was ephemeral.', 'ex-0');
+    assert.equal(hTrimmedEn.calls.edgeSpeak[1].opts.rate, 1.15);
+
+    await hTrimmedEn.controller.startDictionaryLookup('ephemeral');
+    assert.equal(capturedBodies[0].max_tokens, 2048);
+
+    // 2. Non-English voice falls back to default English voice; low rate clamps to 0.85; low maxTokens clamps to 1024
+    const hZh = createControllerHarness({
+      settings: {
+        ttsEngine: 'edge-direct',
+        edgeVoiceName: 'zh-CN-XiaoxiaoNeural',
+        rate: 0.5,
+        llmApiKey: 'sk-test',
+        llmMaxTokens: 256
+      }
+    });
+    hZh.controller.speakDictionaryText('ephemeral', 'ex-0');
+    assert.equal(hZh.calls.edgeSpeak[0].opts.voice, 'en-US-JennyNeural');
+    assert.equal(hZh.calls.edgeSpeak[0].opts.rate, 0.85);
+
+    await hZh.controller.startDictionaryLookup('ephemeral');
+    assert.equal(capturedBodies[1].max_tokens, 1024);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('P3-2: speakDictionaryText falls back to systemPlayer.speak at most once when Edge both calls onError and rejects', async () => {
+  const origDebug = console.debug;
+  console.debug = () => {};
+
+  try {
+    // Case 1: edgePlayer.speak fires callbacks.onError synchronously AND returns a rejected Promise
+    const h1 = createControllerHarness({
+      settings: { ttsEngine: 'edge-direct', edgeVoiceName: 'en-US-JennyNeural' }
+    });
+    h1.deps.edgePlayer.speak = (text, opts, cbs) => {
+      h1.calls.edgeSpeak.push({ text, opts, cbs });
+      cbs.onError(new Error('Edge WS error'));
+      return Promise.reject(new Error('Edge WS error'));
+    };
+
+    h1.controller.speakDictionaryText('ephemeral', 'word');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      h1.calls.systemSpeak.length,
+      1,
+      'systemPlayer.speak must be called only once when Edge fires onError and rejects'
+    );
+
+    // Case 2: edgePlayer.speak returns a rejected Promise AND later fires callbacks.onError asynchronously
+    const h2 = createControllerHarness({
+      settings: { ttsEngine: 'edge-direct', edgeVoiceName: 'en-US-JennyNeural' }
+    });
+    h2.deps.edgePlayer.speak = (text, opts, cbs) => {
+      h2.calls.edgeSpeak.push({ text, opts, cbs });
+      setTimeout(() => cbs.onError(new Error('Late Edge onError')), 5);
+      return Promise.reject(new Error('Immediate Edge reject'));
+    };
+
+    h2.controller.speakDictionaryText('resilient', 'word');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(
+      h2.calls.systemSpeak.length,
+      1,
+      'systemPlayer.speak must be called only once when Edge rejects first and fires onError later'
+    );
+  } finally {
+    console.debug = origDebug;
+  }
+});
+
+test('P3-4: dictParseTimer is an instance field cleared synchronously by cancelDictionaryLookup()', async () => {
+  const origFetch = globalThis.fetch;
+  const origClearTimeout = globalThis.clearTimeout;
+  const clearedTimers = [];
+  globalThis.clearTimeout = (id) => {
+    clearedTimers.push(id);
+    return origClearTimeout(id);
+  };
+
+  let releaseSecondRead = null;
+  const encoder = new TextEncoder();
+  const sseChunks = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: '{"word":"ephemeral",' } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: '"phonetic":"/ɪˈfem.ər.əl/",' } }] })}\n\n`
+  ];
+
+  globalThis.fetch = async (_url, opts) => {
+    let idx = 0;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (idx < sseChunks.length) {
+                return { value: encoder.encode(sseChunks[idx++]), done: false };
+              }
+              return await new Promise((resolve, reject) => {
+                releaseSecondRead = () => resolve({ value: undefined, done: true });
+                opts.signal.addEventListener('abort', () => {
+                  const err = new Error('Aborted');
+                  err.name = 'AbortError';
+                  reject(err);
+                });
+              });
+            }
+          };
+        }
+      }
+    };
+  };
+
+  try {
+    const cm = createMockCm6View('The ephemeral mist faded.', 4, 13);
+    const view = new FakeMarkdownView({ mode: 'source', cm });
+    const { controller } = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: 'sk-test' }
+    });
+
+    const lookupPromise = controller.startDictionaryLookup();
+    // Wait a tick for the two immediate chunks to be read:
+    // chunk 1 flushes immediately, chunk 2 arrives within <50ms and schedules dictParseTimer
+    await new Promise((r) => setTimeout(r, 10));
+
+    const scheduledTimer = controller.dictParseTimer;
+    assert.ok(
+      scheduledTimer !== null && scheduledTimer !== undefined,
+      'dictParseTimer must be exposed as an instance field holding the active throttle timer'
+    );
+
+    // Cancel synchronously -> dictParseTimer must be cleared synchronously inside cancelDictionaryLookup()
+    const clearedBefore = clearedTimers.length;
+    controller.cancelDictionaryLookup();
+    assert.equal(
+      controller.dictParseTimer,
+      null,
+      'cancelDictionaryLookup() must clear this.dictParseTimer synchronously'
+    );
+    assert.ok(
+      clearedTimers.length > clearedBefore && clearedTimers.includes(scheduledTimer),
+      'cancelDictionaryLookup() must call clearTimeout(this.dictParseTimer) synchronously'
+    );
+
+    if (releaseSecondRead) releaseSecondRead();
+    await lookupPromise;
+  } finally {
+    if (releaseSecondRead) releaseSecondRead();
+    globalThis.clearTimeout = origClearTimeout;
     globalThis.fetch = origFetch;
   }
 });

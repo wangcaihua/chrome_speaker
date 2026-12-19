@@ -536,6 +536,14 @@
             ) {
               sawCspViolation = true;
               cleanupCspListener();
+              // Fast-path: immediately switch to background proxy and abort direct retries/clock-sync
+              if (!receivedAudio && !switchedToProxy && switchToProxy('CSP_BLOCKED')) {
+                try {
+                  reqController.abort();
+                } catch {
+                  // Ignore
+                }
+              }
             }
           };
           const cleanupCspListener = () => {
@@ -707,39 +715,101 @@
             priority,
             signal: controller.signal
           })
-        : directClient
-            .synthesize({
-              text,
-              voice: options.voice,
-              rate: options.rate,
-              pitch: options.pitch,
-              includeBase64: false,
-              signal: controller.signal
-            })
-            .then((resp) => ({
-              audioBytes: resp.audioBytes,
-              audioBase64: resp.audioBase64,
-              boundaries: resp.boundaries || []
-            }))
-            .catch((err) => {
-              if (
-                err &&
-                err.code === 'CSP_BLOCKED' &&
-                !controller.signal.aborted &&
-                this._canUseBackgroundProxy()
-              ) {
-                this.useBackgroundProxy = true;
-                return this._synthesizeViaBackgroundProxy({
-                  text,
-                  voice: options.voice,
-                  rate: options.rate,
-                  pitch: options.pitch,
-                  priority,
-                  signal: controller.signal
-                });
+        : (() => {
+            const directController = new AbortController();
+            const onOuterAbort = () => directController.abort();
+            controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+
+            let sawCspViolation = false;
+            const cspTargets = [];
+            const cleanupCsp = () => {
+              while (cspTargets.length > 0) {
+                const target = cspTargets.pop();
+                try {
+                  target.removeEventListener('securitypolicyviolation', onCspViolation);
+                } catch {
+                  // Ignore
+                }
               }
-              throw err;
-            });
+            };
+            const onCspViolation = (ev) => {
+              if (!ev) return;
+              const directive = String(
+                ev.violatedDirective || ev.effectiveDirective || ''
+              ).toLowerCase();
+              const blocked = String(ev.blockedURI || '').toLowerCase();
+              if (
+                directive.includes('connect-src') &&
+                (blocked.includes('speech.platform.bing.com') || blocked.includes('bing.com'))
+              ) {
+                sawCspViolation = true;
+                cleanupCsp();
+                if (!controller.signal.aborted && this._canUseBackgroundProxy()) {
+                  try {
+                    directController.abort();
+                  } catch {
+                    // Ignore
+                  }
+                }
+              }
+            };
+            const attachCsp = (target) => {
+              if (
+                target &&
+                typeof target.addEventListener === 'function' &&
+                typeof target.removeEventListener === 'function' &&
+                !cspTargets.includes(target)
+              ) {
+                target.addEventListener('securitypolicyviolation', onCspViolation);
+                cspTargets.push(target);
+              }
+            };
+            if (typeof document !== 'undefined') attachCsp(document);
+            if (typeof window !== 'undefined') attachCsp(window);
+
+            return directClient
+              .synthesize({
+                text,
+                voice: options.voice,
+                rate: options.rate,
+                pitch: options.pitch,
+                includeBase64: false,
+                signal: directController.signal
+              })
+              .then((resp) => {
+                cleanupCsp();
+                controller.signal.removeEventListener('abort', onOuterAbort);
+                return {
+                  audioBytes: resp.audioBytes,
+                  audioBase64: resp.audioBase64,
+                  boundaries: resp.boundaries || []
+                };
+              })
+              .catch((err) => {
+                cleanupCsp();
+                controller.signal.removeEventListener('abort', onOuterAbort);
+                const code = err && err.code;
+                const canFallback =
+                  !controller.signal.aborted &&
+                  this._canUseBackgroundProxy() &&
+                  (sawCspViolation ||
+                    code === 'CSP_BLOCKED' ||
+                    code === 'WS_CONNECT_ERROR' ||
+                    code === 'WS_CLOSED');
+                if (canFallback) {
+                  this.useBackgroundProxy = true;
+                  return this._synthesizeViaBackgroundProxy({
+                    text,
+                    voice: options.voice,
+                    rate: options.rate,
+                    pitch: options.pitch,
+                    priority,
+                    signal: controller.signal
+                  });
+                }
+                throw err;
+              });
+          })();
 
       const promise = rawPromise.catch((err) => {
         const out = {
@@ -1037,6 +1107,8 @@
       const { onWord, onEnd, onError } = callbacks;
       const boundaries = [];
       const fallbackChunks = [];
+      let fallbackChunksComplete = true;
+      let mergedFallbackBytes = null;
 
       let mseFailed = !this.mseSupported || this.useBackgroundProxy;
       let fallbackTriggered = false;
@@ -1071,10 +1143,14 @@
         appendQueue.length = 0;
 
         if (streamDone) {
-          if (fallbackChunks.length > 0) {
+          const decodedBytes =
+            mergedFallbackBytes || (fallbackChunks.length > 0 ? concatUint8Arrays(fallbackChunks) : null);
+          fallbackChunks.length = 0;
+          mergedFallbackBytes = null;
+          if (decodedBytes) {
             this._playDecodedBytes(
               token,
-              concatUint8Arrays(fallbackChunks),
+              decodedBytes,
               boundaries,
               options.volume,
               onWord,
@@ -1162,6 +1238,8 @@
                       playConfirmed = true;
                       this.mseTransientFailures = 0;
                       fallbackChunks.length = 0;
+                      fallbackChunksComplete = false;
+                      mergedFallbackBytes = null;
                       this._startBoundarySync(
                         token,
                         boundaries,
@@ -1273,18 +1351,30 @@
           }
           if (this.currentPort === port) this.currentPort = null;
 
+          const mergedBytes = fallbackChunks.length > 0 ? concatUint8Arrays(fallbackChunks) : null;
+          fallbackChunks.length = 0;
+          mergedFallbackBytes = mergedBytes;
+
+          if (mergedBytes && fallbackChunksComplete) {
+            this._setProxyAudioCache(this._cacheKey(text, options), {
+              audioBytes: mergedBytes,
+              boundaries: boundaries.slice()
+            });
+          }
+
           if (
             !mseFailed &&
             (!sourceBuffer || (!playStarted && !sourceBuffer.updating && appendQueue.length === 0)) &&
-            fallbackChunks.length > 0
+            mergedBytes
           ) {
             triggerFallback('Stream completed before MSE playback started', { disableMse: false });
           } else if (!mseFailed) {
             flushQueue();
-          } else if (fallbackChunks.length > 0) {
+          } else if (mergedBytes) {
+            mergedFallbackBytes = null;
             this._playDecodedBytes(
               token,
-              concatUint8Arrays(fallbackChunks),
+              mergedBytes,
               boundaries,
               options.volume,
               onWord,

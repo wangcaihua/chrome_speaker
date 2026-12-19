@@ -1,4 +1,8 @@
 (function (globalScope) {
+  const textMetrics =
+    globalScope.ChromeReaderTextMetrics ||
+    (typeof require === 'function' ? require('./text-metrics.js') : null);
+
   const DEFAULT_SETTINGS = {
     ttsEngine: 'edge-direct',
     edgeVoiceName: 'zh-CN-XiaoxiaoNeural',
@@ -99,6 +103,8 @@
     TRANSLATE_TEXT: 'CR_TRANSLATE_TEXT',
     START_TRANSLATE_SELECTION: 'CR_START_TRANSLATE_SELECTION',
     START_TRANSLATE_PAGE: 'CR_START_TRANSLATE_PAGE',
+    LOOKUP_DICTIONARY: 'CR_LOOKUP_DICTIONARY',
+    START_DICTIONARY_SELECTION: 'CR_START_DICTIONARY_SELECTION',
     UPDATE_SELECTION_STATE: 'CR_UPDATE_SELECTION_STATE',
     CANCEL_LLM: 'CR_CANCEL_LLM',
     TEST_LLM_CONNECTION: 'CR_TEST_LLM_CONNECTION',
@@ -157,6 +163,304 @@
       .trim();
   }
 
+  const DEFAULT_DICTIONARY_ENGLISH_VOICE = 'en-US-JennyNeural';
+
+  function resolveDictionaryVoice(edgeVoiceName) {
+    const name = typeof edgeVoiceName === 'string' ? edgeVoiceName.trim() : '';
+    if (/^en-/i.test(name)) return name;
+    return DEFAULT_DICTIONARY_ENGLISH_VOICE;
+  }
+
+  function resolveDictionaryRate(key, settingsRate) {
+    if (key === 'word') return 1.0;
+    return Math.min(1.15, Math.max(0.85, Number(settingsRate) || 1.0));
+  }
+
+  function resolveDictionaryMaxTokens(configuredMaxTokens, defaultTokens = 1024) {
+    return Math.max(defaultTokens, Math.min(2048, Number(configuredMaxTokens) || defaultTokens));
+  }
+
+  const analyzeTextMetrics =
+    textMetrics && typeof textMetrics.analyzeTextMetrics === 'function'
+      ? textMetrics.analyzeTextMetrics
+      : () => ({
+          nonWsCount: 0,
+          hanCount: 0,
+          kanaCount: 0,
+          hangulCount: 0,
+          thaiCount: 0,
+          latinLetterCount: 0,
+          foreignLetterCount: 0,
+          foreignWordCount: 0,
+          numberTokenCount: 0,
+          unitLength: 0,
+          isJapaneseOrKorean: false,
+          isForeign: false,
+          langHint: 'en-US',
+          hasMixedHan: false,
+          hasAtOrScheme: false
+        });
+  const countTextUnits =
+    textMetrics && typeof textMetrics.countTextUnits === 'function'
+      ? textMetrics.countTextUnits
+      : (text, opts) => analyzeTextMetrics(text, opts).unitLength;
+  const isForeignText =
+    textMetrics && typeof textMetrics.isForeignText === 'function'
+      ? textMetrics.isForeignText
+      : (text, opts) => analyzeTextMetrics(text, opts).isForeign;
+  const detectLanguageHint =
+    textMetrics && typeof textMetrics.detectLanguageHint === 'function'
+      ? textMetrics.detectLanguageHint
+      : (text, opts) => analyzeTextMetrics(text, opts).langHint;
+  const getSelectionActionVisibility =
+    textMetrics && typeof textMetrics.getSelectionActionVisibility === 'function'
+      ? textMetrics.getSelectionActionVisibility
+      : () => ({
+          isForeign: false,
+          unitLength: 0,
+          showRead: false,
+          showDictionary: false,
+          showTranslate: false,
+          showSummary: false
+        });
+  const isEnglishDictionaryCandidate =
+    textMetrics && typeof textMetrics.isEnglishDictionaryCandidate === 'function'
+      ? textMetrics.isEnglishDictionaryCandidate
+      : (text) => getSelectionActionVisibility(text).showDictionary;
+  const extractCenteredSentence =
+    textMetrics && typeof textMetrics.extractCenteredSentence === 'function'
+      ? textMetrics.extractCenteredSentence
+      : () => '';
+  const extractDomRangeContextSentence =
+    textMetrics && typeof textMetrics.extractDomRangeContextSentence === 'function'
+      ? textMetrics.extractDomRangeContextSentence
+      : () => '';
+
+  function repairPartialJson(rawText) {
+    let text = String(rawText || '').trim();
+    if (!text) return { jsonText: '', isComplete: false };
+
+    // Strip <think>...</think> blocks emitted by reasoning models
+    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const unclosedThinkIdx = text.search(/<think>/i);
+    if (unclosedThinkIdx >= 0) {
+      // Still inside an unclosed <think> block; ignore content after it
+      text = text.slice(0, unclosedThinkIdx).trim();
+    }
+    if (!text) return { jsonText: '', isComplete: false };
+
+    // Strip optional markdown code fences
+    text = text.replace(/```(?:json)?/gi, '').trim();
+    const startIdx = text.indexOf('{');
+    if (startIdx < 0) return { jsonText: '', isComplete: false };
+    text = text.slice(startIdx);
+
+    // Single-pass scan: escape raw control chars inside strings & stop at matching root '}'
+    let normalized = '';
+    let inString = false;
+    let escaped = false;
+    let depth = 0;
+    let rootClosed = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          normalized += ch;
+          escaped = false;
+        } else if (ch === '\\') {
+          normalized += ch;
+          escaped = true;
+        } else if (ch === '"') {
+          normalized += ch;
+          inString = false;
+        } else if (ch === '\n') {
+          normalized += '\\n';
+        } else if (ch === '\r') {
+          normalized += '\\r';
+        } else if (ch === '\t') {
+          normalized += '\\t';
+        } else {
+          normalized += ch;
+        }
+      } else {
+        if (ch === '"') {
+          inString = true;
+          normalized += ch;
+        } else if (ch === '{') {
+          depth += 1;
+          normalized += ch;
+        } else if (ch === '}') {
+          depth -= 1;
+          normalized += ch;
+          if (depth === 0) {
+            rootClosed = true;
+            break;
+          }
+        } else {
+          normalized += ch;
+        }
+      }
+    }
+
+    // Remove illegal trailing commas before } or ] (common LLM JSON quirk)
+    const stripInnerTrailingCommas = (s) => {
+      let out = '';
+      let str = false;
+      let esc = false;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (str) {
+          out += ch;
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') str = false;
+        } else if (ch === '"') {
+          str = true;
+          out += ch;
+        } else if (ch === ',') {
+          let j = i + 1;
+          while (j < s.length && /\s/.test(s[j])) j++;
+          if (j < s.length && (s[j] === '}' || s[j] === ']')) {
+            continue;
+          }
+          out += ch;
+        } else {
+          out += ch;
+        }
+      }
+      return out;
+    };
+
+    if (rootClosed) {
+      const cleanedComplete = stripInnerTrailingCommas(normalized);
+      try {
+        JSON.parse(cleanedComplete);
+        return { jsonText: cleanedComplete, isComplete: true };
+      } catch {
+        // Fall through to best-effort repair
+      }
+    }
+
+    let repaired = normalized;
+    if (inString) {
+      if (escaped) {
+        repaired = repaired.slice(0, -1);
+      }
+      // Trim incomplete trailing \uXXXX escape before closing string
+      repaired = repaired.replace(/\\u[0-9a-fA-F]{0,3}$/, '');
+      repaired += '"';
+    }
+
+    const getOpenStack = (s) => {
+      const stack = [];
+      let str = false;
+      let esc = false;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (str) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') str = false;
+        } else if (ch === '"') {
+          str = true;
+        } else if (ch === '{' || ch === '[') {
+          stack.push(ch);
+        } else if (ch === '}' || ch === ']') {
+          if (stack.length > 0) stack.pop();
+        }
+      }
+      return stack;
+    };
+
+    // Clean up trailing incomplete object property / dangling colon / trailing comma
+    let prev = '';
+    while (repaired !== prev) {
+      prev = repaired;
+      repaired = repaired.replace(/,\s*$/, '');
+      const openStack = getOpenStack(repaired);
+      const innermost = openStack.length > 0 ? openStack[openStack.length - 1] : '';
+      if (innermost === '{') {
+        repaired = repaired.replace(/([,{]\s*)"(?:\\.|[^"\\])*"\s*$/, '$1');
+        repaired = repaired.replace(/([,{]\s*)"(?:\\.|[^"\\])*"\s*:\s*$/, '$1');
+      }
+      repaired = repaired.replace(/,\s*$/, '');
+    }
+
+    repaired = stripInnerTrailingCommas(repaired);
+
+    // Recompute stack after cleanup and close all open containers
+    const closeStack = getOpenStack(repaired).map((c) => (c === '{' ? '}' : ']'));
+
+    if (closeStack.length > 0) {
+      repaired += closeStack.reverse().join('');
+    }
+    return { jsonText: repaired, isComplete: false };
+  }
+
+  function parsePartialDictionaryJson(rawText, { isFinal = false } = {}) {
+    const { jsonText, isComplete } = repairPartialJson(rawText);
+    if (!jsonText) return null;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+    const word = typeof parsed.word === 'string' ? parsed.word.trim() : '';
+    const isSingleWord = !word || !/\s/.test(word);
+    const phoneticRaw =
+      isSingleWord && parsed.phonetic && typeof parsed.phonetic === 'object'
+        ? parsed.phonetic
+        : {};
+    const meaningsRaw = Array.isArray(parsed.meanings) ? parsed.meanings : [];
+    const tipsRaw = Array.isArray(parsed.tips) ? parsed.tips : [];
+    const examplesRaw = Array.isArray(parsed.examples) ? parsed.examples : [];
+
+    const meanings = meaningsRaw
+      .filter((item) => item && typeof item === 'object')
+      .map((item) => ({
+        pos: typeof item.pos === 'string' ? item.pos.trim() : '',
+        zh: typeof item.zh === 'string' ? item.zh.trim() : ''
+      }))
+      .filter((item) => item.pos || item.zh);
+
+    const tips = tipsRaw
+      .filter((t) => typeof t === 'string')
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    const examples = examplesRaw
+      .filter((item) => item && typeof item === 'object')
+      .map((item, idx) => {
+        const en = typeof item.en === 'string' ? item.en.trim() : '';
+        const zh = typeof item.zh === 'string' ? item.zh.trim() : '';
+        const hasZhKey = Object.prototype.hasOwnProperty.call(item, 'zh');
+        const enComplete = Boolean(
+          en && (isFinal || isComplete || hasZhKey || idx < examplesRaw.length - 1)
+        );
+        return { en, zh, enComplete };
+      })
+      .filter((item) => item.en || item.zh);
+
+    return {
+      word,
+      phonetic: {
+        us: typeof phoneticRaw.us === 'string' ? phoneticRaw.us.trim() : '',
+        uk: typeof phoneticRaw.uk === 'string' ? phoneticRaw.uk.trim() : ''
+      },
+      lemma: typeof parsed.lemma === 'string' ? parsed.lemma.trim() : '',
+      context_meaning:
+        typeof parsed.context_meaning === 'string' ? parsed.context_meaning.trim() : '',
+      meanings,
+      tips,
+      examples,
+      isComplete: Boolean(isFinal || isComplete)
+    };
+  }
+
   const exportsObj = {
     DEFAULT_SETTINGS,
     EDGE_DEFAULT_VOICES,
@@ -166,10 +470,23 @@
     LLM_MAX_TOKENS_LIMIT,
     LLM_PROVIDER_PRESETS,
     LOCAL_STORAGE_KEYS,
+    DEFAULT_DICTIONARY_ENGLISH_VOICE,
+    resolveDictionaryVoice,
+    resolveDictionaryRate,
+    resolveDictionaryMaxTokens,
     normalizeEngine,
     isEdgeEngine,
     sanitizeTextForTts,
-    normalizeSelectedText
+    normalizeSelectedText,
+    analyzeTextMetrics,
+    countTextUnits,
+    isForeignText,
+    detectLanguageHint,
+    getSelectionActionVisibility,
+    isEnglishDictionaryCandidate,
+    extractCenteredSentence,
+    extractDomRangeContextSentence,
+    parsePartialDictionaryJson
   };
 
   if (typeof module !== 'undefined' && module.exports) {

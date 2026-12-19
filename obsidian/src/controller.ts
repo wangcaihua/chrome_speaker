@@ -63,7 +63,6 @@ interface SummaryArchive {
 }
 
 const EDGE_BACKOFF_MS = [30_000, 120_000, 600_000];
-const SUMMARY_MIN_CHARS = 20;
 const PREVIEW_TIMEOUT_MS = 15_000;
 const STREAM_FLUSH_THROTTLE_MS = 50;
 
@@ -75,14 +74,6 @@ function hasBalancedMarkdown(text: string): boolean {
   const boldUnderCount = (text.match(/__/g) || []).length;
   if (boldUnderCount % 2 !== 0) return false;
   return true;
-}
-
-function looksLikeForeignText(text: string): boolean {
-  const cleaned = String(text || '').replace(/\s+/g, '');
-  if (cleaned.length < 12) return false;
-  const cjkCount = (cleaned.match(/[\u4e00-\u9fff]/g) || []).length;
-  const latinOrKana = (cleaned.match(/[A-Za-z\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
-  return latinOrKana >= 12 && cjkCount / cleaned.length < 0.25;
 }
 
 function getCm6View(mdView: MarkdownView): EditorView | null {
@@ -149,9 +140,18 @@ export class ObsidianReaderController {
   private pendingDomRange: Range | null = null;
   private pendingViewMode: 'cm6' | 'preview' = 'cm6';
   private pendingFilePath: string | null = null;
+  private pendingAnchorRect: { left: number; top: number; right: number; bottom: number } | null =
+    null;
 
   private hasSyncedVoices = false;
   private unsubscribeVoicesChanged: (() => void) | null = null;
+
+  // Dictionary lookup state
+  private dictRequestSeq = 0;
+  private dictSpeakSeq = 0;
+  private dictAbortController: AbortController | null = null;
+  private dictParseTimer: ReturnType<typeof setTimeout> | null = null;
+  private isDictAudioActive = false;
 
   constructor(opts: {
     app: App;
@@ -199,6 +199,11 @@ export class ObsidianReaderController {
       deps.ui ||
       new ChromeReaderUI({
         onReadSelection: () => this.startReadFromSelection(),
+        onDictionarySelection: () => void this.startDictionaryLookup(),
+        onDictionarySpeakWord: (word: string) => this.speakDictionaryText(word, 'word'),
+        onDictionarySpeakExample: (sentence: string, key: string) =>
+          this.speakDictionaryText(sentence, key),
+        onDictionaryClose: () => this.cancelDictionaryLookup(),
         onSummarizeSelection: () => this.startLlmTask('summary', true),
         onTranslateSelection: () => this.startLlmTask('translate', true),
         onPrev: () => this.prevSentence(),
@@ -390,9 +395,18 @@ export class ObsidianReaderController {
       const coords = cmView.coordsAtPos(mainSel.to) || cmView.coordsAtPos(mainSel.from);
       const topCoords = cmView.coordsAtPos(mainSel.from);
       if (!coords) return;
+      this.pendingAnchorRect = {
+        left: topCoords ? topCoords.left : coords.left,
+        top: topCoords ? topCoords.top : coords.top,
+        right: coords.right,
+        bottom: coords.bottom
+      };
+      const vis = ChromeReaderDefaults.getSelectionActionVisibility(normalized);
       this.ui.showSelectionButton(coords.right + 6, coords.bottom + 8, {
-        showSummary: normalized.length >= SUMMARY_MIN_CHARS,
-        showTranslate: looksLikeForeignText(normalized),
+        showRead: vis.showRead,
+        showDictionary: vis.showDictionary,
+        showSummary: vis.showSummary,
+        showTranslate: vis.showTranslate,
         anchorTop: topCoords ? topCoords.top : coords.top
       });
     } else {
@@ -418,9 +432,18 @@ export class ObsidianReaderController {
         typeof range.cloneRange === 'function' ? range.cloneRange() : range;
       this.pendingViewMode = 'preview';
       this.pendingFilePath = filePath;
+      this.pendingAnchorRect = {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom
+      };
+      const vis = ChromeReaderDefaults.getSelectionActionVisibility(normalized);
       this.ui.showSelectionButton(rect.right + 6, rect.bottom + 8, {
-        showSummary: normalized.length >= SUMMARY_MIN_CHARS,
-        showTranslate: looksLikeForeignText(normalized),
+        showRead: vis.showRead,
+        showDictionary: vis.showDictionary,
+        showSummary: vis.showSummary,
+        showTranslate: vis.showTranslate,
         anchorTop: rect.top
       });
     }
@@ -431,6 +454,377 @@ export class ObsidianReaderController {
       this.clearPendingSelection();
     }
     this.ui.hideSelectionButton();
+  }
+
+  private getDictionaryVoice(): string {
+    return ChromeReaderDefaults.resolveDictionaryVoice(this.settings.edgeVoiceName);
+  }
+
+  private getSystemDictionaryVoice(): string {
+    const voices =
+      typeof this.systemPlayer?.getVoices === 'function' ? this.systemPlayer.getVoices() : [];
+    if (this.settings.voiceName) {
+      const current = voices.find((v) => v.voiceName === this.settings.voiceName);
+      if (current && /^en\b/i.test(current.lang || '')) {
+        return current.voiceName;
+      }
+    }
+    const enVoice = voices.find((v) => /^en(-|_|$)/i.test(v.lang || ''));
+    return enVoice ? enVoice.voiceName : this.settings.voiceName || '';
+  }
+
+  private prefetchDictionaryWord(word: string): void {
+    if (!this.isUsingEdge()) return;
+    const cleanWord = ChromeReaderDefaults.normalizeSelectedText(word);
+    if (!cleanWord || typeof this.edgePlayer?.prefetch !== 'function') return;
+    try {
+      this.edgePlayer.prefetch(cleanWord, {
+        voice: this.getDictionaryVoice(),
+        rate: 1.0,
+        pitch: this.settings.pitch || 1.0,
+        volume: this.settings.volume ?? 1.0
+      });
+    } catch {
+      // ignore prefetch failure
+    }
+  }
+
+  public isDictionaryOpen(): boolean {
+    return Boolean(this.ui?.isDictionaryOpen?.());
+  }
+
+  public speakDictionaryText(text: string, key = 'word'): void {
+    const cleanText = ChromeReaderDefaults.normalizeSelectedText(text);
+    if (!cleanText) return;
+    if (this.isPlaying && !this.isPaused) {
+      this.togglePause();
+    }
+    const mySeq = ++this.dictSpeakSeq;
+    this.isDictAudioActive = true;
+    this.ui?.setDictionarySpeakingKey?.(key);
+    const dictRate = ChromeReaderDefaults.resolveDictionaryRate(key, this.settings.rate);
+
+    const clearSpeakingState = () => {
+      if (mySeq !== this.dictSpeakSeq) return;
+      this.isDictAudioActive = false;
+      this.ui?.setDictionarySpeakingKey?.('');
+    };
+
+    const speakWithSystem = () => {
+      if (mySeq !== this.dictSpeakSeq) return;
+      try {
+        this.edgePlayer?.stop?.();
+      } catch {
+        // ignore
+      }
+      try {
+        this.systemPlayer.speak(
+          cleanText,
+          {
+            voiceName: this.getSystemDictionaryVoice(),
+            rate: dictRate,
+            pitch: this.settings.pitch || 1.0,
+            volume: this.settings.volume ?? 1.0
+          },
+          {
+            onEnd: clearSpeakingState,
+            onError: (sysErr: any) => {
+              if (mySeq !== this.dictSpeakSeq) return;
+              console.debug('[ObsidianReader] Dictionary system TTS failed:', sysErr);
+              clearSpeakingState();
+              this.ui?.showToast?.('发音失败，请检查网络或切换语音引擎');
+            }
+          }
+        );
+      } catch (sysErr) {
+        if (mySeq !== this.dictSpeakSeq) return;
+        console.debug('[ObsidianReader] Dictionary system TTS threw:', sysErr);
+        clearSpeakingState();
+        this.ui?.showToast?.('发音失败，请检查网络或切换语音引擎');
+      }
+    };
+
+    if (!this.isUsingEdge()) {
+      speakWithSystem();
+      return;
+    }
+
+    let fellBackToSystem = false;
+    this.edgePlayer?.unlock?.(this.settings.volume);
+    Promise.resolve(
+      this.edgePlayer.speak(
+        cleanText,
+        {
+          voice: this.getDictionaryVoice(),
+          rate: dictRate,
+          pitch: this.settings.pitch || 1.0,
+          volume: this.settings.volume ?? 1.0
+        },
+        {
+          onEnd: clearSpeakingState,
+          onError: (err: any) => {
+            if (mySeq !== this.dictSpeakSeq || fellBackToSystem) return;
+            fellBackToSystem = true;
+            console.debug('[ObsidianReader] Dictionary Edge TTS failed, falling back to system:', err);
+            speakWithSystem();
+          }
+        }
+      )
+    ).catch((err) => {
+      if (mySeq !== this.dictSpeakSeq || fellBackToSystem) return;
+      fellBackToSystem = true;
+      console.debug('[ObsidianReader] Dictionary Edge TTS rejected, falling back to system:', err);
+      speakWithSystem();
+    });
+  }
+
+  private clearDictParseTimer(): void {
+    if (this.dictParseTimer) {
+      clearTimeout(this.dictParseTimer);
+      this.dictParseTimer = null;
+    }
+  }
+
+  public cancelDictionaryLookup(): void {
+    this.dictRequestSeq += 1;
+    this.clearDictParseTimer();
+    if (this.dictAbortController) {
+      try {
+        this.dictAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this.dictAbortController = null;
+    }
+    if (this.isDictAudioActive) {
+      this.dictSpeakSeq += 1;
+      this.isDictAudioActive = false;
+      try {
+        this.edgePlayer?.stop?.();
+      } catch {
+        // ignore
+      }
+      try {
+        this.systemPlayer?.stop?.();
+      } catch {
+        // ignore
+      }
+    }
+    this.ui?.setDictionarySpeakingKey?.('');
+  }
+
+  public async startDictionaryLookup(wordOverride = '', contextSentence = ''): Promise<void> {
+    let targetWord = ChromeReaderDefaults.normalizeSelectedText(
+      wordOverride || this.pendingSelectionText || ''
+    );
+    let targetContext = ChromeReaderDefaults.normalizeSelectedText(contextSentence || '');
+    let anchorRect = this.pendingAnchorRect;
+    const savedPendingDomRange = this.pendingDomRange;
+
+    const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (mdView && mdView.getMode() === 'source') {
+      const cmView = getCm6View(mdView);
+      if (cmView) {
+        const rangeFrom = this.pendingSelectionRange?.from ?? cmView.state.selection.main.from;
+        const rangeTo = this.pendingSelectionRange?.to ?? cmView.state.selection.main.to;
+        if (!targetWord && rangeTo > rangeFrom) {
+          targetWord = ChromeReaderDefaults.normalizeSelectedText(
+            cmView.state.sliceDoc(rangeFrom, rangeTo)
+          );
+        }
+        if (!anchorRect && rangeTo > rangeFrom) {
+          const endCoords = cmView.coordsAtPos(rangeTo) || cmView.coordsAtPos(rangeFrom);
+          const startCoords = cmView.coordsAtPos(rangeFrom);
+          if (endCoords) {
+            anchorRect = {
+              left: startCoords ? startCoords.left : endCoords.left,
+              top: startCoords ? startCoords.top : endCoords.top,
+              right: endCoords.right,
+              bottom: endCoords.bottom
+            };
+          }
+        }
+        if (!targetContext && targetWord && rangeTo > rangeFrom && cmView.state.doc?.lineAt) {
+          try {
+            const line = cmView.state.doc.lineAt(rangeFrom);
+            const lineText = line.text || '';
+            const lineFrom = typeof line.from === 'number' ? line.from : 0;
+            targetContext = ChromeReaderDefaults.extractCenteredSentence(
+              lineText,
+              Math.max(0, rangeFrom - lineFrom),
+              Math.max(0, rangeTo - lineFrom),
+              targetWord,
+              280
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } else {
+      let activeRange: Range | null = null;
+      if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+          if (!targetWord) {
+            targetWord = ChromeReaderDefaults.normalizeSelectedText(sel.toString());
+          }
+          activeRange = sel.getRangeAt(sel.rangeCount - 1);
+        }
+      }
+      if (!activeRange && savedPendingDomRange) {
+        activeRange = savedPendingDomRange;
+      }
+      if (activeRange) {
+        if (!anchorRect) {
+          const rects =
+            typeof activeRange.getClientRects === 'function' ? activeRange.getClientRects() : [];
+          const rawRect =
+            rects && rects.length > 0
+              ? rects[rects.length - 1]
+              : typeof activeRange.getBoundingClientRect === 'function'
+                ? activeRange.getBoundingClientRect()
+                : null;
+          if (rawRect && (rawRect.width > 0 || rawRect.height > 0)) {
+            anchorRect = {
+              left: rawRect.left,
+              top: rawRect.top,
+              right: rawRect.right,
+              bottom: rawRect.bottom
+            };
+          }
+        }
+        if (!targetContext && targetWord) {
+          targetContext = ChromeReaderDefaults.extractDomRangeContextSentence(
+            activeRange,
+            targetWord
+          );
+        }
+      }
+    }
+
+    this.clearPendingSelection();
+    if (!targetWord) {
+      this.ui?.showToast?.('请先选中要查询的英文单词或短语');
+      return;
+    }
+
+    const isLocalOllama = isLocalOllamaUrl(this.settings.llmBaseUrl);
+    if (!this.settings.llmApiKey && !isLocalOllama) {
+      const msg = '请先在「设置 → Obsidian Reader」中配置大模型 API Key';
+      this.ui?.hideSelectionButton?.();
+      this.ui?.showToast?.(msg, 3500);
+      new Notice(msg);
+      return;
+    }
+
+    const reqSeq = ++this.dictRequestSeq;
+    this.clearDictParseTimer();
+    if (this.dictAbortController) {
+      try {
+        this.dictAbortController.abort();
+      } catch {
+        // ignore
+      }
+    }
+    const controller = new AbortController();
+    this.dictAbortController = controller;
+
+    this.ui?.hideSelectionButton?.();
+    this.ui?.showDictionaryCard?.({
+      word: targetWord,
+      anchorRect,
+      statusText: '正在查词...'
+    });
+
+    // Silently prefetch word pronunciation in parallel (do NOT auto-play)
+    this.prefetchDictionaryWord(targetWord);
+
+    let rawAccumulated = '';
+    let lastDictParseAt = 0;
+    const flushPartialDict = () => {
+      if (reqSeq !== this.dictRequestSeq) return;
+      const parsed = ChromeReaderDefaults.parsePartialDictionaryJson(rawAccumulated, {
+        isFinal: false
+      });
+      if (parsed) {
+        this.ui?.updateDictionaryCard?.({ data: parsed, isStreaming: true });
+      }
+    };
+
+    try {
+      const maxTokens = ChromeReaderDefaults.resolveDictionaryMaxTokens(
+        this.settings.llmMaxTokens,
+        ChromeReaderLlmClient.DEFAULT_DICTIONARY_MAX_TOKENS || 1024
+      );
+      const res = await ChromeReaderLlmClient.lookupDictionaryStreamWithOpenAI({
+        baseUrl: this.settings.llmBaseUrl,
+        apiKey: this.settings.llmApiKey,
+        model: this.settings.llmModel,
+        text: targetWord,
+        context: targetContext,
+        temperature: 0.2,
+        maxTokens,
+        signal: controller.signal,
+        onThinking: () => {
+          if (reqSeq === this.dictRequestSeq && !rawAccumulated) {
+            this.ui?.updateDictionaryCard?.({
+              data: null,
+              isStreaming: true,
+              statusText: 'AI 思考中...'
+            });
+          }
+        },
+        onDelta: (delta: string) => {
+          if (reqSeq !== this.dictRequestSeq) return;
+          rawAccumulated += delta;
+          const now = Date.now();
+          if (now - lastDictParseAt >= STREAM_FLUSH_THROTTLE_MS) {
+            this.clearDictParseTimer();
+            lastDictParseAt = now;
+            flushPartialDict();
+          } else if (!this.dictParseTimer) {
+            const delay = Math.max(0, STREAM_FLUSH_THROTTLE_MS - (now - lastDictParseAt));
+            this.dictParseTimer = setTimeout(() => {
+              this.dictParseTimer = null;
+              lastDictParseAt = Date.now();
+              flushPartialDict();
+            }, delay);
+          }
+        }
+      });
+      if (reqSeq === this.dictRequestSeq) {
+        this.clearDictParseTimer();
+      }
+      if (reqSeq !== this.dictRequestSeq) return;
+      const finalData =
+        (res && res.dictionary) ||
+        ChromeReaderDefaults.parsePartialDictionaryJson(rawAccumulated, { isFinal: true });
+      if (finalData) {
+        this.ui?.updateDictionaryCard?.({ data: finalData, isStreaming: false });
+      } else {
+        this.ui?.updateDictionaryCard?.({
+          error: '模型未返回有效的词典 JSON 数据',
+          isStreaming: false
+        });
+      }
+    } catch (err: any) {
+      if (reqSeq === this.dictRequestSeq) {
+        this.clearDictParseTimer();
+      }
+      if (reqSeq !== this.dictRequestSeq || (err && err.name === 'AbortError')) return;
+      this.ui?.updateDictionaryCard?.({
+        error: (err && err.message) || '查词失败，请检查模型配置或网络',
+        isStreaming: false
+      });
+    } finally {
+      if (reqSeq === this.dictRequestSeq) {
+        this.clearDictParseTimer();
+      }
+      if (this.dictAbortController === controller) {
+        this.dictAbortController = null;
+      }
+    }
   }
 
   public capturePreviewSelectionSnapshot(
@@ -446,6 +840,23 @@ export class ObsidianReaderController {
       typeof range.cloneRange === 'function' ? range.cloneRange() : range;
     this.pendingViewMode = 'preview';
     this.pendingFilePath = filePath;
+    const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : [];
+    const rawRect =
+      rects && rects.length > 0
+        ? rects[rects.length - 1]
+        : typeof range.getBoundingClientRect === 'function'
+          ? range.getBoundingClientRect()
+          : null;
+    if (rawRect && (rawRect.width > 0 || rawRect.height > 0)) {
+      this.pendingAnchorRect = {
+        left: rawRect.left,
+        top: rawRect.top,
+        right: rawRect.right,
+        bottom: rawRect.bottom
+      };
+    } else {
+      this.pendingAnchorRect = null;
+    }
   }
 
   public isRunning(): boolean {
@@ -981,6 +1392,9 @@ export class ObsidianReaderController {
 
   public stop(): void {
     this.sessionSeq += 1;
+    this.isDictAudioActive = false;
+    this.dictSpeakSeq += 1;
+    this.ui?.setDictionarySpeakingKey?.('');
     this.resolvePendingPreview();
     if (this.llmAbortController) {
       try {
@@ -1020,6 +1434,7 @@ export class ObsidianReaderController {
   }
 
   public dispose(): void {
+    this.cancelDictionaryLookup();
     this.stop();
     this.clearPendingSelection();
     if (this.unsubscribeVoicesChanged) {
@@ -1041,6 +1456,7 @@ export class ObsidianReaderController {
     this.pendingSelectionRange = null;
     this.pendingDomRange = null;
     this.pendingFilePath = null;
+    this.pendingAnchorRect = null;
   }
 
   private ensureActiveHighlighterReady(): void {
@@ -1207,6 +1623,10 @@ export class ObsidianReaderController {
 
   private playCurrentSentence(seq: number): void {
     if (seq !== this.sessionSeq || !this.isActive) return;
+
+    this.isDictAudioActive = false;
+    this.dictSpeakSeq += 1;
+    this.ui?.setDictionarySpeakingKey?.('');
 
     if (this.currentIndex >= this.sentences.length) {
       if (this.activeMode === 'summary' && !this.llmStreamingDone) {

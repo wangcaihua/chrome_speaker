@@ -18,6 +18,7 @@ const CRYPTO_IMPL =
     : webcrypto;
 
 const CONTENT_SCRIPT_PATHS = [
+  'shared/text-metrics.js',
   'shared/defaults.js',
   'content/skip-rules.js',
   'content/splitter.js',
@@ -3601,5 +3602,185 @@ describe('Chrome Reader End-to-End Pipeline (All Real Modules)', () => {
     const packShSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/pack.sh'), 'utf8');
     assert.match(packShSrc, /(?:^|\s)pdf-viewer(?:\s|\\|$)/m, 'scripts/pack.sh must bundle pdf-viewer');
     assert.match(packShSrc, /(?:^|\s)vendor(?:\s|\\|$)/m, 'scripts/pack.sh must bundle vendor');
+  });
+
+  it('Chain 9: 英文单词划词查词全链路 E2E（仅显示「查词」→ cr-llm-stream 流式 JSON → 真实 ReaderUI 卡片 → 单词/例句 TTS 点击 → Escape 关闭查词不中断朗读）', async () => {
+    const { MockEdgeWebSocket, wsLog } = createMockEdgeWebSocket();
+    const llmRequests = [];
+
+    const dictJson = JSON.stringify({
+      word: 'resilient',
+      phonetic: { us: '/rɪˈzɪliənt/', uk: '/rɪˈzɪliənt/' },
+      lemma: '',
+      context_meaning: '具备容错能力的',
+      meanings: [{ pos: 'adj.', zh: '有复原力的；有弹性的' }],
+      tips: ['词根 re-(回)+sil(跳)→压下去还能弹回来'],
+      examples: [
+        { en: 'Our system is resilient against network failures.', zh: '我们的系统能抵御网络故障。' },
+        { en: 'Children are often remarkably resilient.', zh: '孩子往往非常有韧性。' }
+      ]
+    });
+
+    const createSseBody = (chunks) => {
+      const encoder = new TextEncoder();
+      let idx = 0;
+      return new ReadableStream({
+        pull(controller) {
+          if (idx < chunks.length) {
+            controller.enqueue(encoder.encode(chunks[idx++]));
+          } else {
+            controller.close();
+          }
+        }
+      });
+    };
+
+    const mockFetch = async (url, init) => {
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      llmRequests.push({ url, body });
+      const part1 = dictJson.slice(0, 75);
+      const part2 = dictJson.slice(75, 190);
+      const part3 = dictJson.slice(190);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/event-stream' },
+        body: createSseBody([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: part1 } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: part2 } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: part3 } }] })}\n\n`,
+          'data: [DONE]\n\n'
+        ])
+      };
+    };
+
+    const bus = createChromeBus({
+      initialSyncSettings: {
+        ttsEngine: 'edge-direct',
+        showSelectionButton: true,
+        llmBaseUrl: 'https://llm.example.com/v1',
+        llmModel: 'gpt-4o-mini'
+      },
+      initialLocalStorage: {
+        cr_llm_api_key: 'sk-e2e-dict-key'
+      }
+    });
+    createBackgroundController({ chrome: bus.bgChrome, fetch: mockFetch });
+
+    const tab = createTabInstance({
+      tabId: 901,
+      tabChrome: bus.createTabChrome(901),
+      WebSocketImpl: MockEdgeWebSocket
+    });
+    const { doc, h, body } = tab.dom;
+
+    const enPara = h(
+      'p',
+      { rect: { top: 140, left: 40, right: 480, bottom: 164, width: 440, height: 24 } },
+      'Our distributed system is resilient against network failures.'
+    );
+    const zhPara = h(
+      'p',
+      { rect: { top: 200, left: 40, right: 480, bottom: 224, width: 440, height: 24 } },
+      '第一句正文正在朗读中。第二句正文紧随其后。'
+    );
+    body.appendChild(h('article', {}, enPara, zhPara));
+
+    // 1. Select English word "resilient" -> ONLY "查词" button visible (showRead: false, showDictionary: true)
+    const enText = enPara.childNodes[0];
+    const wordStart = enText.nodeValue.indexOf('resilient');
+    tab.selectRange(enText, wordStart, enText, wordStart + 'resilient'.length);
+    tab.controller.checkSelectionButton();
+
+    const host = doc.getElementById('chrome-reader-host');
+    assert.ok(host && host.shadowRoot, 'ReaderUI host should be mounted');
+    const selGroup = host.shadowRoot.children.find((el) => el.classList.contains('cr-sel-group'));
+    assert.ok(selGroup, 'Selection button group should be mounted in shadowRoot');
+    const selBtn = selGroup.children.find(
+      (el) =>
+        el.classList.contains('cr-sel-btn') &&
+        !el.classList.contains('dict') &&
+        !el.classList.contains('translate') &&
+        !el.classList.contains('summary')
+    );
+    const selDictBtn = selGroup.children.find((el) => el.classList.contains('dict'));
+    const selTranslateBtn = selGroup.children.find((el) => el.classList.contains('translate'));
+    const selSummaryBtn = selGroup.children.find((el) => el.classList.contains('summary'));
+
+    assert.equal(selBtn.style.display, 'none', 'Short English word must hide 朗读 button');
+    assert.equal(selDictBtn.style.display, '', 'Short English word must show 查词 button');
+    assert.equal(selTranslateBtn.style.display, 'none', 'Short English word must hide 译读 button');
+    assert.equal(selSummaryBtn.style.display, 'none', 'Short English word must hide 说重点 button');
+
+    // 2. Click 查词 -> streams JSON via cr-llm-stream into real ReaderUI dictionary card + prefetches word TTS
+    selDictBtn.dispatchEvent('click');
+    const dictCard = host.shadowRoot.querySelector('#cr-dict-card');
+    const dictWord = host.shadowRoot.querySelector('#cr-dict-word');
+    const dictPhonetic = host.shadowRoot.querySelector('#cr-dict-phonetic');
+    const dictBody = host.shadowRoot.querySelector('#cr-dict-body');
+    const dictSpeakWordBtn = host.shadowRoot.querySelector('#cr-dict-speak-word');
+
+    await waitFor(
+      () =>
+        llmRequests.length === 1 &&
+        dictCard.classList.contains('visible') &&
+        dictBody.textContent.includes('我们的系统能抵御网络故障')
+    );
+
+    assert.equal(dictWord.textContent, 'resilient');
+    assert.match(dictPhonetic.textContent, /rɪˈzɪliənt/);
+    assert.ok(
+      llmRequests[0].body.messages[1].content.includes('Our distributed system is resilient against network failures.'),
+      'Extracted context sentence must be sent to LLM'
+    );
+    // Word audio was prefetched via WebSocket, but NOT auto-played!
+    await waitFor(() => wsLog.length >= 1 && wsLog[0].closed);
+    assert.equal(tab.audioState.htmlAudios.length, 0, 'Dictionary lookup must NOT auto-play audio');
+    assert.equal(tab.audioState.bufferSources.length, 0, 'Dictionary lookup must NOT auto-play audio');
+
+    // 3. Click word TTS button -> plays prefetched word audio
+    dictSpeakWordBtn.dispatchEvent('click');
+    await waitFor(() => tab.audioState.bufferSources.length >= 1 || tab.audioState.htmlAudios.length >= 1);
+    const audioPlaysAfterWord = tab.audioState.bufferSources.length + tab.audioState.htmlAudios.length;
+    assert.ok(audioPlaysAfterWord >= 1, 'Clicking word TTS button must play audio');
+
+    // 4. Click example-0 TTS button -> requests & plays example audio on demand
+    const exBtn0 = getAllNodesInOrder(dictBody).find(
+      (n) => n.nodeType === 1 && n.getAttribute('data-dict-speak-key') === 'example-0'
+    );
+    assert.ok(exBtn0, 'Example 0 speak button must be rendered in ReaderUI dictBody');
+    assert.equal(exBtn0.disabled, false, 'Completed example speak button must be enabled');
+    const wsBeforeEx = wsLog.length;
+    exBtn0.dispatchEvent('click');
+    await waitFor(
+      () =>
+        wsLog.length > wsBeforeEx &&
+        tab.audioState.bufferSources.length + tab.audioState.htmlAudios.length > audioPlaysAfterWord
+    );
+
+    // 5. Start active reading on Chinese paragraph, re-open dictionary card, press Escape -> closes dictionary WITHOUT stopping reading!
+    const zhText = zhPara.childNodes[0];
+    tab.selectRange(zhText, 0, zhText, zhText.nodeValue.length);
+    await tab.controller.startReadingCurrentSelection();
+    await waitFor(() => tab.controller.getState().status === 'playing');
+
+    tab.controller.startDictionaryLookup({ word: 'resilient' });
+    await waitFor(() => dictCard.classList.contains('visible'));
+
+    tab.win.dispatchEvent('keydown', { key: 'Escape' });
+    assert.equal(
+      dictCard.classList.contains('visible'),
+      false,
+      'First Escape must close open dictionary card'
+    );
+    assert.equal(
+      tab.controller.getState().status,
+      'playing',
+      'Closing dictionary card with Escape must NOT stop active reading'
+    );
+
+    // 6. Second Escape stops active reading
+    tab.win.dispatchEvent('keydown', { key: 'Escape' });
+    assert.equal(tab.controller.getState().status, 'idle');
   });
 });

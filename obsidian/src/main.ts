@@ -173,6 +173,12 @@ export default class ObsidianReaderPlugin extends Plugin implements SettingsHost
     });
 
     this.addCommand({
+      id: 'ai-dictionary-selection',
+      name: 'AI 查词典（选中词）',
+      callback: () => void this.controller.startDictionaryLookup()
+    });
+
+    this.addCommand({
       id: 'ai-summary-selection',
       name: 'AI 说重点（选中文本）',
       callback: () => this.controller.startLlmTask('summary', true)
@@ -213,6 +219,14 @@ export default class ObsidianReaderPlugin extends Plugin implements SettingsHost
             .setIcon('volume-2')
             .onClick(() => this.controller.startReadFromSelection(true))
         );
+        if (hasSel) {
+          menu.addItem((item) =>
+            item
+              .setTitle('📖 AI 查词典')
+              .setIcon('book-a')
+              .onClick(() => void this.controller.startDictionaryLookup())
+          );
+        }
         menu.addItem((item) =>
           item
             .setTitle(hasSel ? '✨ AI 说重点（选中）' : '✨ AI 说重点（全文）')
@@ -245,8 +259,23 @@ export default class ObsidianReaderPlugin extends Plugin implements SettingsHost
     };
 
     this.registerDomEvent(document, 'mouseup', scheduleSelectionCheck);
+    let dictClosedOnEscape = false;
+    this.registerDomEvent(
+      document,
+      'keydown',
+      (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && this.controller.isDictionaryOpen()) {
+          dictClosedOnEscape = true;
+        }
+      },
+      true
+    );
     this.registerDomEvent(document, 'keyup', (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (dictClosedOnEscape || this.controller.isDictionaryOpen()) {
+          dictClosedOnEscape = false;
+          return;
+        }
         if (this.popupPanel.isOpen()) {
           this.popupPanel.hide();
           return;
@@ -340,6 +369,12 @@ export default class ObsidianReaderPlugin extends Plugin implements SettingsHost
             .setTitle('🔊 朗读选中内容')
             .setIcon('volume-2')
             .onClick(() => this.controller.startReadFromSelection(false))
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle('📖 AI 查词典')
+            .setIcon('book-a')
+            .onClick(() => void this.controller.startDictionaryLookup())
         );
         menu.addItem((item) =>
           item
