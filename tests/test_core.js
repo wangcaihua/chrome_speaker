@@ -441,6 +441,60 @@ describe('defaults: shared/defaults.js', () => {
       'Default edgeVoiceName must exist in EDGE_DEFAULT_VOICES'
     );
   });
+
+  it('P1-11: exports shared EDGE_BACKOFF_MS and getEdgeBackoffDelay for unified Edge circuit-breaker backoff', () => {
+    assert.deepEqual(defaults.EDGE_BACKOFF_MS, [30000, 120000, 600000]);
+    assert.equal(Object.isFrozen(defaults.EDGE_BACKOFF_MS), true);
+    assert.equal(typeof defaults.getEdgeBackoffDelay, 'function');
+
+    assert.equal(defaults.getEdgeBackoffDelay(0), 0);
+    assert.equal(defaults.getEdgeBackoffDelay(-2), 0);
+    assert.equal(defaults.getEdgeBackoffDelay(NaN), 0);
+    assert.equal(defaults.getEdgeBackoffDelay(1), 30000);
+    assert.equal(defaults.getEdgeBackoffDelay(2), 120000);
+    assert.equal(defaults.getEdgeBackoffDelay(3), 600000);
+    assert.equal(defaults.getEdgeBackoffDelay(10), 600000);
+
+    // Custom base cooldown scaling (backward compatible with configurable edgeOfflineCooldownMs)
+    assert.equal(defaults.getEdgeBackoffDelay(1, 1000), 1000);
+    assert.equal(defaults.getEdgeBackoffDelay(2, 1000), 4000);
+    assert.equal(defaults.getEdgeBackoffDelay(3, 1000), 20000);
+    assert.equal(defaults.getEdgeBackoffDelay(1, 0), 0);
+  });
+
+  it('P2-22: provides safe fallback implementations when ChromeReaderTextMetrics is unavailable', () => {
+    const defaultsPath = require.resolve('../shared/defaults.js');
+    const origCached = require.cache[defaultsPath];
+    const origGlobal = globalThis.ChromeReaderTextMetrics;
+    try {
+      globalThis.ChromeReaderTextMetrics = {};
+      delete require.cache[defaultsPath];
+      const fallbackDefaults = require('../shared/defaults.js');
+
+      const metrics = fallbackDefaults.analyzeTextMetrics('hello world');
+      assert.equal(metrics.unitLength, 0);
+      assert.equal(metrics.isForeign, false);
+      assert.equal(metrics.langHint, 'en-US');
+
+      assert.equal(fallbackDefaults.countTextUnits('hello world'), 0);
+      assert.equal(fallbackDefaults.isForeignText('hello world'), false);
+      assert.equal(fallbackDefaults.detectLanguageHint('hello world'), 'en-US');
+
+      const vis = fallbackDefaults.getSelectionActionVisibility('hello');
+      assert.equal(vis.showRead, false);
+      assert.equal(vis.showDictionary, false);
+      assert.equal(vis.showTranslate, false);
+      assert.equal(vis.showSummary, false);
+
+      assert.equal(fallbackDefaults.isEnglishDictionaryCandidate('hello'), false);
+      assert.equal(fallbackDefaults.extractCenteredSentence('hello world', 0, 5), '');
+      assert.equal(fallbackDefaults.extractDomRangeContextSentence(null), '');
+    } finally {
+      if (origGlobal === undefined) delete globalThis.ChromeReaderTextMetrics;
+      else globalThis.ChromeReaderTextMetrics = origGlobal;
+      require.cache[defaultsPath] = origCached;
+    }
+  });
 });
 
 describe('rules.json: static DNR rule', () => {
@@ -508,5 +562,241 @@ describe('rules.json: static DNR rule', () => {
       expectedUrlFilter,
       'rules.json urlFilter must match EDGE_WS_URL host + pathname'
     );
+  });
+});
+
+describe('cross-module contracts: script loading order & highlight CSS single source of truth', () => {
+  const ROOT_DIR = path.resolve(__dirname, '..');
+
+  function extractViewerHtmlScripts(html) {
+    const scripts = [];
+    const re = /<script\b[^>]*\bsrc="(\.\.\/[^"]+)"[^>]*>/g;
+    let m;
+    while ((m = re.exec(html)) !== null) {
+      scripts.push(m[1].replace(/^\.\.\//, ''));
+    }
+    return scripts;
+  }
+
+  function extractE2eContentScripts(src) {
+    const match = src.match(/const\s+CONTENT_SCRIPT_PATHS\s*=\s*\[([\s\S]*?)\];/);
+    assert.ok(match, 'tests/test_e2e_pipeline.js must define CONTENT_SCRIPT_PATHS');
+    const scripts = [];
+    const re = /['"]([^'"]+)['"]/g;
+    let m;
+    while ((m = re.exec(match[1])) !== null) {
+      scripts.push(m[1]);
+    }
+    return scripts;
+  }
+
+  function extractSharedBridgeImports(tsSource) {
+    const scripts = [];
+    const re = /import\s+\w+\s+from\s+['"]\.\.\/\.\.\/([^'"]+)['"]/g;
+    let m;
+    while ((m = re.exec(tsSource)) !== null) {
+      scripts.push(m[1]);
+    }
+    return scripts;
+  }
+
+  function assertTopologicalOrder(entryName, scripts, edges) {
+    const indexByScript = new Map();
+    for (let i = 0; i < scripts.length; i++) {
+      assert.ok(
+        !indexByScript.has(scripts[i]),
+        `${entryName} has duplicate script entry: ${scripts[i]}`
+      );
+      indexByScript.set(scripts[i], i);
+    }
+    for (const [dep, consumer] of edges) {
+      if (indexByScript.has(dep) && indexByScript.has(consumer)) {
+        assert.ok(
+          indexByScript.get(dep) < indexByScript.get(consumer),
+          `${entryName}: ${dep} (idx ${indexByScript.get(dep)}) must load before ${consumer} (idx ${indexByScript.get(consumer)})`
+        );
+      }
+    }
+  }
+
+  it('P2-21: keeps script manifest and topological dependency order consistent across manifest, pdf viewer, e2e harness, and Obsidian bridge', () => {
+    const CORE_CONTENT_SCRIPTS = [
+      'shared/text-metrics.js',
+      'shared/defaults.js',
+      'content/skip-rules.js',
+      'content/splitter.js',
+      'content/extractor.js',
+      'content/highlighter.js',
+      'shared/edge-protocol.js',
+      'edge-direct.js',
+      'content/edge-player.js',
+      'content/ui.js'
+    ];
+
+    const TOPOLOGY_EDGES = [
+      ['shared/text-metrics.js', 'shared/defaults.js'],
+      ['shared/defaults.js', 'content/skip-rules.js'],
+      ['shared/defaults.js', 'content/splitter.js'],
+      ['content/skip-rules.js', 'content/extractor.js'],
+      ['content/splitter.js', 'content/extractor.js'],
+      ['shared/defaults.js', 'content/highlighter.js'],
+      ['shared/edge-protocol.js', 'edge-direct.js'],
+      ['shared/edge-protocol.js', 'content/edge-player.js'],
+      ['edge-direct.js', 'content/edge-player.js'],
+      ['shared/defaults.js', 'content/edge-player.js'],
+      ['shared/defaults.js', 'content/ui.js'],
+      ['shared/defaults.js', 'shared/llm-client.js']
+    ];
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'manifest.json'), 'utf8'));
+    const manifestScripts = manifest.content_scripts[0].js;
+    const viewerHtml = fs.readFileSync(path.join(ROOT_DIR, 'pdf-viewer/viewer.html'), 'utf8');
+    const viewerScripts = extractViewerHtmlScripts(viewerHtml);
+    const e2eSrc = fs.readFileSync(path.join(ROOT_DIR, 'tests/test_e2e_pipeline.js'), 'utf8');
+    const e2eScripts = extractE2eContentScripts(e2eSrc);
+    const bridgeTs = fs.readFileSync(path.join(ROOT_DIR, 'obsidian/src/shared-bridge.ts'), 'utf8');
+    const bridgeScripts = extractSharedBridgeImports(bridgeTs);
+
+    const entries = [
+      ['manifest.json', manifestScripts],
+      ['pdf-viewer/viewer.html', viewerScripts],
+      ['tests/test_e2e_pipeline.js', e2eScripts],
+      ['obsidian/src/shared-bridge.ts', bridgeScripts]
+    ];
+
+    for (const [entryName, scripts] of entries) {
+      assert.ok(scripts.length >= CORE_CONTENT_SCRIPTS.length, `${entryName} has too few scripts`);
+      for (const rel of scripts) {
+        assert.ok(
+          fs.existsSync(path.join(ROOT_DIR, rel)),
+          `${entryName} references non-existent script: ${rel}`
+        );
+      }
+      assertTopologicalOrder(entryName, scripts, TOPOLOGY_EDGES);
+    }
+
+    // Extension runtime entries must preserve exact relative order of all 10 core content scripts
+    const coreSet = new Set(CORE_CONTENT_SCRIPTS);
+    for (const [entryName, scripts] of entries.slice(0, 3)) {
+      const filtered = scripts.filter((s) => coreSet.has(s));
+      assert.deepEqual(
+        filtered,
+        CORE_CONTENT_SCRIPTS,
+        `${entryName} core content script order diverged from canonical order`
+      );
+    }
+
+    // manifest.json and pdf-viewer/viewer.html must load content/main.js last among shared/content scripts
+    for (const [entryName, scripts] of entries.slice(0, 2)) {
+      const mainIdx = scripts.indexOf('content/main.js');
+      assert.ok(mainIdx >= 0, `${entryName} must load content/main.js`);
+      for (const coreScript of CORE_CONTENT_SCRIPTS) {
+        assert.ok(
+          scripts.indexOf(coreScript) < mainIdx,
+          `${entryName}: ${coreScript} must load before content/main.js`
+        );
+      }
+    }
+
+    // Obsidian shared-bridge.ts must import all 10 core content scripts + shared/llm-client.js
+    const expectedBridgeSet = new Set([...CORE_CONTENT_SCRIPTS, 'shared/llm-client.js']);
+    assert.deepEqual(
+      new Set(bridgeScripts),
+      expectedBridgeSet,
+      'obsidian/src/shared-bridge.ts must import exact shared core module set'
+    );
+  });
+
+  function parseCssRuleMap(cssText) {
+    const cleaned = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+    const ruleMap = new Map();
+    const blockRe = /([^{}]+)\{([^{}]*)\}/g;
+    let m;
+    while ((m = blockRe.exec(cleaned)) !== null) {
+      const selectors = m[1]
+        .split(',')
+        .map((s) => s.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      const decls = {};
+      for (const line of m[2].split(';')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const colonIdx = trimmed.indexOf(':');
+        if (colonIdx === -1) continue;
+        const prop = trimmed.slice(0, colonIdx).trim();
+        const val = trimmed.slice(colonIdx + 1).replace(/\s+/g, ' ').trim();
+        decls[prop] = val;
+      }
+      for (const sel of selectors) {
+        ruleMap.set(sel, { ...(ruleMap.get(sel) || {}), ...decls });
+      }
+    }
+    return ruleMap;
+  }
+
+  function extractHighlightFallbackCss(tsSource) {
+    const match = tsSource.match(/export\s+const\s+HIGHLIGHT_FALLBACK_CSS\s*=\s*`([\s\S]*?)`;/);
+    assert.ok(match, 'obsidian/src/highlight-styles.ts must export HIGHLIGHT_FALLBACK_CSS template');
+    return match[1];
+  }
+
+  it('P2-3: keeps all 5 highlight themes (light/dark CSS vars & ::highlight rules) 100% synced with content/highlight.css', () => {
+    const sourceCss = fs.readFileSync(path.join(ROOT_DIR, 'content/highlight.css'), 'utf8');
+    const obsidianCss = fs.readFileSync(path.join(ROOT_DIR, 'obsidian/styles.css'), 'utf8');
+    const fallbackTs = fs.readFileSync(
+      path.join(ROOT_DIR, 'obsidian/src/highlight-styles.ts'),
+      'utf8'
+    );
+    const fallbackCss = extractHighlightFallbackCss(fallbackTs);
+
+    const sourceRules = parseCssRuleMap(sourceCss);
+    const obsidianRules = parseCssRuleMap(obsidianCss);
+    const fallbackRules = parseCssRuleMap(fallbackCss);
+
+    const themeKeys = ['amber', 'sky', 'mint', 'lavender', 'rose'];
+    for (const key of Object.keys(defaults.HIGHLIGHT_THEMES)) {
+      assert.ok(
+        themeKeys.includes(key),
+        `shared/defaults.js HIGHLIGHT_THEMES key "${key}" must be defined in content/highlight.css`
+      );
+    }
+
+    const requiredSelectors = [
+      ':root',
+      'html[data-cr-dark="1"]',
+      '::highlight(chrome-reader-sentence)',
+      '::highlight(chrome-reader-word)'
+    ];
+    for (const key of themeKeys) {
+      requiredSelectors.push(`html[data-cr-theme="${key}"]`);
+      requiredSelectors.push(`html[data-cr-dark="1"][data-cr-theme="${key}"]`);
+    }
+
+    const themeVarSelectors = requiredSelectors.filter((sel) => !sel.startsWith('::highlight'));
+    for (const sel of themeVarSelectors) {
+      const srcDecls = sourceRules.get(sel);
+      assert.ok(srcDecls, `content/highlight.css missing selector: ${sel}`);
+      for (const varName of ['--cr-sentence-bg', '--cr-word-bg', '--cr-word-color']) {
+        assert.ok(
+          typeof srcDecls[varName] === 'string' && srcDecls[varName].length > 0,
+          `content/highlight.css selector ${sel} missing CSS variable ${varName}`
+        );
+      }
+    }
+
+    for (const sel of requiredSelectors) {
+      const expected = sourceRules.get(sel);
+      assert.ok(expected, `content/highlight.css missing required selector: ${sel}`);
+      assert.deepEqual(
+        obsidianRules.get(sel),
+        expected,
+        `obsidian/styles.css diverged from content/highlight.css for selector: ${sel}`
+      );
+      assert.deepEqual(
+        fallbackRules.get(sel),
+        expected,
+        `obsidian/src/highlight-styles.ts diverged from content/highlight.css for selector: ${sel}`
+      );
+    }
   });
 });

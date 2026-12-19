@@ -5,85 +5,40 @@ const path = require('node:path');
 
 const defaults = require('../shared/defaults.js');
 const popup = require('../popup/popup.js');
+const { createDomEnvironment } = require('./helpers/dom-mock.js');
 
-function createMockElement(tagName = 'div', id = '') {
-  const listeners = {};
-  const children = [];
-  const el = {
-    tagName: tagName.toUpperCase(),
-    id,
-    type: '',
-    className: '',
-    value: '',
-    checked: false,
-    style: {},
-    dataset: {},
-    children,
-    _textContent: '',
-    get firstChild() {
-      return children[0] || null;
-    },
-    get textContent() {
-      return this._textContent;
-    },
-    set textContent(v) {
-      this._textContent = String(v);
-      if (v === '') children.length = 0;
-    },
-    get innerHTML() {
-      return '';
-    },
-    set innerHTML(_v) {
-      throw new Error('innerHTML is forbidden (P3-4)');
-    },
-    appendChild(child) {
-      children.push(child);
-      return child;
-    },
-    removeChild(child) {
-      const idx = children.indexOf(child);
-      if (idx !== -1) children.splice(idx, 1);
-      return child;
-    },
-    replaceChildren(...nodes) {
-      children.length = 0;
-      children.push(...nodes);
-    },
-    addEventListener(type, fn) {
-      if (!listeners[type]) listeners[type] = [];
-      listeners[type].push(fn);
-    },
-    dispatch(type) {
-      for (const fn of listeners[type] || []) {
-        fn({ target: el });
-      }
-    }
-  };
-  return el;
+const { MockElement } = createDomEnvironment({ forbidInnerHTML: true, omitLayoutMethods: true });
+const createMockElement = (tagName = 'div', id = '') => new MockElement(tagName, { id });
+
+function addPopupElements(env, specs) {
+  for (const spec of specs) {
+    const [id, tag] = Array.isArray(spec) ? spec : [spec, spec.startsWith('btn-') ? 'button' : 'input'];
+    const el = env.documentMock.createElement(tag);
+    el.id = id;
+    env.elements[id] = el;
+  }
+  return env;
 }
+
+function initPopupEnv(env, extra = {}) {
+  return popup.initPopup({
+    document: env.documentMock,
+    window: env.windowMock,
+    chrome: env.chromeMock,
+    defaults,
+    ...extra
+  });
+}
+
+const POPUP_LLM_PRESET_IDS = ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', ['llm-test-status', 'div']];
+const POPUP_GLOBAL_BAR_IDS = ['btn-restore-summary', ['global-player-bar', 'div'], ['global-player-title', 'div'], 'btn-global-pause', 'btn-global-stop', 'btn-global-focus'];
 
 function createPopupEnv(options = {}) {
   const ids = [
-    'btn-restore-summary',
-    'action-error',
-    'engine-select',
-    'edge-status',
-    'privacy-hint',
-    'voice-select',
-    'rate-range',
-    'rate-value',
-    'volume-range',
-    'volume-value',
-    'theme-group',
-    'opt-code',
-    'opt-formula',
-    'opt-table',
-    'opt-caption',
-    'opt-url',
-    'opt-cite',
-    'opt-center',
-    'opt-continue',
-    'opt-sel-btn'
+    'btn-restore-summary', 'action-error', 'engine-select', 'edge-status', 'privacy-hint',
+    'voice-select', 'rate-range', 'rate-value', 'volume-range', 'volume-value', 'theme-group',
+    'opt-code', 'opt-formula', 'opt-table', 'opt-caption', 'opt-url', 'opt-cite',
+    'opt-center', 'opt-continue', 'opt-sel-btn'
   ];
 
   const elements = {};
@@ -209,13 +164,7 @@ test('popup exports initPopup and renderThemes uses pure DOM API without innerHT
   const env = createPopupEnv();
 
   // If renderThemes or renderVoiceOptions touches innerHTML, createMockElement throws!
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults,
-    debounceMs: 30
-  });
+  initPopupEnv(env, { debounceMs: 30 });
 
   const themeBtns = env.elements['theme-group'].children;
   assert.equal(themeBtns.length, Object.keys(defaults.HIGHLIGHT_THEMES).length);
@@ -233,13 +182,7 @@ test('popup exports initPopup and renderThemes uses pure DOM API without innerHT
 
 test('rateRange and volumeRange debounce savePatch on input and flush immediately on change (P2-4)', async () => {
   const env = createPopupEnv();
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults,
-    debounceMs: 40
-  });
+  initPopupEnv(env, { debounceMs: 40 });
 
   // Rapid input events on rateRange
   env.elements['rate-range'].value = '1.25';
@@ -287,14 +230,7 @@ test('popup engine switching, voice selection, checkboxes, health status, and re
     edgeHealthResp: { ok: false },
     storedSettings: { ttsEngine: 'edge', continueReading: true }
   });
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    navigator: { onLine: true },
-    chrome: env.chromeMock,
-    defaults,
-    debounceMs: 20
-  });
+  initPopupEnv(env, { navigator: { onLine: true }, debounceMs: 20 });
 
   assert.equal(env.elements['engine-select'].value, 'edge-direct');
   assert.equal(env.elements['edge-status'].className, 'status-badge offline');
@@ -344,12 +280,7 @@ test('popup handles system engine initial load and missing active tab gracefully
     storedSettings: { ttsEngine: 'system', voiceName: 'SysZh' },
     activeTabs: []
   });
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
   assert.equal(env.elements['voice-select'].value, 'SysZh');
   env.elements['btn-restore-summary'].dispatch('click');
   await new Promise((r) => setTimeout(r, 0));
@@ -359,32 +290,14 @@ test('popup handles system engine initial load and missing active tab gracefully
 
 test('P2-17: edge-direct checkEdgeHealth reflects real offline/error/ready states without fake green light', () => {
   // 1. navigator.onLine === false -> shows offline badge, no fake green light
-  const envOffline = createPopupEnv({
-    storedSettings: { ttsEngine: 'edge-direct' },
-    edgeHealthResp: { ok: true }
-  });
-  popup.initPopup({
-    document: envOffline.documentMock,
-    window: envOffline.windowMock,
-    navigator: { onLine: false },
-    chrome: envOffline.chromeMock,
-    defaults
-  });
+  const envOffline = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' }, edgeHealthResp: { ok: true } });
+  initPopupEnv(envOffline, { navigator: { onLine: false } });
   assert.equal(envOffline.elements['edge-status'].className, 'status-badge offline');
   assert.match(envOffline.elements['edge-status'].textContent, /离线/);
 
   // 2. EDGE_HEALTH returns { ok: false } -> shows degraded/abnormal badge
-  const envFail = createPopupEnv({
-    storedSettings: { ttsEngine: 'edge-direct' },
-    edgeHealthResp: { ok: false }
-  });
-  popup.initPopup({
-    document: envFail.documentMock,
-    window: envFail.windowMock,
-    navigator: { onLine: true },
-    chrome: envFail.chromeMock,
-    defaults
-  });
+  const envFail = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' }, edgeHealthResp: { ok: false } });
+  initPopupEnv(envFail, { navigator: { onLine: true } });
   assert.equal(envFail.elements['edge-status'].className, 'status-badge offline');
   assert.match(envFail.elements['edge-status'].textContent, /异常/);
 
@@ -393,27 +306,12 @@ test('P2-17: edge-direct checkEdgeHealth reflects real offline/error/ready state
     storedSettings: { ttsEngine: 'edge-direct' },
     runtimeLastError: { message: 'Receiving end does not exist' }
   });
-  popup.initPopup({
-    document: envLastErr.documentMock,
-    window: envLastErr.windowMock,
-    navigator: { onLine: true },
-    chrome: envLastErr.chromeMock,
-    defaults
-  });
+  initPopupEnv(envLastErr, { navigator: { onLine: true } });
   assert.equal(envLastErr.elements['edge-status'].className, 'status-badge offline');
 
   // 4. EDGE_HEALTH returns { ok: true } -> shows ready green badge
-  const envOk = createPopupEnv({
-    storedSettings: { ttsEngine: 'edge-direct' },
-    edgeHealthResp: { ok: true }
-  });
-  popup.initPopup({
-    document: envOk.documentMock,
-    window: envOk.windowMock,
-    navigator: { onLine: true },
-    chrome: envOk.chromeMock,
-    defaults
-  });
+  const envOk = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' }, edgeHealthResp: { ok: true } });
+  initPopupEnv(envOk, { navigator: { onLine: true } });
   assert.equal(envOk.elements['edge-status'].className, 'status-badge online');
   assert.equal(envOk.elements['edge-status'].textContent, '● 插件内置直连就绪');
 });
@@ -428,13 +326,7 @@ test('P2-19: popup.html and popup.js show cloud privacy hint for edge-direct and
   const env = createPopupEnv({
     storedSettings: { ttsEngine: 'edge-direct' }
   });
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    navigator: { onLine: true },
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env, { navigator: { onLine: true } });
   assert.equal(env.elements['privacy-hint'].style.display, 'block');
   assert.match(env.elements['privacy-hint'].textContent, /微软云端/);
 
@@ -457,13 +349,7 @@ test('P2-22: switching engine to edge-direct refreshes voice list via loadVoices
       voices: [{ voiceName: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 直连', lang: 'zh-CN' }]
     })
   });
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    navigator: { onLine: true },
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env, { navigator: { onLine: true } });
 
   const beforeCount = env.sentRuntimeMessages.filter(
     (m) => m.type === defaults.MSG.EDGE_GET_VOICES
@@ -485,13 +371,7 @@ test('legacy ttsEngine "edge" smoothly migrates to "edge-direct" on load and syn
     storedSettings: { ttsEngine: 'edge', edgeVoiceName: 'zh-CN-YunxiNeural' },
     edgeHealthResp: { ok: true, dnrReady: true }
   });
-  const api = popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    navigator: { onLine: true },
-    chrome: env.chromeMock,
-    defaults
-  });
+  const api = initPopupEnv(env, { navigator: { onLine: true } });
 
   assert.equal(env.elements['engine-select'].value, 'edge-direct');
   assert.equal(env.elements['voice-select'].value, 'zh-CN-YunxiNeural');
@@ -511,32 +391,14 @@ test('legacy ttsEngine "edge" smoothly migrates to "edge-direct" on load and syn
 
 test('R2 P2-8: edge-direct checkEdgeHealth requires resp.ok && resp.dnrReady !== false', () => {
   // 1. ok: true, dnrReady: false -> abnormal badge
-  const envDnrFail = createPopupEnv({
-    storedSettings: { ttsEngine: 'edge-direct' },
-    edgeHealthResp: { ok: true, dnrReady: false }
-  });
-  popup.initPopup({
-    document: envDnrFail.documentMock,
-    window: envDnrFail.windowMock,
-    navigator: { onLine: true },
-    chrome: envDnrFail.chromeMock,
-    defaults
-  });
+  const envDnrFail = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' }, edgeHealthResp: { ok: true, dnrReady: false } });
+  initPopupEnv(envDnrFail, { navigator: { onLine: true } });
   assert.equal(envDnrFail.elements['edge-status'].textContent, '● 直连规则异常（将自动回退）');
   assert.equal(envDnrFail.elements['edge-status'].className, 'status-badge offline');
 
   // 2. ok: true, dnrReady: true -> ready badge
-  const envDnrOk = createPopupEnv({
-    storedSettings: { ttsEngine: 'edge-direct' },
-    edgeHealthResp: { ok: true, dnrReady: true }
-  });
-  popup.initPopup({
-    document: envDnrOk.documentMock,
-    window: envDnrOk.windowMock,
-    navigator: { onLine: true },
-    chrome: envDnrOk.chromeMock,
-    defaults
-  });
+  const envDnrOk = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' }, edgeHealthResp: { ok: true, dnrReady: true } });
+  initPopupEnv(envDnrOk, { navigator: { onLine: true } });
   assert.equal(envDnrOk.elements['edge-status'].textContent, '● 插件内置直连就绪');
   assert.equal(envDnrOk.elements['edge-status'].className, 'status-badge online');
 });
@@ -564,31 +426,12 @@ test('Popup AI summary buttons and OpenAI-compatible config (API key stored in s
   };
 
   // Add summary & translate buttons + LLM inputs to mock DOM
-  const extraIds = [
-    'btn-summary-page',
-    'btn-summary-sel',
-    'btn-translate-page',
-    'btn-translate-sel',
-    'llm-base-url',
-    'llm-api-key',
-    'llm-model',
-    'llm-temp',
-    'llm-max-tokens',
-    'llm-prompt',
-    'llm-translate-prompt'
-  ];
-  for (const id of extraIds) {
-    env.elements[id] = env.documentMock.createElement('input');
-    env.elements[id].id = id;
-  }
+  addPopupElements(env, [
+    'btn-summary-page', 'btn-summary-sel', 'btn-translate-page', 'btn-translate-sel',
+    'llm-base-url', 'llm-api-key', 'llm-model', 'llm-temp', 'llm-max-tokens', 'llm-prompt', 'llm-translate-prompt'
+  ]);
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    navigator: { onLine: true },
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env, { navigator: { onLine: true } });
 
   // Initial sync loaded API key from storage.local
   assert.equal(env.elements['llm-api-key'].value, 'sk-saved-local');
@@ -641,18 +484,9 @@ test('P2-8: popup.html sets #llm-max-tokens max="8192" and includes #action-erro
 });
 
 test('P2-8: llmMaxTokens clamps up to 8192 (or defaults.LLM_MAX_TOKENS_LIMIT) and writes clamped values back to inputs', () => {
-  const env = createPopupEnv();
-  for (const id of ['llm-temp', 'llm-max-tokens']) {
-    env.elements[id] = env.documentMock.createElement('input');
-    env.elements[id].id = id;
-  }
+  const env = addPopupElements(createPopupEnv(), ['llm-temp', 'llm-max-tokens']);
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   // Value between 4096 and 8192 should be allowed without clamping to 4096
   env.elements['llm-max-tokens'].value = '6000';
@@ -691,15 +525,8 @@ test('P2-8: llmMaxTokens clamps up to 8192 (or defaults.LLM_MAX_TOKENS_LIMIT) an
   assert.equal(env.elements['llm-temp'].value, '0.3');
 
   // Respects custom defaults.LLM_MAX_TOKENS_LIMIT if provided
-  const envCustom = createPopupEnv();
-  envCustom.elements['llm-max-tokens'] = envCustom.documentMock.createElement('input');
-  envCustom.elements['llm-max-tokens'].id = 'llm-max-tokens';
-  popup.initPopup({
-    document: envCustom.documentMock,
-    window: envCustom.windowMock,
-    chrome: envCustom.chromeMock,
-    defaults: { ...defaults, LLM_MAX_TOKENS_LIMIT: 16384 }
-  });
+  const envCustom = addPopupElements(createPopupEnv(), ['llm-max-tokens']);
+  initPopupEnv(envCustom, { defaults: { ...defaults, LLM_MAX_TOKENS_LIMIT: 16384 } });
   envCustom.elements['llm-max-tokens'].value = '12000';
   envCustom.elements['llm-max-tokens'].dispatch('change');
   assert.deepEqual(envCustom.storageSetCalls.at(-1), { llmMaxTokens: 12000 });
@@ -729,25 +556,8 @@ test('P3-2 & P2-8: LLM text fields & API key debounce on input, flush on pagehid
     return origSendMessage(tabId, payload);
   };
 
-  for (const id of [
-    'btn-summary-page',
-    'llm-base-url',
-    'llm-api-key',
-    'llm-model',
-    'llm-prompt',
-    'llm-translate-prompt'
-  ]) {
-    env.elements[id] = env.documentMock.createElement('input');
-    env.elements[id].id = id;
-  }
-
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults,
-    debounceMs: 50
-  });
+  addPopupElements(env, ['btn-summary-page', 'llm-base-url', 'llm-api-key', 'llm-model', 'llm-prompt', 'llm-translate-prompt']);
+  initPopupEnv(env, { debounceMs: 50 });
 
   // 1. Debounced input save for text fields & API key
   env.elements['llm-base-url'].value = 'https://api.example.com/v1';
@@ -804,12 +614,7 @@ test('P2-8: sendActiveTabMessage does not close popup and shows #action-error wh
     sendMessageError: new Error('Could not establish connection. Receiving end does not exist.')
   });
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   env.sentTabMessages.length = 0;
   env.elements['btn-restore-summary'].dispatch('click');
@@ -826,18 +631,12 @@ test('P2-8: sendActiveTabMessage does not close popup and shows #action-error wh
 });
 
 test('P2-11: storage.sync.set quota/rejection error shows error hint in #action-error instead of failing silently', async () => {
-  const env = createPopupEnv({
-    onSyncSet: () => Promise.reject(new Error('QUOTA_BYTES_PER_ITEM quota exceeded'))
-  });
-  env.elements['llm-prompt'] = env.documentMock.createElement('textarea');
-  env.elements['llm-prompt'].id = 'llm-prompt';
+  const env = addPopupElements(
+    createPopupEnv({ onSyncSet: () => Promise.reject(new Error('QUOTA_BYTES_PER_ITEM quota exceeded')) }),
+    [['llm-prompt', 'textarea']]
+  );
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   env.elements['llm-prompt'].value = 'a'.repeat(10000);
   env.elements['llm-prompt'].dispatch('change');
@@ -852,12 +651,7 @@ test('P2-11: storage.sync.set quota/rejection error shows error hint in #action-
       throw new Error('storage unavailable');
     }
   });
-  popup.initPopup({
-    document: envSyncThrow.documentMock,
-    window: envSyncThrow.windowMock,
-    chrome: envSyncThrow.chromeMock,
-    defaults
-  });
+  initPopupEnv(envSyncThrow);
   envSyncThrow.elements['opt-center'].checked = false;
   envSyncThrow.elements['opt-center'].dispatch('change');
   await new Promise((r) => setTimeout(r, 0));
@@ -880,33 +674,16 @@ test('popup reuses defaults.normalizeEngine and defaults.isEdgeEngine when prese
     }
   };
   const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults: customDefaults
-  });
+  initPopupEnv(env, { defaults: customDefaults });
   assert.ok(normalizeCalled > 0, 'should call defaults.normalizeEngine');
   assert.ok(isEdgeCalled > 0, 'should call defaults.isEdgeEngine');
 });
 
 test('Popup LLM provider presets auto-fill baseUrl/model and test connection button displays status', async () => {
   let testResp = { ok: true, model: 'deepseek-chat', latencyMs: 85 };
-  const env = createPopupEnv({
-    testLlmResp: () => testResp
-  });
-  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
-    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
-    el.id = id;
-    env.elements[id] = el;
-  }
+  const env = addPopupElements(createPopupEnv({ testLlmResp: () => testResp }), POPUP_LLM_PRESET_IDS);
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   assert.equal(env.elements['llm-presets'].children.length, defaults.LLM_PROVIDER_PRESETS.length);
   env.elements['llm-presets'].children[1].dispatch('click');
@@ -942,27 +719,17 @@ test('Popup LLM provider presets auto-fill baseUrl/model and test connection but
   assert.equal(env.elements['llm-api-key'].value, 'sk-my-deepseek-key');
 
   // Custom non-preset URL gets a "自定义" pill and is preserved across switches
-  const envCustom = createPopupEnv({
-    storedSettings: {
-      llmBaseUrl: 'https://my-proxy.example.com/v1',
-      llmModel: 'ep-my-custom-endpoint'
-    }
-  });
-  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
-    const el = envCustom.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
-    el.id = id;
-    envCustom.elements[id] = el;
-  }
+  const envCustom = addPopupElements(
+    createPopupEnv({
+      storedSettings: { llmBaseUrl: 'https://my-proxy.example.com/v1', llmModel: 'ep-my-custom-endpoint' }
+    }),
+    POPUP_LLM_PRESET_IDS
+  );
   envCustom.chromeMock.storage.local = {
     get: (_d, cb) => cb({ cr_llm_api_key: 'sk-custom-key', cr_llm_api_keys: {} }),
     set: () => Promise.resolve()
   };
-  popup.initPopup({
-    document: envCustom.documentMock,
-    window: envCustom.windowMock,
-    chrome: envCustom.chromeMock,
-    defaults
-  });
+  initPopupEnv(envCustom);
   const customPillIdx = envCustom.elements['llm-presets'].children.length - 1;
   assert.equal(envCustom.elements['llm-presets'].children[customPillIdx].textContent, '其它');
   envCustom.elements['llm-presets'].children[1].dispatch('click');
@@ -976,21 +743,11 @@ test('Popup LLM provider presets auto-fill baseUrl/model and test connection but
 
 test('Popup #btn-test-edge runs real Edge WebSocket probe and updates status badge', async () => {
   let probeResult = { ok: true, latencyMs: 120 };
-  const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
-  const testBtn = env.documentMock.createElement('button');
-  testBtn.id = 'btn-test-edge';
-  env.elements['btn-test-edge'] = testBtn;
-
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults,
+  const env = addPopupElements(createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } }), ['btn-test-edge']);
+  const testBtn = env.elements['btn-test-edge'];
+  initPopupEnv(env, {
     edgeDirect: {
-      createDirectEdgeClient: () => ({
-        probeConnection: async () => probeResult,
-        dispose: () => {}
-      })
+      createDirectEdgeClient: () => ({ probeConnection: async () => probeResult, dispose: () => {} })
     }
   });
 
@@ -1007,20 +764,10 @@ test('Popup #btn-test-edge runs real Edge WebSocket probe and updates status bad
 });
 
 test('Popup voice preview, global playback control bar, and restore last summary button', async () => {
-  const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct', edgeVoiceName: 'zh-CN-YunxiNeural' } });
-  for (const id of [
-    'btn-preview-voice',
-    'btn-restore-summary',
-    'global-player-bar',
-    'global-player-title',
-    'btn-global-pause',
-    'btn-global-stop',
-    'btn-global-focus'
-  ]) {
-    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
-    el.id = id;
-    env.elements[id] = el;
-  }
+  const env = addPopupElements(
+    createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct', edgeVoiceName: 'zh-CN-YunxiNeural' } }),
+    ['btn-preview-voice', ...POPUP_GLOBAL_BAR_IDS]
+  );
 
   let updatedTab = null;
   env.chromeMock.tabs.update = (tabId, props) => { updatedTab = { tabId, props }; };
@@ -1065,11 +812,7 @@ test('Popup voice preview, global playback control bar, and restore last summary
     pause() {}
   }
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults,
+  initPopupEnv(env, {
     Audio: FakeAudio,
     URL: {
       createObjectURL: () => {
@@ -1132,16 +875,9 @@ test('Popup voice preview, global playback control bar, and restore last summary
   assert.match(ttsSpoken[0].text, /试听效果/);
 
   // UI theme select persists uiTheme to storage.sync
-  const envTheme = createPopupEnv({ storedSettings: { uiTheme: 'light' } });
-  const themeSel = envTheme.documentMock.createElement('select');
-  themeSel.id = 'ui-theme-select';
-  envTheme.elements['ui-theme-select'] = themeSel;
-  popup.initPopup({
-    document: envTheme.documentMock,
-    window: envTheme.windowMock,
-    chrome: envTheme.chromeMock,
-    defaults
-  });
+  const envTheme = addPopupElements(createPopupEnv({ storedSettings: { uiTheme: 'light' } }), [['ui-theme-select', 'select']]);
+  const themeSel = envTheme.elements['ui-theme-select'];
+  initPopupEnv(envTheme);
   assert.equal(themeSel.value, 'light');
   themeSel.value = 'auto';
   themeSel.dispatch('change');
@@ -1149,12 +885,7 @@ test('Popup voice preview, global playback control bar, and restore last summary
 });
 
 test('P1-4: init resolves activeProviderId from sync.get before local.get so non-OpenAI key is not written to openai slot', async () => {
-  const env = createPopupEnv();
-  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
-    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
-    el.id = id;
-    env.elements[id] = el;
-  }
+  const env = addPopupElements(createPopupEnv(), POPUP_LLM_PRESET_IDS);
 
   let syncCb = null;
   let localGetCalled = false;
@@ -1175,12 +906,7 @@ test('P1-4: init resolves activeProviderId from sync.get before local.get so non
     set: () => Promise.resolve()
   };
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   // local.get must NOT have run before sync.get determined activeProviderId
   assert.equal(localGetCalled, false);
@@ -1201,17 +927,10 @@ test('P1-4: init resolves activeProviderId from sync.get before local.get so non
 
 test('P1-4: switchProvider clears pending llmBaseUrl/llmModel/llmApiKey debounce timers so old input cannot overwrite new provider', async () => {
   const localSetCalls = [];
-  const env = createPopupEnv({
-    storedSettings: {
-      llmBaseUrl: 'https://api.openai.com/v1',
-      llmModel: 'gpt-4o-mini'
-    }
-  });
-  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
-    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
-    el.id = id;
-    env.elements[id] = el;
-  }
+  const env = addPopupElements(
+    createPopupEnv({ storedSettings: { llmBaseUrl: 'https://api.openai.com/v1', llmModel: 'gpt-4o-mini' } }),
+    POPUP_LLM_PRESET_IDS
+  );
   env.chromeMock.storage.local = {
     get: (_d, cb) => cb({ cr_llm_api_key: '', cr_llm_api_keys: {} }),
     set: (obj) => {
@@ -1219,14 +938,7 @@ test('P1-4: switchProvider clears pending llmBaseUrl/llmModel/llmApiKey debounce
       return Promise.resolve();
     }
   };
-
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults,
-    debounceMs: 40
-  });
+  initPopupEnv(env, { debounceMs: 40 });
 
   // Type into OpenAI fields (only input events -> pending debounce timers)
   env.elements['llm-base-url'].value = 'https://api.openai.com/v1';
@@ -1284,12 +996,7 @@ test('P1-2: popup.html has #opt-clipboard-compat and popup.js manages clipboardR
     }
   };
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   // Initial state synced from permissions.contains
   assert.deepEqual(permissionCalls[0], { op: 'contains', perms: { permissions: ['clipboardRead'] } });
@@ -1332,12 +1039,7 @@ test('P2-3: refreshGlobalAndRestoreControls sends GET_PLAYBACK_STATUS to active 
     return Promise.resolve();
   };
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   await new Promise((r) => setTimeout(r, 0));
 
@@ -1362,21 +1064,9 @@ test('P2-8: .test-status allows line wrapping in popup.css and popup.js syncs ti
   const longError =
     'API 请求失败（HTTP 403）：当前域名未被代理允许，请检查 Base URL 配置或企业防火墙策略';
   let testResp = { ok: false, error: longError };
-  const env = createPopupEnv({
-    testLlmResp: () => testResp
-  });
-  for (const id of ['llm-base-url', 'llm-api-key', 'llm-model', 'llm-presets', 'btn-test-llm', 'llm-test-status']) {
-    const el = env.documentMock.createElement(id.startsWith('btn-') ? 'button' : 'div');
-    el.id = id;
-    env.elements[id] = el;
-  }
+  const env = addPopupElements(createPopupEnv({ testLlmResp: () => testResp }), POPUP_LLM_PRESET_IDS);
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   // Error case sets both textContent and title
   env.elements['btn-test-llm'].dispatch('click');
@@ -1400,25 +1090,13 @@ test('P2-8: .test-status allows line wrapping in popup.css and popup.js syncs ti
 test('P3-2: probeEdgeConnection catch branch does not overwrite status badge after switching back to system engine', async () => {
   let rejectProbe;
   let disposed = 0;
-  const env = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
-  const testBtn = env.documentMock.createElement('button');
-  testBtn.id = 'btn-test-edge';
-  env.elements['btn-test-edge'] = testBtn;
-
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults,
+  const env = addPopupElements(createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } }), ['btn-test-edge']);
+  const testBtn = env.elements['btn-test-edge'];
+  initPopupEnv(env, {
     edgeDirect: {
       createDirectEdgeClient: () => ({
-        probeConnection: () =>
-          new Promise((_, reject) => {
-            rejectProbe = reject;
-          }),
-        dispose: () => {
-          disposed += 1;
-        }
+        probeConnection: () => new Promise((_, reject) => { rejectProbe = reject; }),
+        dispose: () => { disposed += 1; }
       })
     }
   });
@@ -1466,12 +1144,7 @@ test('P3-popup & P1-8: #opt-pdf-auto-open syncs and persists pdfAutoOpen setting
   pdfAutoOpenEl.id = 'opt-pdf-auto-open';
   env.elements['opt-pdf-auto-open'] = pdfAutoOpenEl;
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   // Initial state reflected from storage
   assert.equal(pdfAutoOpenEl.checked, false);
@@ -1633,12 +1306,7 @@ test('P3-popup & P1-8: #btn-open-local-pdf opens blank PDF viewer and handles fa
     return origSend(msg, cb);
   };
 
-  popup.initPopup({
-    document: env.documentMock,
-    window: env.windowMock,
-    chrome: env.chromeMock,
-    defaults
-  });
+  initPopupEnv(env);
 
   // Failure via resp.ok === false -> shows error, does not close
   env.elements['btn-open-local-pdf'].dispatch('click');
@@ -1664,4 +1332,433 @@ test('P3-popup & P1-8: #btn-open-local-pdf opens blank PDF viewer and handles fa
   env.elements['btn-open-local-pdf'].dispatch('click');
   assert.equal(env.elements['action-error'].style.display, 'none');
   assert.equal(env.isClosed(), true);
+});
+
+test('P2-19: voice preview error logs console.debug, and global pause/stop failures hide stale bar and refresh', async () => {
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args);
+
+  try {
+    let activeTabQueryCount = 0;
+    let activeTabResp = { ok: true, active: true, tabId: 42, frameId: 0, title: '测试标签页' };
+    let rejectRemoteControl = false;
+
+    const env = addPopupElements(
+      createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct', edgeVoiceName: 'zh-CN-XiaoxiaoNeural' } }),
+      ['btn-preview-voice', ...POPUP_GLOBAL_BAR_IDS]
+    );
+
+    const origRuntimeSend = env.chromeMock.runtime.sendMessage;
+    env.chromeMock.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === defaults.MSG.GET_ACTIVE_PLAYBACK_TAB) {
+        activeTabQueryCount += 1;
+        cb && cb(activeTabResp);
+        return;
+      }
+      return origRuntimeSend(msg, cb);
+    };
+
+    env.chromeMock.tabs.sendMessage = (_tabId, payload) => {
+      if (payload.type === defaults.MSG.GET_PLAYBACK_STATUS) {
+        return Promise.resolve({ ok: true, status: 'playing', hasLastSummary: false });
+      }
+      if (payload.type === defaults.MSG.REMOTE_CONTROL) {
+        if (rejectRemoteControl) {
+          return Promise.reject(new Error('Receiving end does not exist'));
+        }
+        return Promise.resolve({ ok: true, status: 'paused' });
+      }
+      return Promise.resolve({ ok: true });
+    };
+
+    popup.initPopup({
+      document: env.documentMock,
+      window: env.windowMock,
+      chrome: env.chromeMock,
+      defaults,
+      Audio: class { play() { return Promise.resolve(); } pause() {} },
+      URL: { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} },
+      edgeDirect: {
+        createDirectEdgeClient: () => ({
+          synthesize: () => Promise.reject(new Error('WS preview failure')),
+          dispose: () => {}
+        })
+      }
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(env.elements['global-player-bar'].style.display, 'flex');
+
+    // 1. Voice preview failure logs console.debug and shows action error
+    env.elements['btn-preview-voice'].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(env.elements['action-error'].style.display, 'block');
+    assert.ok(
+      debugLogs.some((args) => args.some((a) => String(a).includes('preview'))),
+      'previewSelectedVoice catch must log via console.debug'
+    );
+
+    // 2. Global pause failure hides stale bar and triggers refresh
+    const queriesBeforePause = activeTabQueryCount;
+    rejectRemoteControl = true;
+    activeTabResp = { ok: true, active: false };
+    env.elements['btn-global-pause'].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(env.elements['global-player-bar'].style.display, 'none');
+    assert.ok(activeTabQueryCount > queriesBeforePause, 'Global pause failure must refresh controls');
+
+    // 3. Re-activate bar, then test global stop failure hides stale bar and triggers refresh
+    const env2 = addPopupElements(createPopupEnv(), POPUP_GLOBAL_BAR_IDS);
+    let stopRefreshCount = 0;
+    const origSend2 = env2.chromeMock.runtime.sendMessage;
+    env2.chromeMock.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === defaults.MSG.GET_ACTIVE_PLAYBACK_TAB) {
+        stopRefreshCount += 1;
+        cb && cb(stopRefreshCount === 1 ? { ok: true, active: true, tabId: 99, frameId: 0, title: 'T2' } : { ok: true, active: false });
+        return;
+      }
+      return origSend2(msg, cb);
+    };
+    env2.chromeMock.tabs.sendMessage = (_tabId, payload) => {
+      if (payload.type === defaults.MSG.GET_PLAYBACK_STATUS) {
+        return Promise.resolve({ ok: true, status: 'playing', hasLastSummary: false });
+      }
+      if (payload.type === defaults.MSG.REMOTE_CONTROL) {
+        return Promise.reject(new Error('Tab closed'));
+      }
+      return Promise.resolve({ ok: true });
+    };
+    popup.initPopup({
+      document: env2.documentMock,
+      window: env2.windowMock,
+      chrome: env2.chromeMock,
+      defaults
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(env2.elements['global-player-bar'].style.display, 'flex');
+
+    env2.elements['btn-global-stop'].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(env2.elements['global-player-bar'].style.display, 'none');
+    assert.ok(stopRefreshCount >= 2, 'Global stop failure must refresh controls');
+  } finally {
+    console.debug = origDebug;
+  }
+});
+
+test('P2-22: popup branch coverage for voice preview (system/unsupported/empty/stale/onerror), global bar states, probe/test/clipboard edge cases', async () => {
+  const origDebug = console.debug;
+  console.debug = () => {};
+  try {
+    // 1. System voice preview (English sample + chrome.tts.speak throw)
+    {
+      const ttsCalls = [];
+      let shouldThrowTts = false;
+      const env = createPopupEnv({
+        storedSettings: { ttsEngine: 'system', voiceName: 'en-US-Voice', rate: 1.2, volume: 0.8 },
+        voices: [
+          { voiceName: 'en-US-Voice', lang: 'en-US', remote: false },
+          { voiceName: 'PlainVoice', lang: '', remote: true }
+        ]
+      });
+      const previewBtn = env.documentMock.createElement('button');
+      previewBtn.id = 'btn-preview-voice';
+      env.elements['btn-preview-voice'] = previewBtn;
+      env.chromeMock.tts = {
+        stop: () => ttsCalls.push('stop'),
+        speak: (text, opts) => {
+          if (shouldThrowTts) throw new Error('tts error');
+          ttsCalls.push({ text, opts });
+        }
+      };
+
+      initPopupEnv(env);
+      previewBtn.dispatch('click');
+      assert.equal(ttsCalls[0], 'stop');
+      assert.match(ttsCalls[1].text, /Hello, this is a preview/);
+
+      shouldThrowTts = true;
+      previewBtn.dispatch('click');
+      assert.equal(env.elements['action-error'].style.display, 'block');
+      assert.match(env.elements['action-error'].textContent, /系统语音试听失败/);
+    }
+
+    // 2. Edge preview: unsupported env, empty audioBytes, stale cancel via pagehide, and audio onerror/pause/revoke throws
+    {
+      const env = createPopupEnv({
+        storedSettings: { ttsEngine: 'edge-direct', edgeVoiceName: 'en-US-JennyNeural', volume: 'not-a-number' },
+        edgeVoices: [{ voiceName: 'en-US-JennyNeural', lang: 'en-US' }] // no label -> fallback label branch
+      });
+      const previewBtn = env.documentMock.createElement('button');
+      previewBtn.id = 'btn-preview-voice';
+      env.elements['btn-preview-voice'] = previewBtn;
+
+      // Unsupported environment (no edgeDirect / Audio)
+      initPopupEnv(env);
+      previewBtn.dispatch('click');
+      assert.match(env.elements['action-error'].textContent, /当前环境不支持在线试听/);
+
+      // With edgeDirect: empty audioBytes -> catch, then stale cancel, then audio.onerror + throwing cleanup
+      let synthMode = 'empty';
+      let resolvePending = null;
+      let createdAudio = null;
+      class ThrowingAudio {
+        constructor(src) {
+          this.src = src;
+          this.volume = 1;
+          createdAudio = this;
+        }
+        play() {
+          return Promise.resolve();
+        }
+        pause() {
+          throw new Error('pause err');
+        }
+      }
+
+      const env2 = createPopupEnv({
+        storedSettings: { ttsEngine: 'edge-direct', edgeVoiceName: '', volume: Number.NaN }
+      });
+      const previewBtn2 = env2.documentMock.createElement('button');
+      previewBtn2.id = 'btn-preview-voice';
+      env2.elements['btn-preview-voice'] = previewBtn2;
+
+      popup.initPopup({
+        document: env2.documentMock,
+        window: env2.windowMock,
+        chrome: env2.chromeMock,
+        defaults,
+        Audio: ThrowingAudio,
+        URL: {
+          createObjectURL: () => 'blob:p22',
+          revokeObjectURL: () => {
+            throw new Error('revoke err');
+          }
+        },
+        edgeDirect: {
+          createDirectEdgeClient: () => ({
+            synthesize: () => {
+              if (synthMode === 'empty') return Promise.resolve({ audioBytes: null });
+              if (synthMode === 'pending') {
+                return new Promise((r) => {
+                  resolvePending = r;
+                });
+              }
+              return Promise.resolve({ audioBytes: new Uint8Array([1, 2]) });
+            },
+            dispose: () => {}
+          })
+        }
+      });
+
+      // Empty audioBytes
+      previewBtn2.dispatch('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.match(env2.elements['action-error'].textContent, /音色试听失败/);
+
+      // Pending synthesize cancelled by pagehide -> stale result ignored
+      synthMode = 'pending';
+      previewBtn2.dispatch('click');
+      env2.windowMock.dispatch('pagehide');
+      resolvePending({ audioBytes: new Uint8Array([7]) });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(createdAudio, null, 'Cancelled preview must not create Audio');
+
+      // Normal play -> trigger onerror -> stopVoicePreview tolerates pause/revoke throws
+      synthMode = 'ok';
+      previewBtn2.dispatch('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(createdAudio);
+      assert.equal(createdAudio.volume, 1, 'Non-finite volume must default to 1');
+      createdAudio.onerror();
+      assert.equal(previewBtn2.textContent, '🔊 试听');
+    }
+
+    // 3. Global bar: active=false, status=idle, status=paused, GET_PLAYBACK_STATUS reject, and null tabId no-op clicks
+    {
+      for (const scenario of ['lastError', 'inactive', 'idle', 'paused', 'reject']) {
+        const env = addPopupElements(createPopupEnv(), POPUP_GLOBAL_BAR_IDS);
+        const origSend = env.chromeMock.runtime.sendMessage;
+        env.chromeMock.runtime.sendMessage = (msg, cb) => {
+          if (msg.type === defaults.MSG.GET_ACTIVE_PLAYBACK_TAB) {
+            if (scenario === 'lastError') {
+              env.chromeMock.runtime.lastError = { message: 'bg err' };
+              cb && cb(undefined);
+              env.chromeMock.runtime.lastError = null;
+              return;
+            }
+            if (scenario === 'inactive') {
+              cb && cb({ ok: true, active: false });
+              return;
+            }
+            cb && cb({ ok: true, active: true, tabId: 7, title: '' });
+            return;
+          }
+          return origSend(msg, cb);
+        };
+        env.chromeMock.tabs.sendMessage = (_tabId, payload) => {
+          if (payload.type === defaults.MSG.GET_PLAYBACK_STATUS) {
+            if (scenario === 'reject') return Promise.reject(new Error('no receiver'));
+            if (scenario === 'idle') return Promise.resolve({ ok: true, status: 'idle', hasLastSummary: false });
+            if (scenario === 'paused') return Promise.resolve({ ok: true, status: 'paused', hasLastSummary: false });
+          }
+          return Promise.resolve({ ok: true });
+        };
+
+        initPopupEnv(env);
+        await new Promise((r) => setTimeout(r, 10));
+
+        if (scenario === 'paused') {
+          assert.equal(env.elements['global-player-bar'].style.display, 'flex');
+          assert.equal(env.elements['btn-global-pause'].textContent, '继续');
+          assert.match(env.elements['global-player-title'].textContent, /已暂停：网页内容/);
+        } else if (scenario !== 'lastError') {
+          assert.equal(env.elements['global-player-bar'].style.display, 'none');
+          // Clicking global controls when globalPlaybackTabId is null is a safe no-op
+          env.elements['btn-global-pause'].dispatch('click');
+          env.elements['btn-global-stop'].dispatch('click');
+          env.elements['btn-global-focus'].dispatch('click');
+        }
+      }
+    }
+
+    // 4. probeEdgeConnection (no edgeDirect fallback, ok without latency, ok=false, stale switch),
+    //    testLlmConnection (lastError, ok without latency, fail without error), clipboard missing API, preset click on active
+    {
+      const env = createPopupEnv({
+        storedSettings: { ttsEngine: 'edge-direct' }
+      });
+      for (const [id, tag] of [
+        ['btn-test-edge', 'button'],
+        ['btn-test-llm', 'button'],
+        ['llm-test-status', 'div'],
+        ['llm-presets', 'div']
+      ]) {
+        const el = env.documentMock.createElement(tag);
+        el.id = id;
+        env.elements[id] = el;
+      }
+      const clipEl = env.documentMock.createElement('input');
+      clipEl.type = 'checkbox';
+      clipEl.id = 'opt-clipboard-compat';
+      env.elements['opt-clipboard-compat'] = clipEl;
+      env.chromeMock.permissions = {
+        contains: (_p, cb) => {
+          env.chromeMock.runtime.lastError = { message: 'perm err' };
+          cb && cb(true);
+          env.chromeMock.runtime.lastError = null;
+        }
+      };
+
+      let testLlmMode = 'lastError';
+      const origSend = env.chromeMock.runtime.sendMessage;
+      env.chromeMock.runtime.sendMessage = (msg, cb) => {
+        if (msg.type === defaults.MSG.TEST_LLM_CONNECTION) {
+          if (testLlmMode === 'lastError') {
+            env.chromeMock.runtime.lastError = { message: '' };
+            cb && cb(undefined);
+            env.chromeMock.runtime.lastError = null;
+            return;
+          }
+          if (testLlmMode === 'okNoLatency') {
+            cb && cb({ ok: true });
+            return;
+          }
+          cb && cb({ ok: false });
+          return;
+        }
+        return origSend(msg, cb);
+      };
+
+      // Probe without edgeDirect -> falls back to checkEdgeHealth
+      initPopupEnv(env);
+      env.elements['btn-test-edge'].dispatch('click');
+      assert.match(env.elements['edge-status'].textContent, /直连就绪|检测中/);
+
+      // Clipboard change when permissions.request is missing -> resets checked to false
+      clipEl.checked = true;
+      clipEl.dispatch('change');
+      assert.equal(clipEl.checked, false);
+
+      // Clipboard change when permissions API is null -> resets checked to false
+      env.chromeMock.permissions = null;
+      clipEl.checked = true;
+      clipEl.dispatch('change');
+      assert.equal(clipEl.checked, false);
+
+      // Clicking active preset button is a no-op
+      const activePreset = env.elements['llm-presets'].children.find((b) => b.className.includes('active'));
+      if (activePreset) activePreset.dispatch('click');
+
+      // testLlmConnection: lastError -> ok without latencyMs -> fail without error
+      env.elements['btn-test-llm'].dispatch('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.match(env.elements['llm-test-status'].textContent, /后台无响应/);
+
+      testLlmMode = 'okNoLatency';
+      env.elements['btn-test-llm'].dispatch('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(env.elements['llm-test-status'].textContent, '● 连接成功');
+
+      testLlmMode = 'failNoMsg';
+      env.elements['btn-test-llm'].dispatch('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.match(env.elements['llm-test-status'].textContent, /连接失败/);
+
+      // Probe with edgeDirect: ok without latency, ok=false, and stale engine switch
+      let probeResp = { ok: true };
+      const env3 = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
+      const testEdge3 = env3.documentMock.createElement('button');
+      testEdge3.id = 'btn-test-edge';
+      env3.elements['btn-test-edge'] = testEdge3;
+      popup.initPopup({
+        document: env3.documentMock,
+        window: env3.windowMock,
+        chrome: env3.chromeMock,
+        defaults,
+        edgeDirect: {
+          createDirectEdgeClient: () => ({
+            probeConnection: async () => probeResp,
+            dispose: () => {}
+          })
+        }
+      });
+      env3.elements['btn-test-edge'].dispatch('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(env3.elements['edge-status'].textContent, '● 直连已连通');
+
+      probeResp = { ok: false };
+      env3.elements['btn-test-edge'].dispatch('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.match(env3.elements['edge-status'].textContent, /握手失败/);
+
+      // Switch to system engine while probe is resolving -> ignores stale probe result
+      let resolveProbe = null;
+      const env4 = createPopupEnv({ storedSettings: { ttsEngine: 'edge-direct' } });
+      const testEdge4 = env4.documentMock.createElement('button');
+      testEdge4.id = 'btn-test-edge';
+      env4.elements['btn-test-edge'] = testEdge4;
+      popup.initPopup({
+        document: env4.documentMock,
+        window: env4.windowMock,
+        chrome: env4.chromeMock,
+        defaults,
+        edgeDirect: {
+          createDirectEdgeClient: () => ({
+            probeConnection: () => new Promise((r) => { resolveProbe = r; }),
+            dispose: () => {}
+          })
+        }
+      });
+      env4.elements['btn-test-edge'].dispatch('click');
+      env4.elements['engine-select'].value = 'system';
+      env4.elements['engine-select'].dispatch('change');
+      resolveProbe({ ok: true, latencyMs: 50 });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(env4.elements['edge-status'].textContent, '纯离线模式');
+    }
+  } finally {
+    console.debug = origDebug;
+  }
 });

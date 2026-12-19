@@ -256,7 +256,8 @@
           if (typeof event.data === 'string') {
             const { path, body } = protocol.parseTextFrame(event.data);
             if (path === 'audio.metadata' && body) {
-              const parsed = JSON.parse(body);
+              let parsed = null;
+              try { parsed = JSON.parse(body); } catch (err) { console.debug('[ChromeReader EdgeDirect] Invalid audio.metadata JSON:', err); }
               const list = Array.isArray(parsed && parsed.Metadata) ? parsed.Metadata : [];
               for (const item of list) {
                 if (item && item.Type === 'WordBoundary' && item.Data) {
@@ -408,40 +409,35 @@
     };
 
     async function synthesize({ text, voice, rate = 1.0, pitch = 1.0, signal, includeBase64 = true }) {
-      const rawText = String(text || '');
-      const leadingWs = rawText.length - rawText.trimStart().length;
+      const rawText = String(text || ''), leadingWs = rawText.length - rawText.trimStart().length;
       const { cleanText, safeVoice, cacheKey } = buildCacheKey({ text: rawText, voice, rate, pitch });
       if (!cleanText) throw createEdgeError('EMPTY_TEXT', 'Empty text', { offline: false });
       if (signal && signal.aborted) throw createAbortError();
-
       const cached = cache.get(cacheKey);
       if (cached) return formatSynthResult(cached, leadingWs, includeBase64);
 
       let flight = inFlight.get(cacheKey);
-      if (!flight) {
-        const controller = new AbortController();
-        const chunks = [], boundaries = [];
+      if (!flight || flight.controller.signal.aborted) {
+        const controller = new AbortController(), chunks = [], boundaries = [];
         let totalBytes = 0;
-        const promise = synthesizeStream({
+        const created = { controller, promise: null, waiters: 0 };
+        created.promise = synthesizeStream({
           text: cleanText, voice: safeVoice, rate, pitch, signal: controller.signal, emitBase64: false, priority: 'normal',
           onEvent: (ev) => {
             if (ev.type === 'audio' && ev.bytes) { chunks.push(ev.bytes); totalBytes += ev.bytes.byteLength; }
-            else if (ev.type === 'boundary') {
-              boundaries.push({ offsetMs: ev.offsetMs, durationMs: ev.durationMs, charIndex: ev.charIndex, length: ev.length, text: ev.text });
-            }
+            else if (ev.type === 'boundary') boundaries.push({ offsetMs: ev.offsetMs, durationMs: ev.durationMs, charIndex: ev.charIndex, length: ev.length, text: ev.text });
           }
         })
           .then(() => cache.get(cacheKey) || { audioBytes: mergeUint8Arrays(chunks, totalBytes), boundaries })
-          .finally(() => inFlight.delete(cacheKey));
-        flight = { controller, promise, waiters: 0 };
-        inFlight.set(cacheKey, flight);
+          .finally(() => { if (inFlight.get(cacheKey) === created) inFlight.delete(cacheKey); });
+        inFlight.set(cacheKey, flight = created);
       }
 
       flight.waiters += 1;
       const entry = await new Promise((resolve, reject) => {
         const onAbort = () => {
           flight.waiters -= 1;
-          if (flight.waiters <= 0) flight.controller.abort();
+          if (flight.waiters <= 0) { if (inFlight.get(cacheKey) === flight) inFlight.delete(cacheKey); flight.controller.abort(); }
           reject(createAbortError());
         };
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
@@ -453,38 +449,45 @@
       return formatSynthResult(entry, leadingWs, includeBase64);
     }
 
-    async function probeConnection({ timeoutMs = 6000 } = {}) {
-      await ensureRulesOnce();
-      const attempt = () => new Promise((resolve) => {
-        const startedAt = Date.now();
-        let settled = false, ws = null;
-        const finish = (res) => {
-          if (settled) return;
-          settled = true; clearTimeout(timer);
-          try { if (ws && ws.readyState < 2) ws.close(1000, 'probe done'); } catch {}
-          resolve(res);
-        };
-        const timer = setTimeout(() => finish({ ok: false, code: 'TIMEOUT', error: 'Edge 握手超时' }), timeoutMs);
-        try { ws = new WebSocketImpl(protocol.buildEdgeWsUrl(clockSkewSeconds)); }
-        catch (err) { return finish({ ok: false, code: 'WS_CTOR_ERROR', error: (err && err.message) || 'WebSocket 创建失败' }); }
-        ws.onopen = () => finish({ ok: true, latencyMs: Math.max(0, Date.now() - startedAt) });
-        ws.onerror = () => setTimeout(() => finish({ ok: false, code: 'WS_CONNECT_ERROR', error: 'Edge 握手失败' }), 30);
-        ws.onclose = (ev) => finish({ ok: false, code: 'WS_CLOSE_ERROR', closeCode: (ev && ev.code) || 0, error: 'Edge 握手失败' });
-      });
-      const first = await attempt();
-      return first.ok ? first : (await calibrateClockSkew()) ? attempt() : first;
+    async function probeConnection({ timeoutMs = 6000, signal } = {}) {
+      const abortedRes = () => ({ ok: false, code: 'ABORTED', error: 'Edge 探测已取消' });
+      if (signal && signal.aborted) return abortedRes();
+      const probeAc = new AbortController(), onOuterAbort = () => probeAc.abort();
+      if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
+      activeControllers.add(probeAc);
+      try {
+        await ensureRulesOnce();
+        if (probeAc.signal.aborted) return abortedRes();
+        const attempt = () => new Promise((resolve) => {
+          if (probeAc.signal.aborted) return resolve(abortedRes());
+          const startedAt = Date.now();
+          let settled = false, ws = null, errorTimer = null;
+          const finish = (res) => {
+            if (settled) return;
+            settled = true; clearTimeout(timer); clearTimeout(errorTimer); errorTimer = null;
+            probeAc.signal.removeEventListener('abort', onAbort);
+            if (ws) { ws.onopen = ws.onerror = ws.onclose = null; try { if (ws.readyState < 2) ws.close(1000, 'probe done'); } catch {} }
+            resolve(res);
+          };
+          const onAbort = () => finish(abortedRes());
+          probeAc.signal.addEventListener('abort', onAbort, { once: true });
+          const timer = setTimeout(() => finish({ ok: false, code: 'TIMEOUT', error: 'Edge 握手超时' }), timeoutMs);
+          try { ws = new WebSocketImpl(protocol.buildEdgeWsUrl(clockSkewSeconds)); }
+          catch (err) { return finish({ ok: false, code: 'WS_CTOR_ERROR', error: (err && err.message) || 'WebSocket 创建失败' }); }
+          ws.onopen = () => finish({ ok: true, latencyMs: Math.max(0, Date.now() - startedAt) });
+          ws.onerror = () => { if (!errorTimer) errorTimer = setTimeout(() => finish({ ok: false, code: 'WS_CONNECT_ERROR', error: 'Edge 握手失败' }), 30); };
+          ws.onclose = (ev) => finish({ ok: false, code: 'WS_CLOSE_ERROR', closeCode: (ev && ev.code) || 0, error: 'Edge 握手失败' });
+        });
+        const first = await attempt();
+        if (first.ok || probeAc.signal.aborted) return first;
+        return (await calibrateClockSkew(probeAc.signal)) && !probeAc.signal.aborted ? attempt() : (probeAc.signal.aborted ? abortedRes() : first);
+      } finally { activeControllers.delete(probeAc); if (signal) signal.removeEventListener('abort', onOuterAbort); }
     }
 
     return {
       getVoices: () => CURATED_VOICES, ensureRules: ensureRulesOnce,
-      getCached: (q) => cache.get(buildCacheKey(q).cacheKey) || null,
-      clearCache: () => cache.clear(),
-      dispose: () => {
-        cache.clear();
-        for (const ac of activeControllers) ac.abort();
-        for (const flight of inFlight.values()) flight.controller.abort();
-        activeControllers.clear(); inFlight.clear();
-      },
+      getCached: (q) => cache.get(buildCacheKey(q).cacheKey) || null, clearCache: () => cache.clear(),
+      dispose: () => { cache.clear(); for (const ac of activeControllers) ac.abort(); for (const f of inFlight.values()) f.controller.abort(); activeControllers.clear(); inFlight.clear(); },
       synthesizeStream, synthesize, probeConnection
     };
   }

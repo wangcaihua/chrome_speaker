@@ -1,319 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import esbuild from 'esbuild';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
+import { loadSrcModule } from './helpers/load-src.mjs';
+import { StubElement, createStubDocument, installDomGlobals } from './helpers/dom-mock.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
+function loadModule(relPath, mocks = null) {
+  return loadSrcModule(relPath, mocks ? { mocks, fresh: true } : {});
+}
 
-function loadModule(relPath) {
-  const built = esbuild.buildSync({
-    entryPoints: [path.resolve(__dirname, relPath)],
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'node',
-    external: ['obsidian']
+function createPanel(overrides = {}, mocks = null) {
+  const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts', mocks);
+  const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
+  const defaultSettings = createDefaultSettings();
+  return new ReaderPopupPanel({
+    getSettings: () => defaultSettings,
+    updateSettings: async () => {},
+    getSystemVoices: () => [],
+    previewVoice: async () => {},
+    probeEdge: async () => ({ ok: true, latencyMs: 10 }),
+    getPlaybackStatus: () => ({ active: false, isPlaying: false, currentIndex: 0, total: 0 }),
+    hasSummaryArchive: () => false,
+    onTogglePause: () => {},
+    onStop: () => {},
+    onRestoreSummary: () => {},
+    ...overrides
   });
-  const mod = { exports: {} };
-  const fn = new Function('exports', 'require', 'module', built.outputFiles[0].text);
-  fn(mod.exports, require, mod);
-  return mod.exports;
-}
-
-// ---------------------------------------------------------------------------
-// Lightweight DOM stub for testing ReaderPopupPanel in pure Node.js
-// ---------------------------------------------------------------------------
-function createClassList(el) {
-  const getClasses = () =>
-    String(el.className || '')
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-  return {
-    contains(cls) {
-      return getClasses().includes(cls);
-    },
-    add(...clsList) {
-      const set = new Set(getClasses());
-      for (const c of clsList) set.add(c);
-      el.className = Array.from(set).join(' ');
-    },
-    remove(...clsList) {
-      const set = new Set(getClasses());
-      for (const c of clsList) set.delete(c);
-      el.className = Array.from(set).join(' ');
-    },
-    toggle(cls, force) {
-      const has = this.contains(cls);
-      const next = force === undefined ? !has : Boolean(force);
-      if (next) this.add(cls);
-      else this.remove(cls);
-      return next;
-    }
-  };
-}
-
-class StubTextNode {
-  constructor(text) {
-    this.nodeType = 3;
-    this.textContent = String(text ?? '');
-    this.parentNode = null;
-  }
-}
-
-class StubElement {
-  constructor(tagName) {
-    this.nodeType = 1;
-    this.tagName = String(tagName || 'div').toUpperCase();
-    this.id = '';
-    this.className = '';
-    this.type = '';
-    this.value = '';
-    this.checked = false;
-    this.disabled = false;
-    this.selected = false;
-    this.open = false;
-    this.min = '';
-    this.max = '';
-    this.step = '';
-    this.title = '';
-    this.placeholder = '';
-    this.dataset = {};
-    this.attributes = {};
-    this.style = {};
-    this.children = [];
-    this.childNodes = [];
-    this.parentNode = null;
-    this.shadowRoot = null;
-    this._listeners = new Map();
-    this._textContent = '';
-    this._innerHTMLHistory = [];
-    this.classList = createClassList(this);
-  }
-
-  get textContent() {
-    if (this.childNodes.length === 0) return this._textContent;
-    return this.childNodes.map((c) => c.textContent || '').join('');
-  }
-
-  set textContent(val) {
-    this.childNodes = [];
-    this.children = [];
-    this._textContent = String(val ?? '');
-  }
-
-  get innerHTML() {
-    return this._innerHTMLHistory[this._innerHTMLHistory.length - 1] || '';
-  }
-
-  set innerHTML(html) {
-    const raw = String(html ?? '');
-    this._innerHTMLHistory.push(raw);
-    this.childNodes = [];
-    this.children = [];
-    this._textContent = '';
-    parseHtmlInto(this, raw);
-  }
-
-  get options() {
-    return this.children.filter((c) => c.tagName === 'OPTION');
-  }
-
-  appendChild(node) {
-    if (!node) return node;
-    if (node.parentNode) {
-      node.parentNode.removeChild(node);
-    }
-    node.parentNode = this;
-    this.childNodes.push(node);
-    if (node.nodeType === 1) {
-      this.children.push(node);
-      if (this.tagName === 'SELECT' && node.tagName === 'OPTION' && node.selected) {
-        this.value = node.value;
-      }
-    }
-    return node;
-  }
-
-  removeChild(node) {
-    const idx = this.childNodes.indexOf(node);
-    if (idx !== -1) this.childNodes.splice(idx, 1);
-    const cIdx = this.children.indexOf(node);
-    if (cIdx !== -1) this.children.splice(cIdx, 1);
-    node.parentNode = null;
-    return node;
-  }
-
-  remove() {
-    if (this.parentNode) this.parentNode.removeChild(this);
-  }
-
-  contains(target) {
-    if (target === this) return true;
-    for (const c of this.childNodes) {
-      if (c === target) return true;
-      if (c.nodeType === 1 && c.contains(target)) return true;
-    }
-    return false;
-  }
-
-  setAttribute(name, value) {
-    const strVal = String(value ?? '');
-    this.attributes[name] = strVal;
-    if (name === 'id') this.id = strVal;
-    else if (name === 'class') this.className = strVal;
-    else if (name === 'type') this.type = strVal;
-    else if (name === 'value') this.value = strVal;
-    else if (name === 'min') this.min = strVal;
-    else if (name === 'max') this.max = strVal;
-    else if (name === 'step') this.step = strVal;
-    else if (name === 'checked') this.checked = true;
-    else if (name === 'selected') this.selected = true;
-    else if (name === 'open') this.open = true;
-    else if (name === 'style') {
-      for (const decl of strVal.split(';')) {
-        const [k, v] = decl.split(':');
-        if (k && v !== undefined) {
-          const camel = k.trim().replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-          this.style[camel] = v.trim();
-        }
-      }
-    } else if (name.startsWith('data-')) {
-      const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-      this.dataset[key] = strVal;
-    }
-  }
-
-  getAttribute(name) {
-    return this.attributes[name] ?? null;
-  }
-
-  attachShadow() {
-    this.shadowRoot = new StubElement('shadow-root');
-    return this.shadowRoot;
-  }
-
-  addEventListener(type, fn) {
-    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
-    this._listeners.get(type).add(fn);
-  }
-
-  removeEventListener(type, fn) {
-    this._listeners.get(type)?.delete(fn);
-  }
-
-  dispatchEvent(evt) {
-    const type = typeof evt === 'string' ? evt : evt.type;
-    const eventObj = typeof evt === 'string' ? { type, target: this } : { target: this, ...evt };
-    const fns = this._listeners.get(type);
-    if (!fns) return;
-    for (const fn of Array.from(fns)) {
-      fn(eventObj);
-    }
-  }
-
-  click() {
-    this.dispatchEvent('click');
-  }
-
-  getBoundingClientRect() {
-    return { left: 100, right: 400, top: 40, bottom: 70, width: 300, height: 30 };
-  }
-
-  _matches(selector) {
-    const sel = selector.trim();
-    if (sel.startsWith('#')) return this.id === sel.slice(1);
-    if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
-    if (sel.includes('.')) {
-      const [tag, cls] = sel.split('.');
-      return this.tagName === tag.toUpperCase() && this.classList.contains(cls);
-    }
-    return this.tagName === sel.toUpperCase();
-  }
-
-  querySelectorAll(selector) {
-    const results = [];
-    const walk = (node) => {
-      for (const child of node.children) {
-        if (child._matches(selector)) results.push(child);
-        walk(child);
-      }
-    };
-    walk(this);
-    return results;
-  }
-
-  querySelector(selector) {
-    return this.querySelectorAll(selector)[0] || null;
-  }
-}
-
-const VOID_TAGS = new Set(['INPUT', 'BR', 'HR', 'IMG', 'META', 'LINK']);
-
-function parseHtmlInto(root, html) {
-  const tokenRe = /<\/?([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
-  const stack = [root];
-  let m;
-  while ((m = tokenRe.exec(html)) !== null) {
-    const [full, tagName, attrStr, text] = m;
-    const parent = stack[stack.length - 1];
-    if (text !== undefined) {
-      if (text.trim()) {
-        parent.appendChild(new StubTextNode(text));
-      }
-      continue;
-    }
-    if (full.startsWith('</')) {
-      if (stack.length > 1) stack.pop();
-      continue;
-    }
-    const el = new StubElement(tagName);
-    const selfClosing = full.endsWith('/>') || VOID_TAGS.has(el.tagName);
-    const attrRe = /([a-zA-Z0-9_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-    let am;
-    while ((am = attrRe.exec(attrStr || '')) !== null) {
-      const attrName = am[1];
-      if (!attrName || attrName === '/') continue;
-      const attrVal = am[2] ?? am[3] ?? am[4] ?? '';
-      el.setAttribute(attrName, attrVal);
-    }
-    parent.appendChild(el);
-    if (!selfClosing) {
-      stack.push(el);
-    }
-  }
-}
-
-function installDomGlobals() {
-  const body = new StubElement('body');
-  const docListeners = new Map();
-  const doc = {
-    body,
-    createElement: (tag) => new StubElement(tag),
-    createTextNode: (text) => new StubTextNode(text),
-    getElementById: (id) => body.querySelector(`#${id}`),
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
-    }
-  };
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
-  globalThis.document = doc;
-  globalThis.window = { innerWidth: 1280, innerHeight: 800 };
-  return {
-    document: doc,
-    restore() {
-      globalThis.document = prevDoc;
-      globalThis.window = prevWin;
-    }
-  };
 }
 
 async function flushMicrotasks() {
@@ -327,7 +37,6 @@ async function flushMicrotasks() {
 test('[CR-01] static skeleton HTML has no dynamic/XSS interpolation and assigns values via DOM API', () => {
   const env = installDomGlobals();
   try {
-    const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts');
     const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
     const settings = createDefaultSettings();
     // Inject malicious strings into settings fields
@@ -339,17 +48,11 @@ test('[CR-01] static skeleton HTML has no dynamic/XSS interpolation and assigns 
     settings.llmTemperature = 0.7;
     settings.llmMaxTokens = 1234;
 
-    const panel = new ReaderPopupPanel({
+    const panel = createPanel({
       getSettings: () => settings,
-      updateSettings: async () => {},
-      getSystemVoices: () => [],
-      previewVoice: async () => {},
       probeEdge: async () => ({ ok: true, latencyMs: 42 }),
       getPlaybackStatus: () => ({ active: true, isPlaying: true, currentIndex: 2, total: 9 }),
-      hasSummaryArchive: () => true,
-      onTogglePause: () => {},
-      onStop: () => {},
-      onRestoreSummary: () => {}
+      hasSummaryArchive: () => true
     });
 
     const anchor = env.document.createElement('button');
@@ -391,17 +94,9 @@ test('[CR-01] static skeleton HTML has no dynamic/XSS interpolation and assigns 
     const settings2 = createDefaultSettings();
     settings2.ttsEngine = 'system';
     settings2.rate = 0.8;
-    const panel2 = new ReaderPopupPanel({
+    const panel2 = createPanel({
       getSettings: () => settings2,
-      updateSettings: async () => {},
-      getSystemVoices: () => [],
-      previewVoice: async () => {},
-      probeEdge: async () => ({ ok: true, latencyMs: 1 }),
-      getPlaybackStatus: () => ({ active: false, isPlaying: false, currentIndex: 0, total: 0 }),
-      hasSummaryArchive: () => false,
-      onTogglePause: () => {},
-      onStop: () => {},
-      onRestoreSummary: () => {}
+      probeEdge: async () => ({ ok: true, latencyMs: 1 })
     });
     panel2.show(anchor);
     const panelEl2 = env.document
@@ -421,7 +116,6 @@ test('[CR-01] static skeleton HTML has no dynamic/XSS interpolation and assigns 
 test('[CR-02] refreshIfOpen only updates playback bar without rebuilding form DOM or losing state', () => {
   const env = installDomGlobals();
   try {
-    const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts');
     const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
     const settings = createDefaultSettings();
     let status = { active: true, isPlaying: true, currentIndex: 0, total: 5 };
@@ -429,12 +123,8 @@ test('[CR-02] refreshIfOpen only updates playback bar without rebuilding form DO
     let pauseCalls = 0;
     let stopCalls = 0;
 
-    const panel = new ReaderPopupPanel({
+    const panel = createPanel({
       getSettings: () => settings,
-      updateSettings: async () => {},
-      getSystemVoices: () => [],
-      previewVoice: async () => {},
-      probeEdge: async () => ({ ok: true, latencyMs: 10 }),
       getPlaybackStatus: () => status,
       hasSummaryArchive: () => hasArchive,
       onTogglePause: () => {
@@ -442,8 +132,7 @@ test('[CR-02] refreshIfOpen only updates playback bar without rebuilding form DO
       },
       onStop: () => {
         stopCalls += 1;
-      },
-      onRestoreSummary: () => {}
+      }
     });
 
     const anchor = env.document.createElement('button');
@@ -494,7 +183,6 @@ test('[CR-02] refreshIfOpen only updates playback bar without rebuilding form DO
 test('[CR-15] renders all 5 highlight themes including rose, uses SETTING_LIMITS, and preserves provider keys via switchLlmProvider', async () => {
   const env = installDomGlobals();
   try {
-    const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts');
     const { createDefaultSettings, HIGHLIGHT_THEME_LIST, SETTING_LIMITS } = loadModule(
       '../src/settings-helpers.ts'
     );
@@ -504,19 +192,11 @@ test('[CR-15] renders all 5 highlight themes including rose, uses SETTING_LIMITS
     settings.llmModel = 'gpt-4o';
     settings.llmApiKey = 'sk-openai-secret';
 
-    const panel = new ReaderPopupPanel({
+    const panel = createPanel({
       getSettings: () => settings,
       updateSettings: async (patch) => {
         settings = { ...settings, ...patch };
-      },
-      getSystemVoices: () => [],
-      previewVoice: async () => {},
-      probeEdge: async () => ({ ok: true, latencyMs: 10 }),
-      getPlaybackStatus: () => ({ active: false, isPlaying: false, currentIndex: 0, total: 0 }),
-      hasSummaryArchive: () => false,
-      onTogglePause: () => {},
-      onStop: () => {},
-      onRestoreSummary: () => {}
+      }
     });
 
     panel.show(env.document.createElement('button'));
@@ -584,7 +264,6 @@ test('[CR-21] hide() and dispose() clear anchorEl and dispose() aborts in-flight
   const env = installDomGlobals();
   const prevFetch = globalThis.fetch;
   try {
-    const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts');
     const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
     const settings = createDefaultSettings();
     settings.llmApiKey = 'sk-test-key';
@@ -606,22 +285,14 @@ test('[CR-21] hide() and dispose() clear anchorEl and dispose() aborts in-flight
       });
     };
 
-    const panel = new ReaderPopupPanel({
+    const panel = createPanel({
       getSettings: () => settings,
-      updateSettings: async () => {},
-      getSystemVoices: () => [],
-      previewVoice: async () => {},
       probeEdge: (signal) => {
         capturedProbeSignal = signal;
         return new Promise((resolve) => {
           resolveProbe = resolve;
         });
-      },
-      getPlaybackStatus: () => ({ active: false, isPlaying: false, currentIndex: 0, total: 0 }),
-      hasSummaryArchive: () => false,
-      onTogglePause: () => {},
-      onStop: () => {},
-      onRestoreSummary: () => {}
+      }
     });
 
     const anchor = env.document.createElement('button');
@@ -673,27 +344,16 @@ test('[CR-23] probeEdge, previewVoice, and updateSettings rejections are caught 
   process.on('unhandledRejection', onUnhandled);
 
   try {
-    const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts');
-    const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
-    const settings = createDefaultSettings();
-
-    const panel = new ReaderPopupPanel({
-      getSettings: () => settings,
+    const panel = createPanel({
       updateSettings: async () => {
         throw new Error('disk write failed');
       },
-      getSystemVoices: () => [],
       previewVoice: async () => {
         throw new Error('audio failed');
       },
       probeEdge: async () => {
         throw new Error('network down');
-      },
-      getPlaybackStatus: () => ({ active: false, isPlaying: false, currentIndex: 0, total: 0 }),
-      hasSummaryArchive: () => false,
-      onTogglePause: () => {},
-      onStop: () => {},
-      onRestoreSummary: () => {}
+      }
     });
 
     panel.show(env.document.createElement('button'));
@@ -736,23 +396,8 @@ test('[CR-23] probeEdge, previewVoice, and updateSettings rejections are caught 
 test('[RV-03][RV-04] playback bar distinguishes finished (✓ 已读完 / 重播) from paused (⏸ 已暂停 / 继续) and playing', () => {
   const env = installDomGlobals();
   try {
-    const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts');
-    const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
-    const settings = createDefaultSettings();
     let status = { active: true, isPlaying: true, currentIndex: 1, total: 5, finished: false };
-
-    const panel = new ReaderPopupPanel({
-      getSettings: () => settings,
-      updateSettings: async () => {},
-      getSystemVoices: () => [],
-      previewVoice: async () => {},
-      probeEdge: async () => ({ ok: true, latencyMs: 10 }),
-      getPlaybackStatus: () => status,
-      hasSummaryArchive: () => false,
-      onTogglePause: () => {},
-      onStop: () => {},
-      onRestoreSummary: () => {}
-    });
+    const panel = createPanel({ getPlaybackStatus: () => status });
 
     panel.show(env.document.createElement('button'));
     const host = env.document.getElementById('obsidian-reader-popup-host');
@@ -785,6 +430,352 @@ test('[RV-03][RV-04] playback bar distinguishes finished (✓ 已读完 / 重播
     panel.refreshIfOpen();
     assert.equal(titleEl.textContent, '✓ 已读完');
     assert.equal(pauseBtn.textContent, '重播');
+
+    panel.dispose();
+  } finally {
+    env.restore();
+  }
+});
+
+test('P1-9: ReaderPopupPanel mounts into popout anchor ownerDocument.body and positions using ownerDocument.defaultView', () => {
+  const env = installDomGlobals();
+  const { document: popoutDoc, body: popoutBody, docListeners: popoutDocListeners } = createStubDocument({
+    width: 700,
+    height: 500
+  });
+
+  try {
+    const panel = createPanel();
+
+    const popoutAnchor = new StubElement('button');
+    popoutAnchor.ownerDocument = popoutDoc;
+    popoutAnchor.getBoundingClientRect = () => ({ left: 700, top: 20, right: 760, bottom: 44 });
+
+    panel.show(popoutAnchor);
+    assert.ok(
+      popoutBody.querySelector('#obsidian-reader-popup-host'),
+      'popup host must mount inside popout ownerDocument.body'
+    );
+    assert.equal(
+      globalThis.document.body.querySelector('#obsidian-reader-popup-host'),
+      null,
+      'popup host must not mount inside main document.body when anchor is in popout window'
+    );
+    assert.equal(popoutDocListeners.get('mousedown')?.size, 1, 'outside mousedown must bind on popoutDoc');
+
+    // Panel width 350, margin 10, popoutWin.innerWidth 700 -> max left = 700 - 350 - 10 = 340
+    const host = popoutBody.querySelector('#obsidian-reader-popup-host');
+    const panelEl = host.shadowRoot.querySelector('.panel-wrap');
+    assert.equal(panelEl.style.left, '340px', 'positionNearAnchor must clamp against popout window innerWidth');
+
+    panel.dispose();
+  } finally {
+    env.restore();
+  }
+});
+
+test('P2-5: ReaderPopupPanel debounces slider input (200ms), flushes on change/hide, and shows Notice on save failure', async () => {
+  const env = installDomGlobals();
+  const notices = [];
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
+    let settings = createDefaultSettings();
+    const updates = [];
+    let shouldFail = false;
+
+    const panel = createPanel(
+      {
+        getSettings: () => settings,
+        updateSettings: async (patch) => {
+          if (shouldFail) throw new Error('disk full');
+          updates.push(patch);
+          settings = { ...settings, ...patch };
+        }
+      },
+      {
+        obsidian: {
+          Notice: class FakeNotice {
+            constructor(msg) {
+              notices.push(msg);
+            }
+          }
+        }
+      }
+    );
+
+    const anchor = new StubElement('button');
+    panel.show(anchor);
+
+    const host = globalThis.document.body.querySelector('#obsidian-reader-popup-host');
+    const rateRange = host.shadowRoot.querySelector('#rate-range');
+    const rateValue = host.shadowRoot.querySelector('#rate-value');
+
+    // Rapid slider drags update UI immediately but debounce updateSettings
+    rateRange.value = '1.2';
+    rateRange.dispatchEvent({ type: 'input' });
+    rateRange.value = '1.5';
+    rateRange.dispatchEvent({ type: 'input' });
+    rateRange.value = '1.75';
+    rateRange.dispatchEvent({ type: 'input' });
+
+    assert.equal(rateValue.textContent, '1.75x', 'UI rate label must update immediately');
+    assert.equal(updates.length, 0, 'rapid input events must be debounced and not save immediately');
+
+    // Firing change flushes immediately
+    rateRange.dispatchEvent({ type: 'change' });
+    assert.equal(updates.length, 1, 'change event must flush pending slider save immediately');
+    assert.deepEqual(updates[0], { rate: 1.75 });
+
+    // Hide also flushes pending slider save
+    const volRange = host.shadowRoot.querySelector('#volume-range');
+    volRange.value = '0.6';
+    volRange.dispatchEvent({ type: 'input' });
+    assert.equal(updates.length, 1, 'volume input must also be debounced');
+    panel.hide();
+    assert.equal(updates.length, 2, 'hide() must flush pending slider save');
+    assert.deepEqual(updates[1], { volume: 0.6 });
+
+    // Save failure triggers Notice
+    panel.show(anchor);
+    shouldFail = true;
+    const optCenter = host.shadowRoot.querySelector('#opt-center');
+    optCenter.checked = false;
+    optCenter.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(notices.length > 0, 'settings save failure must notify user via Notice');
+
+    panel.dispose();
+  } finally {
+    console.error = origError;
+    env.restore();
+  }
+});
+
+test('R2 P1-7: ReaderPopupPanel.detachDocument hides and unmounts host when hostDoc matches', () => {
+  const env = installDomGlobals();
+  try {
+    const panel = createPanel();
+    const { document: popDoc } = createStubDocument({ width: 1000, height: 700 });
+    const anchor = new StubElement('button');
+    anchor.ownerDocument = popDoc;
+    panel.show(anchor);
+    assert.equal(panel.isOpen(), true);
+    assert.ok(popDoc.body.querySelector('#obsidian-reader-popup-host'));
+
+    // Detaching an unrelated document does nothing
+    panel.detachDocument(globalThis.document);
+    assert.equal(panel.isOpen(), true);
+    assert.ok(popDoc.body.querySelector('#obsidian-reader-popup-host'));
+
+    // Detaching the matching popout document hides and unmounts host cleanly
+    assert.equal(typeof panel.detachDocument, 'function', 'ReaderPopupPanel must expose detachDocument');
+    panel.detachDocument(popDoc);
+    assert.equal(panel.isOpen(), false);
+    assert.equal(popDoc.body.querySelector('#obsidian-reader-popup-host'), null);
+
+    // Panel can still be re-shown in main document afterward
+    const mainAnchor = new StubElement('button');
+    mainAnchor.ownerDocument = globalThis.document;
+    panel.show(mainAnchor);
+    assert.equal(panel.isOpen(), true);
+    assert.ok(globalThis.document.body.querySelector('#obsidian-reader-popup-host'));
+    panel.dispose();
+  } finally {
+    env.restore();
+  }
+});
+
+test('R2 P1-11: ReaderPopupPanel outside click, Escape, toggle, playback controls, and all form events', async () => {
+  const env = installDomGlobals();
+  try {
+    const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
+    const { ChromeReaderLlmClient } = loadModule('../src/shared-bridge.ts');
+
+    let settings = createDefaultSettings();
+    const updates = [];
+    let togglePauseCount = 0;
+    let stopCount = 0;
+    let restoreSummaryCount = 0;
+    let previewCount = 0;
+    let edgeProbeResult = { ok: true, latencyMs: 42 };
+
+    const panel = createPanel({
+      getSettings: () => settings,
+      updateSettings: async (patch) => {
+        updates.push(patch);
+        settings = { ...settings, ...patch };
+      },
+      getSystemVoices: () => [{ voiceName: 'Samantha', label: 'Samantha (en-US)', lang: 'en-US' }],
+      previewVoice: async () => {
+        previewCount += 1;
+      },
+      probeEdge: async () => edgeProbeResult,
+      getPlaybackStatus: () => ({ active: true, isPlaying: true, currentIndex: 1, total: 5 }),
+      hasSummaryArchive: () => true,
+      onTogglePause: () => {
+        togglePauseCount += 1;
+      },
+      onStop: () => {
+        stopCount += 1;
+      },
+      onRestoreSummary: () => {
+        restoreSummaryCount += 1;
+      }
+    });
+
+    const anchor = new StubElement('button');
+    anchor.ownerDocument = globalThis.document;
+    // toggle open -> toggle close -> show again
+    panel.toggle(anchor);
+    assert.equal(panel.isOpen(), true);
+    panel.toggle(anchor);
+    assert.equal(panel.isOpen(), false);
+    panel.show(anchor);
+    assert.equal(panel.isOpen(), true);
+
+    const host = globalThis.document.body.querySelector('#obsidian-reader-popup-host');
+    const shadow = host.shadowRoot;
+
+    // Outside mousedown hides panel; inside mousedown (host in composedPath) keeps it open
+    for (const fn of env.docListeners.get('mousedown') || []) {
+      fn({ composedPath: () => [host] });
+    }
+    assert.equal(panel.isOpen(), true, 'click inside panel must not hide it');
+    for (const fn of env.docListeners.get('mousedown') || []) {
+      fn({ composedPath: () => [new StubElement('div')] });
+    }
+    assert.equal(panel.isOpen(), false, 'click outside panel must hide it');
+
+    // Escape key hides panel
+    panel.show(anchor);
+    for (const fn of env.docListeners.get('keydown') || []) {
+      fn({ key: 'Enter' });
+    }
+    assert.equal(panel.isOpen(), true);
+    for (const fn of env.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', stopPropagation() {} });
+    }
+    assert.equal(panel.isOpen(), false, 'Escape key must hide panel');
+
+    // Reopen and exercise all bound controls
+    panel.show(anchor);
+    shadow.querySelector('#btn-global-pause').dispatchEvent({ type: 'click' });
+    shadow.querySelector('#btn-global-stop').dispatchEvent({ type: 'click' });
+    shadow.querySelector('#btn-restore-summary').dispatchEvent({ type: 'click' });
+    assert.equal(togglePauseCount, 1);
+    assert.equal(stopCount, 1);
+    assert.equal(restoreSummaryCount, 1);
+    assert.equal(panel.isOpen(), false, 'restore summary must hide panel');
+
+    panel.show(anchor);
+    shadow.querySelector('#btn-close-panel').dispatchEvent({ type: 'click' });
+    assert.equal(panel.isOpen(), false);
+
+    panel.show(anchor);
+    // Engine & voice select (edge-direct -> system -> voice change)
+    const voiceSelect = shadow.querySelector('#voice-select');
+    voiceSelect.value = 'zh-CN-YunxiNeural';
+    voiceSelect.dispatchEvent({ type: 'change' });
+    assert.equal(settings.edgeVoiceName, 'zh-CN-YunxiNeural');
+
+    const engineSelect = shadow.querySelector('#engine-select');
+    engineSelect.value = 'system';
+    engineSelect.dispatchEvent({ type: 'change' });
+    await flushMicrotasks();
+    assert.equal(settings.ttsEngine, 'system');
+
+    voiceSelect.value = 'Samantha';
+    voiceSelect.dispatchEvent({ type: 'change' });
+    assert.equal(settings.voiceName, 'Samantha');
+
+    // Preview voice
+    shadow.querySelector('#btn-preview-voice').dispatchEvent({ type: 'click' });
+    await flushMicrotasks();
+    assert.equal(previewCount, 1);
+
+    // Edge probe: ok and !ok
+    const testEdgeBtn = shadow.querySelector('#btn-test-edge');
+    const edgeStatus = shadow.querySelector('#edge-status');
+    testEdgeBtn.dispatchEvent({ type: 'click' });
+    await flushMicrotasks();
+    assert.ok(edgeStatus.textContent.includes('42ms'));
+
+    edgeProbeResult = { ok: false, error: 'timeout' };
+    testEdgeBtn.dispatchEvent({ type: 'click' });
+    await flushMicrotasks();
+    assert.ok(edgeStatus.textContent.includes('timeout'));
+
+    // Theme button
+    const themeBtn = shadow.querySelector('#theme-group').querySelector('.theme-btn');
+    themeBtn.dataset.themeKey = 'rose';
+    themeBtn.dispatchEvent({ type: 'click' });
+    await flushMicrotasks();
+    assert.equal(settings.highlightTheme, 'rose');
+
+    // Skip toggles + experience toggles + uiTheme
+    const skipInput = shadow.querySelector('#skip-card').querySelector('input');
+    skipInput.checked = !skipInput.checked;
+    skipInput.dispatchEvent({ type: 'change' });
+    const optContinue = shadow.querySelector('#opt-continue');
+    optContinue.checked = false;
+    optContinue.dispatchEvent({ type: 'change' });
+    const optSelBtn = shadow.querySelector('#opt-sel-btn');
+    optSelBtn.checked = false;
+    optSelBtn.dispatchEvent({ type: 'change' });
+    const uiThemeSelect = shadow.querySelector('#ui-theme-select');
+    uiThemeSelect.value = 'dark';
+    uiThemeSelect.dispatchEvent({ type: 'change' });
+    assert.equal(settings.continueReading, false);
+    assert.equal(settings.showSelectionButton, false);
+    assert.equal(settings.uiTheme, 'dark');
+
+    // LLM preset + fields + test connection (ok & error)
+    const presetBtn = shadow.querySelector('#llm-presets').querySelector('.preset-btn');
+    if (presetBtn) {
+      presetBtn.dispatchEvent({ type: 'click' });
+      await flushMicrotasks();
+    }
+    for (const [sel, val] of [
+      ['#llm-base-url', 'https://api.example.com/v1'],
+      ['#llm-api-key', 'sk-12345'],
+      ['#llm-model', 'gpt-4o-mini'],
+      ['#llm-temp', '0.7'],
+      ['#llm-max-tokens', '2048'],
+      ['#llm-prompt', 'custom summary prompt'],
+      ['#llm-translate-prompt', 'custom translate prompt']
+    ]) {
+      const el = shadow.querySelector(sel);
+      el.value = val;
+      el.dispatchEvent({ type: 'change' });
+    }
+    assert.equal(settings.llmBaseUrl, 'https://api.example.com/v1');
+    assert.equal(settings.llmApiKey, 'sk-12345');
+    assert.equal(settings.llmModel, 'gpt-4o-mini');
+    assert.equal(settings.llmTemperature, 0.7);
+    assert.equal(settings.llmMaxTokens, 2048);
+    assert.equal(settings.llmSystemPrompt, 'custom summary prompt');
+    assert.equal(settings.llmTranslatePrompt, 'custom translate prompt');
+
+    const origTestConn = ChromeReaderLlmClient.testOpenAiConnection;
+    try {
+      const testLlmBtn = shadow.querySelector('#btn-test-llm');
+      const testLlmStatus = shadow.querySelector('#llm-test-status');
+      ChromeReaderLlmClient.testOpenAiConnection = async () => ({ model: 'gpt-4o-mini', latencyMs: 88 });
+      testLlmBtn.dispatchEvent({ type: 'click' });
+      await flushMicrotasks();
+      assert.ok(testLlmStatus.textContent.includes('88ms'));
+
+      ChromeReaderLlmClient.testOpenAiConnection = async () => {
+        throw new Error('401 unauthorized');
+      };
+      testLlmBtn.dispatchEvent({ type: 'click' });
+      await flushMicrotasks();
+      assert.ok(testLlmStatus.textContent.includes('401 unauthorized'));
+    } finally {
+      ChromeReaderLlmClient.testOpenAiConnection = origTestConn;
+    }
 
     panel.dispose();
   } finally {

@@ -8,20 +8,12 @@
     if (!globalScope.ChromeReaderEdgeDirect) importScripts('edge-direct.js');
   }
 
-  const defaults =
-    typeof module !== 'undefined' && module.exports
-      ? require('./shared/defaults.js')
-      : globalScope.ChromeReaderDefaults;
-
-  const pdfUtils =
-    typeof module !== 'undefined' && module.exports
-      ? require('./shared/pdf-utils.js')
-      : globalScope.ChromeReaderPdfUtils;
-
-  const llmClient =
-    typeof module !== 'undefined' && module.exports
-      ? require('./shared/llm-client.js')
-      : globalScope.ChromeReaderLlmClient;
+  const isCjs = typeof module !== 'undefined' && Boolean(module.exports);
+  const defaults = isCjs ? require('./shared/defaults.js') : globalScope.ChromeReaderDefaults;
+  const pdfUtils = isCjs ? require('./shared/pdf-utils.js') : globalScope.ChromeReaderPdfUtils;
+  const llmClient = isCjs ? require('./shared/llm-client.js') : globalScope.ChromeReaderLlmClient;
+  const edgeProto = isCjs ? require('./shared/edge-protocol.js') : globalScope.ChromeReaderEdgeProtocol;
+  const edgeDirectMod = isCjs ? require('./edge-direct.js') : globalScope.ChromeReaderEdgeDirect;
 
   const { MSG, DEFAULT_SETTINGS, LOCAL_STORAGE_KEYS } = defaults;
 
@@ -42,64 +34,26 @@
   ];
   const SESSION_STORAGE_KEY = 'cr_active_session';
   const BYPASSED_PDF_TABS_KEY = 'cr_bypassed_pdf_tabs';
-  const EDGE_DNR_RULE_ID = 98761;
+  const TAB_SELECTION_FRAMES_KEY = 'cr_tab_selection_frames';
+  const EDGE_DNR_RULE_ID = (edgeProto && edgeProto.DNR_RULE_ID) || 98761;
   const EDGE_CLOCK_SYNC_URLS = [
     'https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
     'https://www.bing.com/'
   ];
 
-  function uint8ToBase64(bytes) {
-    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    let binary = '';
-    const chunkSize = 0x8000;
-    for (let i = 0; i < arr.length; i += chunkSize) {
-      binary += String.fromCharCode.apply(null, arr.subarray(i, i + chunkSize));
-    }
-    return btoa(binary);
+  const uint8ToBase64 = (bytes) =>
+    edgeProto.uint8ToBase64(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  const ensureEdgeDnrRules = (chromeApi) => edgeDirectMod.ensureEdgeDnrRules(chromeApi);
+
+  const clampFinite = (val, min, max, fb) =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.min(max, Math.max(min, val)) : fb;
+
+  function stripUrlHash(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return '';
+    const idx = rawUrl.indexOf('#');
+    return idx >= 0 ? rawUrl.slice(0, idx) : rawUrl;
   }
 
-  function randomMuidHex() {
-    const bytes = new Uint8Array(16);
-    if (globalScope.crypto && typeof globalScope.crypto.getRandomValues === 'function') {
-      globalScope.crypto.getRandomValues(bytes);
-    } else {
-      for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-    }
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
-  }
-
-  async function ensureEdgeDnrRules(chromeApi) {
-    const dnr = chromeApi && chromeApi.declarativeNetRequest;
-    if (!dnr || typeof dnr.updateDynamicRules !== 'function') return false;
-    if (typeof dnr.getDynamicRules === 'function') {
-      const existing = await dnr.getDynamicRules();
-      if (Array.isArray(existing) && existing.some((r) => r && r.id === EDGE_DNR_RULE_ID)) {
-        return true;
-      }
-    }
-    const rule = {
-      id: EDGE_DNR_RULE_ID,
-      priority: 2,
-      action: {
-        type: 'modifyHeaders',
-        requestHeaders: [{ header: 'Cookie', operation: 'set', value: `muid=${randomMuidHex()};` }]
-      },
-      condition: {
-        urlFilter: '||speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
-        resourceTypes: ['websocket', 'xmlhttprequest', 'other']
-      }
-    };
-    await dnr.updateDynamicRules({ removeRuleIds: [EDGE_DNR_RULE_ID], addRules: [rule] });
-    return true;
-  }
-
-  /**
-   * Extensible TTS Provider abstraction.
-   * Future providers (e.g. OpenAI-compatible TTS) can implement the same interface:
-   *   getVoices(): Promise<Array<{ voiceName, lang, remote, eventTypes }>>
-   *   speak(text, options, onEvent): void
-   *   stop(): void
-   */
   class ChromeTtsProvider {
     constructor(chromeApi) {
       this.chrome = chromeApi || globalScope.chrome;
@@ -112,6 +66,10 @@
             resolve([]);
             return;
           }
+          const score = (v) => {
+            const lang = (v.lang || '').toLowerCase();
+            return (!v.remote ? 20 : 0) + (lang.startsWith('zh') ? 10 : lang.startsWith('en') ? 5 : 0);
+          };
           const normalized = voices
             .filter((v) => v && v.voiceName)
             .map((v) => ({
@@ -119,47 +77,29 @@
               lang: v.lang || '',
               remote: Boolean(v.remote),
               eventTypes: Array.isArray(v.eventTypes) ? v.eventTypes : []
-            }));
-          normalized.sort((a, b) => {
-            const score = (v) => {
-              let s = 0;
-              if (!v.remote) s += 20;
-              const lang = (v.lang || '').toLowerCase();
-              if (lang.startsWith('zh')) s += 10;
-              else if (lang.startsWith('en')) s += 5;
-              return s;
-            };
-            const diff = score(b) - score(a);
-            if (diff !== 0) return diff;
-            return a.voiceName.localeCompare(b.voiceName);
-          });
+            }))
+            .sort((a, b) => score(b) - score(a) || a.voiceName.localeCompare(b.voiceName));
           resolve(normalized);
         });
       });
     }
 
     speak(text, options, onEvent) {
+      const opts = options || {};
       const ttsOpts = {
-        rate: typeof options.rate === 'number' ? options.rate : 1.0,
-        pitch: typeof options.pitch === 'number' ? options.pitch : 1.0,
-        volume: typeof options.volume === 'number' ? options.volume : 1.0,
+        rate: clampFinite(opts.rate, 0.1, 10.0, 1.0),
+        pitch: clampFinite(opts.pitch, 0, 2, 1.0),
+        volume: clampFinite(opts.volume, 0, 1, 1.0),
         enqueue: false,
         onEvent
       };
-
-      if (options.voiceName) {
-        ttsOpts.voiceName = options.voiceName;
-      } else if (options.lang) {
-        ttsOpts.lang = options.lang;
-      }
+      if (opts.voiceName) ttsOpts.voiceName = opts.voiceName;
+      else if (opts.lang) ttsOpts.lang = opts.lang;
 
       this.chrome.tts.stop();
       this.chrome.tts.speak(text, ttsOpts, () => {
         if (this.chrome.runtime.lastError) {
-          onEvent({
-            type: 'error',
-            errorMessage: this.chrome.runtime.lastError.message || 'TTS speak failed'
-          });
+          onEvent({ type: 'error', errorMessage: this.chrome.runtime.lastError.message || 'TTS speak failed' });
         }
       });
     }
@@ -172,28 +112,19 @@
   function createBackgroundController(deps = {}) {
     const chromeApi = deps.chrome || globalScope.chrome;
     const fetchImpl =
-      deps.fetch ||
-      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
+      deps.fetch || (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
     const ttsProvider = deps.ttsProvider || new ChromeTtsProvider(chromeApi);
-    const ensureDnrRules =
-      'ensureEdgeDnrRules' in deps ? deps.ensureEdgeDnrRules : ensureEdgeDnrRules;
+    const ensureDnrRules = 'ensureEdgeDnrRules' in deps ? deps.ensureEdgeDnrRules : ensureEdgeDnrRules;
     const keepaliveIntervalMs =
-      typeof deps.keepaliveIntervalMs === 'number' && deps.keepaliveIntervalMs > 0
-        ? deps.keepaliveIntervalMs
-        : 20000;
+      typeof deps.keepaliveIntervalMs === 'number' && deps.keepaliveIntervalMs > 0 ? deps.keepaliveIntervalMs : 20000;
 
-    const sessionStorage =
-      chromeApi.storage && chromeApi.storage.session ? chromeApi.storage.session : null;
-
-    let activeSession = {
-      tabId: null,
-      frameId: null,
-      utteranceId: null,
-      engine: null
-    };
+    const sessionStorage = chromeApi.storage && chromeApi.storage.session ? chromeApi.storage.session : null;
+    let activeSession = { tabId: null, frameId: null, utteranceId: null, engine: null };
 
     const activeLlmControllers = new Map();
     const bypassedPdfTabs = new Set();
+    const tabSelectionFrames = new Map();
+    const tabBaseUrls = new Map();
     let inFlightLlmCount = 0;
     let inFlightEdgeProxyCount = 0;
     let keepaliveTimer = null;
@@ -203,30 +134,16 @@
     const edgeClientFactory =
       typeof deps.createEdgeDirectClient === 'function'
         ? deps.createEdgeDirectClient
-        : typeof deps.createDirectEdgeClient === 'function'
-          ? deps.createDirectEdgeClient
-          : null;
+        : typeof deps.createDirectEdgeClient === 'function' ? deps.createDirectEdgeClient : null;
 
     function getEdgeClient() {
       if (edgeClientInstance) return edgeClientInstance;
-      if (edgeClientFactory) {
-        edgeClientInstance = edgeClientFactory({
-          chromeApi,
-          fetchFn: fetchImpl
-        });
-        return edgeClientInstance;
-      }
-      let edgeMod = globalScope.ChromeReaderEdgeDirect;
-      if (!edgeMod && typeof module !== 'undefined' && module.exports) {
-        edgeMod = require('./edge-direct.js');
-      }
-      if (!edgeMod || typeof edgeMod.createDirectEdgeClient !== 'function') {
-        throw new Error('Edge TTS client is unavailable');
-      }
-      edgeClientInstance = edgeMod.createDirectEdgeClient({
-        chromeApi,
-        fetchFn: fetchImpl
-      });
+      const factory =
+        edgeClientFactory ||
+        ((globalScope.ChromeReaderEdgeDirect || edgeDirectMod) &&
+          (globalScope.ChromeReaderEdgeDirect || edgeDirectMod).createDirectEdgeClient);
+      if (typeof factory !== 'function') throw new Error('Edge TTS client is unavailable');
+      edgeClientInstance = factory({ chromeApi, fetchFn: fetchImpl });
       return edgeClientInstance;
     }
 
@@ -243,14 +160,10 @@
                 chromeApi.runtime.getPlatformInfo(() => {
                   void (chromeApi.runtime && chromeApi.runtime.lastError);
                 });
-              } catch {
-                // Ignore keepalive errors
-              }
+              } catch { /* ignore */ }
             }
           }, keepaliveIntervalMs);
-          if (keepaliveTimer && typeof keepaliveTimer.unref === 'function') {
-            keepaliveTimer.unref();
-          }
+          if (keepaliveTimer && typeof keepaliveTimer.unref === 'function') keepaliveTimer.unref();
         }
       } else if (keepaliveTimer !== null) {
         clearInterval(keepaliveTimer);
@@ -261,8 +174,7 @@
     function getLlmKey(tabId, frameId, group = 'summary') {
       const normalizedGroup = group === 'dict' || group === 'dictionary' ? 'dict' : 'summary';
       if (typeof tabId !== 'number') return `global:${normalizedGroup}`;
-      const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
-      return `${tabId}:${normalizedFrameId}:${normalizedGroup}`;
+      return `${tabId}:${typeof frameId === 'number' ? frameId : 0}:${normalizedGroup}`;
     }
 
     function abortLlmForKey(key) {
@@ -284,31 +196,45 @@
       }
     }
 
+    function persistSessionPatch(patch, label) {
+      if (sessionStorage && typeof sessionStorage.set === 'function') {
+        Promise.resolve(sessionStorage.set(patch)).catch((err) => {
+          console.debug(`[ChromeReader] Failed to persist ${label}:`, err);
+        });
+      }
+    }
+
     function setActiveSession(next) {
+      const nextTabId = next.tabId !== undefined ? next.tabId : null;
+      const resolvedBaseUrl =
+        typeof next.baseUrl === 'string' && next.baseUrl
+          ? stripUrlHash(next.baseUrl)
+          : typeof nextTabId === 'number' && tabBaseUrls.has(nextTabId) ? tabBaseUrls.get(nextTabId) : '';
       activeSession = {
-        tabId: next.tabId !== undefined ? next.tabId : null,
+        tabId: nextTabId,
         frameId: typeof next.frameId === 'number' ? next.frameId : null,
         utteranceId: next.utteranceId !== undefined ? next.utteranceId : null,
         engine: next.engine !== undefined ? next.engine : null
       };
+      if (resolvedBaseUrl) activeSession.baseUrl = resolvedBaseUrl;
       syncKeepalive();
-      if (sessionStorage && typeof sessionStorage.set === 'function') {
-        Promise.resolve(sessionStorage.set({ [SESSION_STORAGE_KEY]: activeSession })).catch(
-          () => {}
-        );
-      }
+      persistSessionPatch({ [SESSION_STORAGE_KEY]: activeSession }, 'active session');
     }
 
-    function clearActiveSession() {
-      setActiveSession({ tabId: null, frameId: null, utteranceId: null, engine: null });
-    }
+    const clearActiveSession = () => setActiveSession({ tabId: null, frameId: null, utteranceId: null, engine: null });
+    const persistBypassedPdfTabs = () =>
+      persistSessionPatch({ [BYPASSED_PDF_TABS_KEY]: Array.from(bypassedPdfTabs) }, 'bypassed PDF tabs');
 
-    function persistBypassedPdfTabs() {
-      if (sessionStorage && typeof sessionStorage.set === 'function') {
-        Promise.resolve(
-          sessionStorage.set({ [BYPASSED_PDF_TABS_KEY]: Array.from(bypassedPdfTabs) })
-        ).catch(() => {});
+    function persistTabSelectionFrames() {
+      const out = {};
+      for (const [tabId, frames] of tabSelectionFrames.entries()) {
+        const activeFrames = [];
+        for (const [frameId, hasSel] of frames.entries()) {
+          if (hasSel) activeFrames.push(frameId);
+        }
+        if (activeFrames.length > 0) out[String(tabId)] = activeFrames;
       }
+      persistSessionPatch({ [TAB_SELECTION_FRAMES_KEY]: out }, 'tab selection frames');
     }
 
     let isHydrated = false;
@@ -316,43 +242,57 @@
     async function hydrateSession() {
       if (!sessionStorage || typeof sessionStorage.get !== 'function') return activeSession;
       try {
-        const [storedSession, storedBypassedObj] = await Promise.all([
+        const [storedSession, storedBypassedObj, storedSelFramesObj] = await Promise.all([
           sessionStorage.get(SESSION_STORAGE_KEY),
-          sessionStorage.get(BYPASSED_PDF_TABS_KEY)
+          sessionStorage.get(BYPASSED_PDF_TABS_KEY),
+          sessionStorage.get(TAB_SELECTION_FRAMES_KEY)
         ]);
         const s = storedSession && storedSession[SESSION_STORAGE_KEY];
         if (s && typeof s === 'object' && activeSession.tabId === null) {
           const hydratedTabId = typeof s.tabId === 'number' ? s.tabId : null;
+          const hydratedBaseUrl = typeof s.baseUrl === 'string' && s.baseUrl ? stripUrlHash(s.baseUrl) : '';
           activeSession = {
             tabId: hydratedTabId,
             frameId: typeof s.frameId === 'number' ? s.frameId : hydratedTabId !== null ? 0 : null,
             utteranceId: s.utteranceId || null,
             engine: s.engine || null
           };
+          if (hydratedBaseUrl) {
+            activeSession.baseUrl = hydratedBaseUrl;
+            if (hydratedTabId !== null && !tabBaseUrls.has(hydratedTabId)) {
+              tabBaseUrls.set(hydratedTabId, hydratedBaseUrl);
+            }
+          }
+          syncKeepalive();
         }
         const storedBypassed = storedBypassedObj && storedBypassedObj[BYPASSED_PDF_TABS_KEY];
         if (Array.isArray(storedBypassed)) {
-          for (const id of storedBypassed) {
-            if (typeof id === 'number') bypassedPdfTabs.add(id);
+          for (const id of storedBypassed) if (typeof id === 'number') bypassedPdfTabs.add(id);
+        }
+        const storedSelFrames = storedSelFramesObj && storedSelFramesObj[TAB_SELECTION_FRAMES_KEY];
+        if (storedSelFrames && typeof storedSelFrames === 'object') {
+          for (const [rawTabId, frameIds] of Object.entries(storedSelFrames)) {
+            const tabId = Number(rawTabId);
+            if (!Number.isFinite(tabId) || !Array.isArray(frameIds)) continue;
+            let frames = tabSelectionFrames.get(tabId);
+            if (!frames) {
+              frames = new Map();
+              tabSelectionFrames.set(tabId, frames);
+            }
+            for (const fid of frameIds) {
+              if (typeof fid === 'number' && Number.isFinite(fid) && !frames.has(fid)) frames.set(fid, true);
+            }
+            if (frames.size === 0) tabSelectionFrames.delete(tabId);
           }
         }
-      } catch {
-        // Fallback to in-memory session
+      } catch (err) {
+        console.debug('[ChromeReader] Failed to hydrate session storage:', err);
       }
       return activeSession;
     }
 
-    const ready = hydrateSession().finally(() => {
-      isHydrated = true;
-    });
-
-    function runAfterReady(fn) {
-      if (isHydrated) {
-        fn();
-      } else {
-        ready.then(fn);
-      }
-    }
+    const ready = hydrateSession().finally(() => { isHydrated = true; });
+    const runAfterReady = (fn) => (isHydrated ? fn() : ready.then(fn));
 
     function notifyTab(tabId, payload, frameId) {
       if (typeof tabId !== 'number') return;
@@ -363,9 +303,7 @@
       Promise.resolve(sendPromise).catch(() => {
         if (
           activeSession.tabId === tabId &&
-          (typeof frameId !== 'number' ||
-            activeSession.frameId === null ||
-            activeSession.frameId === frameId)
+          (typeof frameId !== 'number' || activeSession.frameId === null || activeSession.frameId === frameId)
         ) {
           ttsProvider.stop();
           clearActiveSession();
@@ -373,17 +311,13 @@
       });
     }
 
-    function claimActiveSession(tabId, { frameId = 0, utteranceId = null, engine = null } = {}) {
+    function claimActiveSession(tabId, { frameId = 0, utteranceId = null, engine = null, baseUrl = null } = {}) {
       const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
       if (activeSession.tabId !== null) {
         if (activeSession.tabId !== tabId || activeSession.frameId !== normalizedFrameId) {
           notifyTab(
             activeSession.tabId,
-            {
-              type: MSG.TTS_EVENT,
-              utteranceId: activeSession.utteranceId,
-              eventType: 'interrupted'
-            },
+            { type: MSG.TTS_EVENT, utteranceId: activeSession.utteranceId, eventType: 'interrupted' },
             activeSession.frameId
           );
           ttsProvider.stop();
@@ -394,18 +328,15 @@
           ttsProvider.stop();
         }
       }
-      setActiveSession({ tabId, frameId: normalizedFrameId, utteranceId, engine });
+      setActiveSession({ tabId, frameId: normalizedFrameId, utteranceId, engine, baseUrl });
     }
 
     function fetchWithTimeout(url, options, timeoutMs) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
-      return fetchImpl(url, { ...options, signal: controller.signal }).finally(() =>
-        clearTimeout(timer)
-      );
+      return fetchImpl(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
     }
 
-    const tabSelectionFrames = new Map();
     let activeTabId = null;
     let lastSelectionMenuVisible = null;
     let lastPdfMenuVisible = null;
@@ -413,85 +344,68 @@
     function getTabHasSelection(tabId) {
       if (typeof tabId !== 'number') return false;
       const frames = tabSelectionFrames.get(tabId);
-      if (!frames || frames.size === 0) return false;
-      for (const hasSel of frames.values()) {
-        if (hasSel) return true;
-      }
+      if (!frames) return false;
+      for (const hasSel of frames.values()) if (hasSel) return true;
       return false;
+    }
+
+    function updateContextMenuVisibility(ids, nextVisible, onError) {
+      if (!chromeApi.contextMenus || typeof chromeApi.contextMenus.update !== 'function') return;
+      for (const id of ids) {
+        try {
+          const maybePromise = chromeApi.contextMenus.update(id, { visible: nextVisible }, () => {
+            if (chromeApi.runtime && chromeApi.runtime.lastError) onError();
+          });
+          if (maybePromise && typeof maybePromise.catch === 'function') maybePromise.catch(onError);
+        } catch {
+          onError();
+        }
+      }
     }
 
     function syncSelectionContextMenus(visible) {
       const nextVisible = Boolean(visible);
       if (lastSelectionMenuVisible === nextVisible) return;
       lastSelectionMenuVisible = nextVisible;
-      if (!chromeApi.contextMenus || typeof chromeApi.contextMenus.update !== 'function') return;
-      for (const id of SELECTION_CONTEXT_MENU_IDS) {
-        try {
-          const maybePromise = chromeApi.contextMenus.update(id, { visible: nextVisible }, () => {
-            if (chromeApi.runtime && chromeApi.runtime.lastError) {
-              lastSelectionMenuVisible = null;
-            }
-          });
-          if (maybePromise && typeof maybePromise.catch === 'function') {
-            maybePromise.catch(() => {
-              lastSelectionMenuVisible = null;
-            });
-          }
-        } catch {
-          lastSelectionMenuVisible = null;
-        }
-      }
-    }
-
-    function setFrameSelectionState(tabId, frameId, hasSelection) {
-      if (typeof tabId !== 'number') return;
-      const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
-      const nextHasSel = Boolean(hasSelection);
-      if (nextHasSel) {
-        let frames = tabSelectionFrames.get(tabId);
-        if (!frames) {
-          frames = new Map();
-          tabSelectionFrames.set(tabId, frames);
-        }
-        frames.set(normalizedFrameId, true);
-      } else {
-        const frames = tabSelectionFrames.get(tabId);
-        if (frames) {
-          frames.delete(normalizedFrameId);
-          if (frames.size === 0) tabSelectionFrames.delete(tabId);
-        }
-      }
+      updateContextMenuVisibility(SELECTION_CONTEXT_MENU_IDS, nextVisible, () => {
+        lastSelectionMenuVisible = null;
+      });
     }
 
     function syncPdfContextMenu(visible) {
       const nextVisible = Boolean(visible);
       if (lastPdfMenuVisible === nextVisible) return;
       lastPdfMenuVisible = nextVisible;
-      if (!chromeApi.contextMenus || typeof chromeApi.contextMenus.update !== 'function') return;
-      try {
-        const maybePromise = chromeApi.contextMenus.update(
-          CONTEXT_MENU_OPEN_PDF_VIEWER_ID,
-          { visible: nextVisible },
-          () => {
-            if (chromeApi.runtime && chromeApi.runtime.lastError) {
-              lastPdfMenuVisible = null;
-            }
-          }
-        );
-        if (maybePromise && typeof maybePromise.catch === 'function') {
-          maybePromise.catch(() => {
-            lastPdfMenuVisible = null;
-          });
-        }
-      } catch {
+      updateContextMenuVisibility([CONTEXT_MENU_OPEN_PDF_VIEWER_ID], nextVisible, () => {
         lastPdfMenuVisible = null;
-      }
+      });
     }
 
-    function isNativePdfTabUrl(rawUrl) {
-      if (!pdfUtils || typeof rawUrl !== 'string' || !rawUrl) return false;
-      return pdfUtils.isNativePdfUrl(rawUrl);
+    function setFrameSelectionState(tabId, frameId, hasSelection) {
+      if (typeof tabId !== 'number') return;
+      const normalizedFrameId = typeof frameId === 'number' ? frameId : 0;
+      let changed = false;
+      if (hasSelection) {
+        let frames = tabSelectionFrames.get(tabId);
+        if (!frames) {
+          frames = new Map();
+          tabSelectionFrames.set(tabId, frames);
+        }
+        if (frames.get(normalizedFrameId) !== true) {
+          frames.set(normalizedFrameId, true);
+          changed = true;
+        }
+      } else {
+        const frames = tabSelectionFrames.get(tabId);
+        if (frames && frames.delete(normalizedFrameId)) {
+          changed = true;
+          if (frames.size === 0) tabSelectionFrames.delete(tabId);
+        }
+      }
+      if (changed) runAfterReady(persistTabSelectionFrames);
     }
+
+    const isNativePdfTabUrl = (rawUrl) => Boolean(pdfUtils && typeof rawUrl === 'string' && rawUrl && pdfUtils.isNativePdfUrl(rawUrl));
 
     function isSupportedPdfUrlProtocol(rawUrl) {
       if (!pdfUtils || typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
@@ -527,12 +441,9 @@
       try {
         chromeApi.tabs.query({ active: true, currentWindow: true }, (tabs) => {
           if (chromeApi.runtime && chromeApi.runtime.lastError) return;
-          const tab = tabs && tabs[0];
-          syncPdfContextMenu(Boolean(tab && isNativePdfTabUrl(tab.url)));
+          syncPdfContextMenu(Boolean(tabs && tabs[0] && isNativePdfTabUrl(tabs[0].url)));
         });
-      } catch {
-        // ignore query error
-      }
+      } catch { /* ignore */ }
     }
 
     function setupContextMenu() {
@@ -540,46 +451,20 @@
       lastSelectionMenuVisible = false;
       lastPdfMenuVisible = false;
       chromeApi.contextMenus.removeAll(() => {
-        chromeApi.contextMenus.create({
-          id: CONTEXT_MENU_ID,
-          title: '朗读选中文本',
-          contexts,
-          visible: false
-        });
-        chromeApi.contextMenus.create({
-          id: CONTEXT_MENU_SUMMARY_SEL_ID,
-          title: '对选中内容说重点',
-          contexts,
-          visible: false
-        });
-        chromeApi.contextMenus.create({
-          id: CONTEXT_MENU_TRANSLATE_SEL_ID,
-          title: '对选中内容译读',
-          contexts,
-          visible: false
-        });
-        chromeApi.contextMenus.create({
-          id: CONTEXT_MENU_DICTIONARY_SEL_ID,
-          title: 'AI 查词典',
-          contexts,
-          visible: false
-        });
-        chromeApi.contextMenus.create({
-          id: CONTEXT_MENU_SUMMARY_PAGE_ID,
-          title: '全文说重点',
-          contexts
-        });
-        chromeApi.contextMenus.create({
-          id: CONTEXT_MENU_TRANSLATE_PAGE_ID,
-          title: '全文译读',
-          contexts
-        });
-        chromeApi.contextMenus.create({
-          id: CONTEXT_MENU_OPEN_PDF_VIEWER_ID,
-          title: '用 Chrome Reader 打开此 PDF',
-          contexts: ['page', 'frame', 'selection'],
-          visible: false
-        });
+        const items = [
+          [CONTEXT_MENU_ID, '朗读选中文本', contexts, false],
+          [CONTEXT_MENU_SUMMARY_SEL_ID, '对选中内容说重点', contexts, false],
+          [CONTEXT_MENU_TRANSLATE_SEL_ID, '对选中内容译读', contexts, false],
+          [CONTEXT_MENU_DICTIONARY_SEL_ID, 'AI 查词典', contexts, false],
+          [CONTEXT_MENU_SUMMARY_PAGE_ID, '全文说重点', contexts],
+          [CONTEXT_MENU_TRANSLATE_PAGE_ID, '全文译读', contexts],
+          [CONTEXT_MENU_OPEN_PDF_VIEWER_ID, '用 Chrome Reader 打开此 PDF', ['page', 'frame', 'selection'], false]
+        ];
+        for (const [id, title, itemContexts, visible] of items) {
+          const spec = { id, title, contexts: itemContexts };
+          if (visible !== undefined) spec.visible = visible;
+          chromeApi.contextMenus.create(spec);
+        }
         syncPdfContextMenuForActiveTab();
       });
     }
@@ -588,26 +473,14 @@
       if (!ensureDnrRules || !chromeApi.declarativeNetRequest) return;
       Promise.resolve()
         .then(() => ensureDnrRules(chromeApi))
-        .then((installed) => {
-          if (installed) edgeDnrEnsured = true;
-        })
+        .then((installed) => { if (installed) edgeDnrEnsured = true; })
         .catch((err) => {
-          console.debug(
-            '[ChromeReader] Failed to ensure Edge DNR rules:',
-            err && err.message ? err.message : err
-          );
+          console.debug('[ChromeReader] Failed to ensure Edge DNR rules:', err && err.message ? err.message : err);
         });
     }
 
-    chromeApi.runtime.onInstalled.addListener(() => {
-      setupContextMenu();
-      installEdgeDnrRules();
-    });
-
-    chromeApi.runtime.onStartup.addListener(() => {
-      setupContextMenu();
-      installEdgeDnrRules();
-    });
+    chromeApi.runtime.onInstalled.addListener(() => { setupContextMenu(); installEdgeDnrRules(); });
+    chromeApi.runtime.onStartup.addListener(() => { setupContextMenu(); installEdgeDnrRules(); });
 
     const bypassedPdfUrls = new Map();
     const redirectingPdfTabs = new Map();
@@ -623,25 +496,20 @@
       if (!pdfUtils || !rawUrl) return;
       pruneExpiredPdfBypasses();
       const clean = pdfUtils.stripNativeBypassHash(rawUrl);
-      if (clean) {
-        bypassedPdfUrls.set(clean, Date.now() + PDF_BYPASS_TTL_MS);
-      }
+      if (clean) bypassedPdfUrls.set(clean, Date.now() + PDF_BYPASS_TTL_MS);
     }
 
     function isPdfUrlBypassed(rawUrl) {
       if (!pdfUtils || !rawUrl) return false;
       if (pdfUtils.hasNativeBypassHash(rawUrl)) return true;
       pruneExpiredPdfBypasses();
-      const clean = pdfUtils.stripNativeBypassHash(rawUrl);
-      const expiresAt = bypassedPdfUrls.get(clean);
+      const expiresAt = bypassedPdfUrls.get(pdfUtils.stripNativeBypassHash(rawUrl));
       return typeof expiresAt === 'number' && expiresAt > Date.now();
     }
 
     function getPdfViewerUrl(sourceUrl) {
       const getUrlFn =
-        chromeApi.runtime && typeof chromeApi.runtime.getURL === 'function'
-          ? (p) => chromeApi.runtime.getURL(p)
-          : null;
+        chromeApi.runtime && typeof chromeApi.runtime.getURL === 'function' ? (p) => chromeApi.runtime.getURL(p) : null;
       return pdfUtils.buildPdfViewerUrl(sourceUrl, getUrlFn);
     }
 
@@ -658,28 +526,21 @@
 
       Promise.all([ready, readSyncSettings()])
         .then(([, syncCfg]) => {
-          if (
-            syncCfg.pdfAutoOpen === false ||
-            bypassedPdfTabs.has(tabId) ||
-            isPdfUrlBypassed(candidateUrl)
-          ) {
-            if (redirectingPdfTabs.get(tabId) === lockEntry) redirectingPdfTabs.delete(tabId);
-            return;
-          }
-          const viewerUrl = getPdfViewerUrl(candidateUrl);
+          const viewerUrl =
+            syncCfg.pdfAutoOpen === false || bypassedPdfTabs.has(tabId) || isPdfUrlBypassed(candidateUrl)
+              ? ''
+              : getPdfViewerUrl(candidateUrl);
           if (!viewerUrl) {
             if (redirectingPdfTabs.get(tabId) === lockEntry) redirectingPdfTabs.delete(tabId);
             return;
           }
           lockEntry.expiresAt = Date.now() + PDF_REDIRECT_DEDUPE_MS;
           return Promise.resolve(chromeApi.tabs.update(tabId, { url: viewerUrl })).catch((err) => {
-            console.debug(
-              '[ChromeReader] Failed to redirect PDF tab:',
-              err && err.message ? err.message : err
-            );
+            console.debug('[ChromeReader] Failed to redirect PDF tab:', err && err.message ? err.message : err);
           });
         })
-        .catch(() => {
+        .catch((err) => {
+          console.debug('[ChromeReader] Failed to evaluate PDF auto-open:', err);
           if (redirectingPdfTabs.get(tabId) === lockEntry) redirectingPdfTabs.delete(tabId);
         });
     }
@@ -687,14 +548,11 @@
     chromeApi.contextMenus.onClicked.addListener((info, tab) => {
       if (!tab || typeof tab.id !== 'number') return;
       if (info.menuItemId === CONTEXT_MENU_OPEN_PDF_VIEWER_ID) {
-        const sourceUrl = (tab && tab.url) || info.pageUrl || '';
-        if (
-          isSupportedPdfUrlProtocol(sourceUrl) &&
-          chromeApi.tabs &&
-          typeof chromeApi.tabs.update === 'function'
-        ) {
-          const viewerUrl = getPdfViewerUrl(sourceUrl);
-          Promise.resolve(chromeApi.tabs.update(tab.id, { url: viewerUrl })).catch(() => {});
+        const sourceUrl = tab.url || info.pageUrl || '';
+        if (isSupportedPdfUrlProtocol(sourceUrl) && chromeApi.tabs && typeof chromeApi.tabs.update === 'function') {
+          Promise.resolve(chromeApi.tabs.update(tab.id, { url: getPdfViewerUrl(sourceUrl) })).catch((err) => {
+            console.debug('[ChromeReader] Failed to open PDF viewer from context menu:', err);
+          });
         }
         return;
       }
@@ -710,31 +568,30 @@
       if (!msgType) return;
       const payload = { type: msgType };
       const isPageMenu =
-        info.menuItemId === CONTEXT_MENU_SUMMARY_PAGE_ID ||
-        info.menuItemId === CONTEXT_MENU_TRANSLATE_PAGE_ID;
+        info.menuItemId === CONTEXT_MENU_SUMMARY_PAGE_ID || info.menuItemId === CONTEXT_MENU_TRANSLATE_PAGE_ID;
       const sendPromise = isPageMenu
         ? chromeApi.tabs.sendMessage(tab.id, payload, { frameId: 0 })
         : typeof info.frameId === 'number'
           ? chromeApi.tabs.sendMessage(tab.id, payload, { frameId: info.frameId })
           : chromeApi.tabs.sendMessage(tab.id, payload);
-      Promise.resolve(sendPromise).catch(() => {});
+      Promise.resolve(sendPromise).catch((err) => {
+        console.debug('[ChromeReader] Failed to dispatch context menu message:', err);
+      });
     });
 
     chromeApi.tabs.onRemoved.addListener((tabId) => {
       abortLlmForTab(tabId);
-      tabSelectionFrames.delete(tabId);
+      tabBaseUrls.delete(tabId);
       redirectingPdfTabs.delete(tabId);
-      if (bypassedPdfTabs.delete(tabId)) {
-        persistBypassedPdfTabs();
-      }
+      if (bypassedPdfTabs.delete(tabId)) persistBypassedPdfTabs();
       if (activeTabId === tabId) {
         activeTabId = null;
         syncSelectionContextMenus(false);
       }
       runAfterReady(() => {
-        if (bypassedPdfTabs.delete(tabId)) {
-          persistBypassedPdfTabs();
-        }
+        tabBaseUrls.delete(tabId);
+        if (tabSelectionFrames.delete(tabId)) persistTabSelectionFrames();
+        if (bypassedPdfTabs.delete(tabId)) persistBypassedPdfTabs();
         if (activeSession.tabId === tabId) {
           ttsProvider.stop();
           clearActiveSession();
@@ -744,6 +601,10 @@
 
     chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       const nextUrl = (changeInfo && changeInfo.url) || (tab && tab.url) || '';
+      const prevBaseUrl = tabBaseUrls.get(tabId) || '';
+      const nextBaseUrl = stripUrlHash(nextUrl);
+      if (nextBaseUrl) tabBaseUrls.set(tabId, nextBaseUrl);
+
       if (nextUrl && pdfUtils) {
         if (pdfUtils.isPdfViewerUrl(nextUrl)) {
           redirectingPdfTabs.delete(tabId);
@@ -760,96 +621,112 @@
       if (changeInfo && (changeInfo.url || changeInfo.status === 'loading') && nextUrl) {
         maybeRedirectPdfTab(tabId, nextUrl);
       }
-      if ((tab && tab.active === true) || activeTabId === tabId) {
-        if (nextUrl) syncPdfContextMenu(isNativePdfTabUrl(nextUrl));
+      if (((tab && tab.active === true) || activeTabId === tabId) && nextUrl) {
+        syncPdfContextMenu(isNativePdfTabUrl(nextUrl));
       }
       if (changeInfo.status === 'loading') {
         abortLlmForTab(tabId);
-        tabSelectionFrames.delete(tabId);
-        if (activeTabId === tabId) {
-          syncSelectionContextMenus(false);
-        }
+        if (activeTabId === tabId) syncSelectionContextMenus(false);
         runAfterReady(() => {
+          if (tabSelectionFrames.delete(tabId)) persistTabSelectionFrames();
           if (activeSession.tabId === tabId) {
             ttsProvider.stop();
             clearActiveSession();
           }
         });
+      } else if (
+        changeInfo &&
+        typeof changeInfo.url === 'string' &&
+        changeInfo.url &&
+        nextBaseUrl &&
+        !(pdfUtils && pdfUtils.isPdfViewerUrl(changeInfo.url))
+      ) {
+        const stopForSpaRouteChange = () => {
+          if (tabSelectionFrames.delete(tabId)) persistTabSelectionFrames();
+          if (activeSession.tabId === tabId) {
+            const targetFrameId = activeSession.frameId;
+            ttsProvider.stop();
+            clearActiveSession();
+            notifyTab(tabId, { type: MSG.REMOTE_CONTROL, action: 'stop' }, targetFrameId);
+          } else {
+            notifyTab(tabId, { type: MSG.REMOTE_CONTROL, action: 'stop' }, 0);
+          }
+        };
+
+        const handleSpaNav = () => {
+          abortLlmForTab(tabId);
+          if (activeTabId === tabId) syncSelectionContextMenus(false);
+        };
+
+        if (prevBaseUrl && nextBaseUrl !== prevBaseUrl) {
+          handleSpaNav();
+          runAfterReady(stopForSpaRouteChange);
+        } else if (!prevBaseUrl && !isHydrated) {
+          runAfterReady(() => {
+            const hydratedBaseUrl = activeSession.tabId === tabId && activeSession.baseUrl ? activeSession.baseUrl : '';
+            if (hydratedBaseUrl && nextBaseUrl !== hydratedBaseUrl) {
+              handleSpaNav();
+              stopForSpaRouteChange();
+            }
+          });
+        }
       }
     });
 
-    if (
-      chromeApi.tabs &&
-      chromeApi.tabs.onActivated &&
-      typeof chromeApi.tabs.onActivated.addListener === 'function'
-    ) {
+    function handleActiveTabChanged(targetTabId, knownUrl) {
+      activeTabId = targetTabId;
+      syncSelectionContextMenus(getTabHasSelection(activeTabId));
+      syncPdfContextMenuForTab(activeTabId, knownUrl);
+      if (!isHydrated) {
+        runAfterReady(() => {
+          if (activeTabId === targetTabId) syncSelectionContextMenus(getTabHasSelection(activeTabId));
+        });
+      }
+    }
+
+    if (chromeApi.tabs?.onActivated && typeof chromeApi.tabs.onActivated.addListener === 'function') {
       chromeApi.tabs.onActivated.addListener((activeInfo) => {
-        if (!activeInfo || typeof activeInfo.tabId !== 'number') return;
-        activeTabId = activeInfo.tabId;
-        syncSelectionContextMenus(getTabHasSelection(activeTabId));
-        syncPdfContextMenuForTab(activeTabId);
+        if (activeInfo && typeof activeInfo.tabId === 'number') handleActiveTabChanged(activeInfo.tabId);
       });
     }
 
-    if (
-      chromeApi.windows &&
-      chromeApi.windows.onFocusChanged &&
-      typeof chromeApi.windows.onFocusChanged.addListener === 'function'
-    ) {
+    if (chromeApi.windows?.onFocusChanged && typeof chromeApi.windows.onFocusChanged.addListener === 'function') {
       chromeApi.windows.onFocusChanged.addListener((windowId) => {
-        if (typeof windowId !== 'number' || windowId < 0) return;
-        if (!chromeApi.tabs || typeof chromeApi.tabs.query !== 'function') return;
+        if (typeof windowId !== 'number' || windowId < 0 || !chromeApi.tabs || typeof chromeApi.tabs.query !== 'function') {
+          return;
+        }
         chromeApi.tabs.query({ active: true, windowId }, (tabs) => {
           const tab = tabs && tabs[0];
-          if (!tab || typeof tab.id !== 'number') return;
-          activeTabId = tab.id;
-          syncSelectionContextMenus(getTabHasSelection(activeTabId));
-          syncPdfContextMenuForTab(activeTabId, tab.url);
+          if (tab && typeof tab.id === 'number') handleActiveTabChanged(tab.id, tab.url);
         });
       });
     }
 
-    const readSyncSettings = () =>
+    const storageGet = (store, defaultsObj, mapRes) =>
       new Promise((resolve) => {
-        const syncStore = chromeApi.storage && chromeApi.storage.sync;
-        if (!syncStore || typeof syncStore.get !== 'function') {
-          resolve({ ...DEFAULT_SETTINGS });
+        if (!store || typeof store.get !== 'function') {
+          resolve(mapRes(null));
           return;
         }
         try {
-          syncStore.get(DEFAULT_SETTINGS, (res) => {
-            if (chromeApi.runtime && chromeApi.runtime.lastError) {
-              resolve({ ...DEFAULT_SETTINGS });
-              return;
-            }
-            resolve({ ...DEFAULT_SETTINGS, ...(res || {}) });
+          store.get(defaultsObj, (res) => {
+            resolve(chromeApi.runtime && chromeApi.runtime.lastError ? mapRes(null) : mapRes(res));
           });
         } catch {
-          resolve({ ...DEFAULT_SETTINGS });
+          resolve(mapRes(null));
         }
       });
 
-    const readApiKey = () =>
-      new Promise((resolve) => {
-        const localStore = chromeApi.storage && chromeApi.storage.local;
-        const keyName =
-          (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
-        if (!localStore || typeof localStore.get !== 'function') {
-          resolve('');
-          return;
-        }
-        try {
-          localStore.get({ [keyName]: '' }, (res) => {
-            if (chromeApi.runtime && chromeApi.runtime.lastError) {
-              resolve('');
-              return;
-            }
-            resolve((res && res[keyName]) || '');
-          });
-        } catch {
-          resolve('');
-        }
-      });
+    const readSyncSettings = () =>
+      storageGet(chromeApi.storage && chromeApi.storage.sync, DEFAULT_SETTINGS, (res) => ({
+        ...DEFAULT_SETTINGS,
+        ...(res || {})
+      }));
+
+    const readApiKey = () => {
+      const keyName = (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
+      return storageGet(chromeApi.storage && chromeApi.storage.local, { [keyName]: '' }, (res) => (res && res[keyName]) || '');
+    };
 
     function buildLlmRunnerOptions({ syncCfg, storedApiKey, req, task, signal, onDelta, onThinking }) {
       const isTranslate = task === 'translate';
@@ -860,37 +737,20 @@
           ? defaults.resolveDictionaryMaxTokens(syncCfg.llmMaxTokens, defaultDictTokens)
           : Math.max(defaultDictTokens, Math.min(2048, Number(syncCfg.llmMaxTokens) || defaultDictTokens))
         : isTranslate
-          ? Math.max(
-              llmClient.DEFAULT_TRANSLATE_MAX_TOKENS || 2048,
-              Number(syncCfg.llmMaxTokens) || 2048
-            )
+          ? Math.max(llmClient.DEFAULT_TRANSLATE_MAX_TOKENS || 2048, Number(syncCfg.llmMaxTokens) || 2048)
           : syncCfg.llmMaxTokens;
       const opts = {
         baseUrl: syncCfg.llmBaseUrl,
         apiKey: storedApiKey,
-        model: isDictionary ? syncCfg.llmModel : req.model || syncCfg.llmModel,
+        model: syncCfg.llmModel,
         text: req.text,
         context: req.context || '',
         title: req.title || '',
         scope: req.scope || 'selection',
-        systemPrompt: isDictionary
-          ? ''
-          : req.systemPrompt !== undefined
-            ? req.systemPrompt
-            : isTranslate
-              ? syncCfg.llmTranslatePrompt
-              : syncCfg.llmSystemPrompt,
-        temperature:
-          req.temperature !== undefined
-            ? req.temperature
-            : isDictionary
-              ? 0.2
-              : syncCfg.llmTemperature,
-        maxTokens: isDictionary
-          ? defaultMaxTokens
-          : req.maxTokens !== undefined
-            ? req.maxTokens
-            : defaultMaxTokens,
+        targetLang: isTranslate && (req.targetLang === 'en' || req.targetLang === 'zh') ? req.targetLang : undefined,
+        systemPrompt: isDictionary ? '' : isTranslate ? syncCfg.llmTranslatePrompt : syncCfg.llmSystemPrompt,
+        temperature: isDictionary ? 0.2 : syncCfg.llmTemperature,
+        maxTokens: defaultMaxTokens,
         fetchImpl,
         signal
       };
@@ -899,28 +759,67 @@
       return opts;
     }
 
+    function executeManagedLlmTask({ tabId, frameId, task, req, stream, onDelta, onThinking, setController }) {
+      const isDictionary = task === 'dictionary';
+      const isTranslate = task === 'translate';
+      const llmKey = getLlmKey(tabId, frameId, isDictionary ? 'dict' : 'summary');
+      abortLlmForKey(llmKey);
+      const controller = new AbortController();
+      if (setController) setController(controller);
+      activeLlmControllers.set(llmKey, controller);
+      inFlightLlmCount += 1;
+      syncKeepalive();
+
+      const runner = isDictionary
+        ? stream ? llmClient.lookupDictionaryStreamWithOpenAI : llmClient.lookupDictionaryWithOpenAI
+        : isTranslate
+          ? stream ? llmClient.translateStreamWithOpenAI : llmClient.translateWithOpenAI
+          : stream ? llmClient.summarizeStreamWithOpenAI : llmClient.summarizeWithOpenAI;
+
+      const fallbackErrMsg = isDictionary ? '模型查词失败' : isTranslate ? '模型翻译失败' : '模型摘要失败';
+
+      const promise = Promise.all([readSyncSettings(), readApiKey()])
+        .then(([syncCfg, storedApiKey]) =>
+          runner(
+            buildLlmRunnerOptions({
+              syncCfg,
+              storedApiKey,
+              req,
+              task,
+              signal: controller.signal,
+              onDelta,
+              onThinking
+            })
+          )
+        )
+        .then((result) => ({
+          summary: result.summary,
+          translation: result.translation || result.summary,
+          dictionary: result.dictionary || null,
+          raw: result.raw || result.summary,
+          model: result.model,
+          truncated: Boolean(result.truncated)
+        }))
+        .finally(() => {
+          if (activeLlmControllers.get(llmKey) === controller) activeLlmControllers.delete(llmKey);
+          inFlightLlmCount = Math.max(0, inFlightLlmCount - 1);
+          syncKeepalive();
+        });
+
+      return { promise, fallbackErrMsg };
+    }
+
     function handleEdgeTtsPort(port) {
       let disconnected = false;
       const activeRequests = new Map();
-
       const safePost = (payload) => {
         if (disconnected) return;
-        try {
-          port.postMessage(payload);
-        } catch {
-          disconnected = true;
-        }
+        try { port.postMessage(payload); } catch { disconnected = true; }
       };
 
       port.onDisconnect.addListener(() => {
         disconnected = true;
-        for (const ctrl of activeRequests.values()) {
-          try {
-            ctrl.abort();
-          } catch {
-            // ignore
-          }
-        }
+        for (const ctrl of activeRequests.values()) { try { ctrl.abort(); } catch { /* ignore */ } }
         activeRequests.clear();
       });
 
@@ -941,8 +840,7 @@
           try {
             if (ensureDnrRules && !edgeDnrEnsured) {
               try {
-                const installed = await ensureDnrRules(chromeApi);
-                if (installed) edgeDnrEnsured = true;
+                if (await ensureDnrRules(chromeApi)) edgeDnrEnsured = true;
               } catch (dnrErr) {
                 console.debug(
                   '[ChromeReader] Best-effort Edge DNR setup failed before proxy synthesis:',
@@ -966,15 +864,8 @@
                 onEvent: (ev) => {
                   if (disconnected || controller.signal.aborted || !ev) return;
                   if (ev.type === 'audio') {
-                    const base64 =
-                      typeof ev.data === 'string'
-                        ? ev.data
-                        : ev.bytes
-                          ? uint8ToBase64(ev.bytes)
-                          : '';
-                    if (base64) {
-                      safePost({ type: 'audio', requestId, base64 });
-                    }
+                    const base64 = typeof ev.data === 'string' ? ev.data : ev.bytes ? uint8ToBase64(ev.bytes) : '';
+                    if (base64) safePost({ type: 'audio', requestId, base64 });
                   } else if (ev.type === 'boundary') {
                     safePost({
                       type: 'boundary',
@@ -993,9 +884,7 @@
                   }
                 }
               });
-              if (!donePosted && !disconnected && !controller.signal.aborted) {
-                safePost({ type: 'done', requestId });
-              }
+              if (!donePosted && !disconnected && !controller.signal.aborted) safePost({ type: 'done', requestId });
             } else {
               await client.synthesize({
                 text: msg.text,
@@ -1004,25 +893,20 @@
                 pitch: msg.pitch,
                 signal: controller.signal,
                 onAudio: (chunk) => {
-                  if (disconnected || controller.signal.aborted || !chunk) return;
-                  const base64 = typeof chunk === 'string' ? chunk : uint8ToBase64(chunk);
-                  safePost({ type: 'audio', requestId, base64 });
+                  if (!disconnected && !controller.signal.aborted && chunk) {
+                    safePost({ type: 'audio', requestId, base64: typeof chunk === 'string' ? chunk : uint8ToBase64(chunk) });
+                  }
                 },
                 onBoundary: (ev) => {
-                  if (disconnected || controller.signal.aborted || !ev) return;
-                  safePost({ type: 'boundary', requestId, boundary: ev });
+                  if (!disconnected && !controller.signal.aborted && ev) {
+                    safePost({ type: 'boundary', requestId, boundary: ev });
+                  }
                 }
               });
-              if (!disconnected && !controller.signal.aborted) {
-                safePost({ type: 'done', requestId });
-              }
+              if (!disconnected && !controller.signal.aborted) safePost({ type: 'done', requestId });
             }
           } catch (err) {
-            if (
-              disconnected ||
-              controller.signal.aborted ||
-              (err && (err.name === 'AbortError' || err.code === 'ABORTED'))
-            ) {
+            if (disconnected || controller.signal.aborted || (err && (err.name === 'AbortError' || err.code === 'ABORTED'))) {
               return;
             }
             safePost({
@@ -1033,9 +917,7 @@
               offline: Boolean(err && err.offline)
             });
           } finally {
-            if (activeRequests.get(requestId) === controller) {
-              activeRequests.delete(requestId);
-            }
+            if (activeRequests.get(requestId) === controller) activeRequests.delete(requestId);
             inFlightEdgeProxyCount = Math.max(0, inFlightEdgeProxyCount - 1);
             syncKeepalive();
           }
@@ -1043,168 +925,127 @@
       });
     }
 
-    if (
-      chromeApi.runtime &&
-      chromeApi.runtime.onConnect &&
-      typeof chromeApi.runtime.onConnect.addListener === 'function'
-    ) {
+    const isTrustedSender = (sender) =>
+      !(sender && sender.id && chromeApi.runtime && chromeApi.runtime.id && sender.id !== chromeApi.runtime.id);
+
+    const isExtensionPageSender = (sender) =>
+      Boolean(
+        sender &&
+          typeof sender.url === 'string' &&
+          chromeApi.runtime &&
+          typeof chromeApi.runtime.getURL === 'function' &&
+          sender.url.startsWith(chromeApi.runtime.getURL(''))
+      );
+
+    function resolvePdfTargetTabId(message, sender) {
+      if (sender && sender.tab && typeof sender.tab.id === 'number' && !isExtensionPageSender(sender)) {
+        return sender.tab.id;
+      }
+      if (typeof message.tabId === 'number') return message.tabId;
+      return sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+    }
+
+    if (chromeApi.runtime?.onConnect && typeof chromeApi.runtime.onConnect.addListener === 'function') {
       chromeApi.runtime.onConnect.addListener((port) => {
         if (!port) return;
+        if (!isTrustedSender(port.sender)) {
+          try { if (typeof port.disconnect === 'function') port.disconnect(); } catch { /* ignore */ }
+          return;
+        }
         if (port.name === 'cr-edge-tts') {
           handleEdgeTtsPort(port);
           return;
         }
         if (port.name !== 'cr-llm-stream') return;
         const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
-        const senderFrameId =
-          port.sender && typeof port.sender.frameId === 'number' ? port.sender.frameId : 0;
+        const senderFrameId = port.sender && typeof port.sender.frameId === 'number' ? port.sender.frameId : 0;
         let disconnected = false;
         let activeController = null;
 
         const safePost = (payload) => {
           if (disconnected) return;
-          try {
-            port.postMessage(payload);
-          } catch {
-            disconnected = true;
-          }
+          try { port.postMessage(payload); } catch { disconnected = true; }
         };
 
         port.onDisconnect.addListener(() => {
           disconnected = true;
-          if (activeController) {
-            try {
-              activeController.abort();
-            } catch {
-              // ignore
-            }
-          }
+          if (activeController) { try { activeController.abort(); } catch { /* ignore */ } }
         });
 
         port.onMessage.addListener((msg) => {
           if (!msg || disconnected) return;
-          const isTranslate = msg.task === 'translate';
-          const isDictionary = msg.task === 'dictionary';
-          const task = isDictionary ? 'dictionary' : isTranslate ? 'translate' : 'summary';
-          const llmKey = getLlmKey(tabId, senderFrameId, isDictionary ? 'dict' : 'summary');
-          abortLlmForKey(llmKey);
-          const controller = new AbortController();
-          activeController = controller;
-          activeLlmControllers.set(llmKey, controller);
-          inFlightLlmCount += 1;
-          syncKeepalive();
-
-          Promise.all([readSyncSettings(), readApiKey()])
-            .then(([syncCfg, storedApiKey]) => {
-              const runner = isDictionary
-                ? llmClient.lookupDictionaryStreamWithOpenAI
-                : isTranslate
-                  ? llmClient.translateStreamWithOpenAI
-                  : llmClient.summarizeStreamWithOpenAI;
-              return runner(
-                buildLlmRunnerOptions({
-                  syncCfg,
-                  storedApiKey,
-                  req: msg,
-                  task,
-                  signal: controller.signal,
-                  onDelta: (delta) => safePost({ type: 'delta', delta }),
-                  onThinking: () => safePost({ type: 'thinking' })
-                })
-              );
-            })
-            .then((result) => {
-              safePost({
-                type: 'done',
-                summary: result.summary,
-                translation: result.translation || result.summary,
-                dictionary: result.dictionary || null,
-                raw: result.raw || result.summary,
-                model: result.model,
-                truncated: Boolean(result.truncated)
-              });
-            })
+          const task = msg.task === 'dictionary' ? 'dictionary' : msg.task === 'translate' ? 'translate' : 'summary';
+          const { promise, fallbackErrMsg } = executeManagedLlmTask({
+            tabId,
+            frameId: senderFrameId,
+            task,
+            req: msg,
+            stream: true,
+            setController: (c) => { activeController = c; },
+            onDelta: (delta) => safePost({ type: 'delta', delta }),
+            onThinking: () => safePost({ type: 'thinking' })
+          });
+          promise
+            .then((payload) => safePost({ type: 'done', ...payload }))
             .catch((err) => {
               if (disconnected) return;
               if (err && err.name === 'AbortError') {
                 safePost({ type: 'error', aborted: true, error: '请求已取消' });
                 disconnected = true;
-                try {
-                  if (typeof port.disconnect === 'function') port.disconnect();
-                } catch {
-                  // ignore
-                }
+                try { if (typeof port.disconnect === 'function') port.disconnect(); } catch { /* ignore */ }
                 return;
               }
-              safePost({
-                type: 'error',
-                error:
-                  (err && err.message) ||
-                  (isDictionary ? '模型查词失败' : isTranslate ? '模型翻译失败' : '模型摘要失败')
-              });
-            })
-            .finally(() => {
-              if (activeLlmControllers.get(llmKey) === controller) {
-                activeLlmControllers.delete(llmKey);
-              }
-              inFlightLlmCount = Math.max(0, inFlightLlmCount - 1);
-              syncKeepalive();
+              safePost({ type: 'error', error: (err && err.message) || fallbackErrMsg });
             });
         });
       });
     }
 
     chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (!message || !message.type) return false;
+      if (!isTrustedSender(sender) || !message || !message.type) return false;
+      const senderTabId = sender && sender.tab ? sender.tab.id : null;
+      const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+
+      if (typeof senderTabId === 'number' && typeof sender.tab.url === 'string') {
+        const senderBaseUrl = stripUrlHash(sender.tab.url);
+        if (senderBaseUrl) tabBaseUrls.set(senderTabId, senderBaseUrl);
+      }
+
+      const replyInternalErr = (err) => sendResponse({ ok: false, error: (err && err.message) || '内部错误' });
 
       if (message.type === MSG.UPDATE_SELECTION_STATE) {
-        const tabId = sender && sender.tab ? sender.tab.id : null;
-        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
-        if (typeof tabId === 'number') {
-          setFrameSelectionState(tabId, senderFrameId, Boolean(message.hasSelection));
+        if (typeof senderTabId === 'number') {
+          setFrameSelectionState(senderTabId, senderFrameId, Boolean(message.hasSelection));
           const isSenderActive =
-            (sender.tab && sender.tab.active === true) ||
-            activeTabId === null ||
-            activeTabId === tabId;
-          if (sender.tab && sender.tab.active === true) {
-            activeTabId = tabId;
-          }
-          if (isSenderActive) {
-            syncSelectionContextMenus(getTabHasSelection(tabId));
-          }
+            sender.tab.active === true || activeTabId === null || activeTabId === senderTabId;
+          if (sender.tab.active === true) activeTabId = senderTabId;
+          if (isSenderActive) syncSelectionContextMenus(getTabHasSelection(senderTabId));
         }
         sendResponse({ ok: true });
         return false;
       }
 
       if (message.type === MSG.GET_VOICES) {
-        ttsProvider.getVoices().then((voices) => {
-          sendResponse({ ok: true, voices });
-        });
+        Promise.resolve(ttsProvider.getVoices())
+          .then((voices) => sendResponse({ ok: true, voices }))
+          .catch(replyInternalErr);
         return true;
       }
 
       if (message.type === MSG.SPEAK_CHUNK) {
-        const tabId = sender && sender.tab ? sender.tab.id : null;
-        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
         const { text, utteranceId, voiceName, rate, pitch, volume, lang } = message;
         const sanitizedText =
           typeof defaults.sanitizeTextForTts === 'function'
             ? defaults.sanitizeTextForTts(text)
             : String(text || '').replace(/[_\uFF3F]/g, ' ');
 
-        ready.then(() => {
-          claimActiveSession(tabId, { frameId: senderFrameId, utteranceId, engine: 'system' });
-
-          ttsProvider.speak(
-            sanitizedText,
-            { voiceName, rate, pitch, volume, lang },
-            (event) => {
-              if (activeSession.utteranceId !== utteranceId) {
-                return;
-              }
+        ready
+          .then(() => {
+            claimActiveSession(senderTabId, { frameId: senderFrameId, utteranceId, engine: 'system' });
+            ttsProvider.speak(sanitizedText, { voiceName, rate, pitch, volume, lang }, (event) => {
+              if (activeSession.utteranceId !== utteranceId) return;
               notifyTab(
-                tabId,
+                senderTabId,
                 {
                   type: MSG.TTS_EVENT,
                   utteranceId,
@@ -1216,74 +1057,63 @@
                 senderFrameId
               );
               if (
-                event.type === 'end' ||
-                event.type === 'interrupted' ||
-                event.type === 'cancelled' ||
-                event.type === 'error'
+                (event.type === 'end' || event.type === 'interrupted' || event.type === 'cancelled' || event.type === 'error') &&
+                activeSession.utteranceId === utteranceId
               ) {
-                if (activeSession.utteranceId === utteranceId) {
-                  setActiveSession({
-                    tabId: activeSession.tabId,
-                    frameId: activeSession.frameId,
-                    utteranceId: null,
-                    engine: activeSession.engine
-                  });
-                }
+                setActiveSession({
+                  tabId: activeSession.tabId,
+                  frameId: activeSession.frameId,
+                  utteranceId: null,
+                  engine: activeSession.engine
+                });
               }
-            }
-          );
-
-          sendResponse({ ok: true });
-        });
+            });
+            sendResponse({ ok: true });
+          })
+          .catch(replyInternalErr);
         return true;
       }
 
       if (message.type === MSG.STOP_SPEAK) {
-        const tabId = sender && sender.tab ? sender.tab.id : null;
-        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
-        if (!message.keepSummaryLlm) {
-          abortLlmForKey(getLlmKey(tabId, senderFrameId, 'summary'));
-        }
-        ready.then(() => {
-          if (
-            tabId === null ||
-            (activeSession.tabId === tabId &&
-              (activeSession.frameId === null || activeSession.frameId === senderFrameId))
-          ) {
-            ttsProvider.stop();
-            clearActiveSession();
-          }
-          sendResponse({ ok: true });
-        });
+        if (!message.keepSummaryLlm) abortLlmForKey(getLlmKey(senderTabId, senderFrameId, 'summary'));
+        ready
+          .then(() => {
+            if (
+              senderTabId === null ||
+              (activeSession.tabId === senderTabId &&
+                (activeSession.frameId === null || activeSession.frameId === senderFrameId))
+            ) {
+              ttsProvider.stop();
+              clearActiveSession();
+            }
+            sendResponse({ ok: true });
+          })
+          .catch(replyInternalErr);
         return true;
       }
 
       if (message.type === MSG.CANCEL_LLM) {
-        const tabId = sender && sender.tab ? sender.tab.id : null;
-        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
         const group = message.task === 'dictionary' || message.group === 'dict' ? 'dict' : 'summary';
-        abortLlmForKey(getLlmKey(tabId, senderFrameId, group));
+        abortLlmForKey(getLlmKey(senderTabId, senderFrameId, group));
         sendResponse({ ok: true });
         return false;
       }
 
       if (message.type === MSG.CLAIM_SESSION) {
-        const tabId = sender && sender.tab ? sender.tab.id : null;
-        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
         const engine = message.engine || 'edge-direct';
-        ready.then(() => {
-          if (tabId !== null) {
-            claimActiveSession(tabId, {
-              frameId: senderFrameId,
-              utteranceId: message.utteranceId || null,
-              engine
-            });
-          }
-          if (engine === 'edge-direct') {
-            installEdgeDnrRules();
-          }
-          sendResponse({ ok: true });
-        });
+        ready
+          .then(() => {
+            if (senderTabId !== null) {
+              claimActiveSession(senderTabId, {
+                frameId: senderFrameId,
+                utteranceId: message.utteranceId || null,
+                engine
+              });
+            }
+            if (engine === 'edge-direct') installEdgeDnrRules();
+            sendResponse({ ok: true });
+          })
+          .catch(replyInternalErr);
         return true;
       }
 
@@ -1294,7 +1124,7 @@
             try {
               const res = await fetchWithTimeout(url, { method: 'HEAD' }, 3000);
               const dateHeader =
-                res && res.headers && typeof res.headers.get === 'function'
+                res?.headers && typeof res.headers.get === 'function'
                   ? res.headers.get('date') || res.headers.get('Date')
                   : null;
               const serverMs = dateHeader ? Date.parse(dateHeader) : NaN;
@@ -1307,7 +1137,7 @@
             }
           }
           sendResponse({ ok: false, error: lastError });
-        })();
+        })().catch(replyInternalErr);
         return true;
       }
 
@@ -1316,66 +1146,55 @@
           .then(() => ensureDnrRules(chromeApi))
           .then((installed) => {
             const readyFlag = Boolean(installed);
-            sendResponse({
-              ok: readyFlag,
-              mode: 'edge-direct',
-              dnrReady: readyFlag
-            });
+            sendResponse({ ok: readyFlag, mode: 'edge-direct', dnrReady: readyFlag });
           })
           .catch((err) => {
             const errMsg = (err && err.message) || String(err);
             console.debug('[ChromeReader] Edge direct health check failed:', errMsg);
-            sendResponse({
-              ok: false,
-              mode: 'edge-direct',
-              error: errMsg
-            });
+            sendResponse({ ok: false, mode: 'edge-direct', error: errMsg });
           });
         return true;
       }
 
       if (message.type === MSG.EDGE_GET_VOICES) {
-        const voices =
-          (defaults && Array.isArray(defaults.EDGE_DEFAULT_VOICES) && defaults.EDGE_DEFAULT_VOICES) ||
-          [];
-        sendResponse({ ok: true, voices });
+        sendResponse({
+          ok: true,
+          voices: (defaults && Array.isArray(defaults.EDGE_DEFAULT_VOICES) && defaults.EDGE_DEFAULT_VOICES) || []
+        });
         return false;
       }
 
       if (message.type === MSG.GET_ACTIVE_PLAYBACK_TAB) {
-        runAfterReady(() => {
-          if (typeof activeSession.tabId !== 'number') {
-            sendResponse({ ok: true, active: false });
-            return;
-          }
-          const tabId = activeSession.tabId;
-          const frameId = typeof activeSession.frameId === 'number' ? activeSession.frameId : 0;
-          const finishWithTitle = (title) => {
-            sendResponse({
-              ok: true,
-              active: true,
-              tabId,
-              frameId,
-              engine: activeSession.engine || 'edge-direct',
-              title: title || ''
-            });
-          };
-          if (chromeApi.tabs && typeof chromeApi.tabs.get === 'function') {
-            try {
-              chromeApi.tabs.get(tabId, (tab) => {
-                if (chromeApi.runtime && chromeApi.runtime.lastError) {
-                  finishWithTitle('');
-                  return;
-                }
-                finishWithTitle((tab && tab.title) || '');
+        ready
+          .then(() => {
+            if (typeof activeSession.tabId !== 'number') {
+              sendResponse({ ok: true, active: false });
+              return;
+            }
+            const tabId = activeSession.tabId;
+            const frameId = typeof activeSession.frameId === 'number' ? activeSession.frameId : 0;
+            const finishWithTitle = (title) =>
+              sendResponse({
+                ok: true,
+                active: true,
+                tabId,
+                frameId,
+                engine: activeSession.engine || 'edge-direct',
+                title: title || ''
               });
-            } catch {
+            if (chromeApi.tabs && typeof chromeApi.tabs.get === 'function') {
+              try {
+                chromeApi.tabs.get(tabId, (tab) => {
+                  finishWithTitle(chromeApi.runtime && chromeApi.runtime.lastError ? '' : (tab && tab.title) || '');
+                });
+              } catch {
+                finishWithTitle('');
+              }
+            } else {
               finishWithTitle('');
             }
-          } else {
-            finishWithTitle('');
-          }
-        });
+          })
+          .catch(replyInternalErr);
         return true;
       }
 
@@ -1389,19 +1208,18 @@
           sendResponse({ ok: false, error: '不支持的 PDF 协议地址' });
           return false;
         }
-        markPdfUrlBypassed(rawUrl);
-        const targetTabId =
-          typeof message.tabId === 'number'
-            ? message.tabId
-            : sender && sender.tab && typeof sender.tab.id === 'number'
-              ? sender.tab.id
-              : null;
-        if (targetTabId !== null) {
-          bypassedPdfTabs.add(targetTabId);
-          persistBypassedPdfTabs();
-        }
-        sendResponse({ ok: true, nativeUrl: pdfUtils.appendNativeBypassHash(rawUrl) });
-        return false;
+        const targetTabId = resolvePdfTargetTabId(message, sender);
+        ready
+          .then(() => {
+            markPdfUrlBypassed(rawUrl);
+            if (targetTabId !== null) {
+              bypassedPdfTabs.add(targetTabId);
+              persistBypassedPdfTabs();
+            }
+            sendResponse({ ok: true, nativeUrl: pdfUtils.appendNativeBypassHash(rawUrl) });
+          })
+          .catch(replyInternalErr);
+        return true;
       }
 
       if (message.type === MSG.OPEN_PDF_VIEWER) {
@@ -1415,21 +1233,17 @@
           sendResponse({ ok: false, error: '无法构建 PDF 阅读器地址' });
           return false;
         }
-        const targetTabId =
-          typeof message.tabId === 'number'
-            ? message.tabId
-            : sender && sender.tab && typeof sender.tab.id === 'number'
-              ? sender.tab.id
+        const targetTabId = resolvePdfTargetTabId(message, sender);
+        const openPromise =
+          message.newTab || targetTabId === null
+            ? chromeApi.tabs && typeof chromeApi.tabs.create === 'function'
+              ? chromeApi.tabs.create({ url: viewerUrl })
+              : null
+            : chromeApi.tabs && typeof chromeApi.tabs.update === 'function'
+              ? chromeApi.tabs.update(targetTabId, { url: viewerUrl })
               : null;
-        if (message.newTab || targetTabId === null) {
-          if (chromeApi.tabs && typeof chromeApi.tabs.create === 'function') {
-            Promise.resolve(chromeApi.tabs.create({ url: viewerUrl }))
-              .then(() => sendResponse({ ok: true, viewerUrl }))
-              .catch((err) => sendResponse({ ok: false, error: (err && err.message) || '打开失败' }));
-            return true;
-          }
-        } else if (chromeApi.tabs && typeof chromeApi.tabs.update === 'function') {
-          Promise.resolve(chromeApi.tabs.update(targetTabId, { url: viewerUrl }))
+        if (openPromise !== null) {
+          Promise.resolve(openPromise)
             .then(() => sendResponse({ ok: true, viewerUrl }))
             .catch((err) => sendResponse({ ok: false, error: (err && err.message) || '打开失败' }));
           return true;
@@ -1448,19 +1262,8 @@
               fetchImpl
             })
           )
-          .then((result) => {
-            sendResponse({
-              ok: true,
-              model: result.model,
-              latencyMs: result.latencyMs
-            });
-          })
-          .catch((err) => {
-            sendResponse({
-              ok: false,
-              error: (err && err.message) || '模型连接测试失败'
-            });
-          });
+          .then((result) => sendResponse({ ok: true, model: result.model, latencyMs: result.latencyMs }))
+          .catch((err) => sendResponse({ ok: false, error: (err && err.message) || '模型连接测试失败' }));
         return true;
       }
 
@@ -1469,62 +1272,20 @@
         message.type === MSG.TRANSLATE_TEXT ||
         message.type === MSG.LOOKUP_DICTIONARY
       ) {
-        const isTranslate = message.type === MSG.TRANSLATE_TEXT;
-        const isDictionary = message.type === MSG.LOOKUP_DICTIONARY;
-        const task = isDictionary ? 'dictionary' : isTranslate ? 'translate' : 'summary';
-        const tabId = sender && sender.tab ? sender.tab.id : null;
-        const senderFrameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
-        const llmKey = getLlmKey(tabId, senderFrameId, isDictionary ? 'dict' : 'summary');
-
-        abortLlmForKey(llmKey);
-        const controller = new AbortController();
-        activeLlmControllers.set(llmKey, controller);
-        inFlightLlmCount += 1;
-        syncKeepalive();
-
-        Promise.all([readSyncSettings(), readApiKey()])
-          .then(([syncCfg, storedApiKey]) => {
-            const runner = isDictionary
-              ? llmClient.lookupDictionaryWithOpenAI
-              : isTranslate
-                ? llmClient.translateWithOpenAI
-                : llmClient.summarizeWithOpenAI;
-            return runner(
-              buildLlmRunnerOptions({
-                syncCfg,
-                storedApiKey,
-                req: message,
-                task,
-                signal: controller.signal
-              })
-            );
-          })
-          .then((result) => {
-            sendResponse({
-              ok: true,
-              summary: result.summary,
-              translation: result.translation || result.summary,
-              dictionary: result.dictionary || null,
-              raw: result.raw || result.summary,
-              model: result.model,
-              truncated: Boolean(result.truncated)
-            });
-          })
-          .catch((err) => {
-            sendResponse({
-              ok: false,
-              error:
-                (err && err.message) ||
-                (isDictionary ? '模型查词失败' : isTranslate ? '模型翻译失败' : '模型摘要失败')
-            });
-          })
-          .finally(() => {
-            if (activeLlmControllers.get(llmKey) === controller) {
-              activeLlmControllers.delete(llmKey);
-            }
-            inFlightLlmCount = Math.max(0, inFlightLlmCount - 1);
-            syncKeepalive();
-          });
+        const task =
+          message.type === MSG.LOOKUP_DICTIONARY
+            ? 'dictionary'
+            : message.type === MSG.TRANSLATE_TEXT ? 'translate' : 'summary';
+        const { promise, fallbackErrMsg } = executeManagedLlmTask({
+          tabId: senderTabId,
+          frameId: senderFrameId,
+          task,
+          req: message,
+          stream: false
+        });
+        promise
+          .then((payload) => sendResponse({ ok: true, ...payload }))
+          .catch((err) => sendResponse({ ok: false, error: (err && err.message) || fallbackErrMsg }));
         return true;
       }
 

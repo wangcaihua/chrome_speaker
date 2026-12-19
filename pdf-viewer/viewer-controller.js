@@ -5,34 +5,45 @@
   const DEFAULT_BASE_WIDTH = 612;
   const DEFAULT_BASE_HEIGHT = 792;
   const DEFAULT_FETCH_TIMEOUT_MS = 30000;
+  const DEFAULT_PARSE_TIMEOUT_MS = 30000;
   const DEFAULT_MAX_PDF_BYTES = 100 * 1024 * 1024;
   const DEFAULT_MAX_CACHED_CANVASES = 10;
+  const TEXT_KEEP_WINDOW = 5;
 
-  function isPdfMagicHeader(bytes) {
-    return (
-      Boolean(bytes) &&
-      bytes.length >= 5 &&
-      bytes[0] === 0x25 &&
-      bytes[1] === 0x50 &&
-      bytes[2] === 0x44 &&
-      bytes[3] === 0x46 &&
-      bytes[4] === 0x2d
-    );
-  }
+  const isPdfMagicHeader = (b) =>
+    Boolean(b && b.length >= 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2d);
 
-  function safeCancelRenderTask(task) {
-    if (task && typeof task.cancel === 'function') {
+  function safeCall(obj, method) {
+    if (obj && typeof obj[method] === 'function') {
       try {
-        task.cancel();
-      } catch {
-        // ignore cancel error
-      }
+        const res = obj[method]();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch { /* ignore */ }
     }
   }
+
+  const safeCancelRenderTask = (task) => safeCall(task, 'cancel');
+  const safeDestroyLoadingTask = (task) => safeCall(task, 'destroy');
+  const safeCleanupPage = (page) => safeCall(page, 'cleanup');
+  const safeDestroyPdfDoc = (pdfDoc) => safeCall(pdfDoc, 'destroy');
 
   function safeLogAsyncError(err) {
     if (err && err.name === 'RenderingCancelledException') return;
     console.debug('[ChromeReader PDF] Async action error:', err);
+  }
+
+  function mergeByteChunks(chunks, totalBytes, defaults) {
+    if (chunks.length === 1 && chunks[0].byteLength === totalBytes) return chunks[0];
+    if (defaults && typeof defaults.concatUint8Arrays === 'function') {
+      return defaults.concatUint8Arrays(chunks, totalBytes);
+    }
+    const out = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
   }
 
   function createPdfViewerController(deps = {}) {
@@ -44,69 +55,75 @@
     const pdfLayout = deps.pdfLayout !== undefined ? deps.pdfLayout : win.ChromeReaderPdfLayout || null;
     const defaults = deps.defaults !== undefined ? deps.defaults : win.ChromeReaderDefaults || {};
     const MSG = defaults.MSG || {};
-    const fetchImpl =
-      deps.fetch ||
-      (typeof win.fetch === 'function' ? win.fetch.bind(win) : globalScope.fetch);
+    const fetchImpl = deps.fetch || (typeof win.fetch === 'function' ? win.fetch.bind(win) : globalScope.fetch);
     const IntersectionObserverCtor =
       deps.IntersectionObserver !== undefined ? deps.IntersectionObserver : win.IntersectionObserver;
     const raf =
       deps.requestAnimationFrame ||
-      (typeof win.requestAnimationFrame === 'function'
-        ? win.requestAnimationFrame.bind(win)
-        : (fn) => setTimeout(fn, 0));
-    const fetchTimeoutMs =
-      typeof deps.fetchTimeoutMs === 'number' && deps.fetchTimeoutMs > 0
-        ? deps.fetchTimeoutMs
-        : DEFAULT_FETCH_TIMEOUT_MS;
-    const maxPdfBytes =
-      typeof deps.maxPdfBytes === 'number' && deps.maxPdfBytes > 0
-        ? deps.maxPdfBytes
-        : DEFAULT_MAX_PDF_BYTES;
-    const maxCachedCanvases =
-      typeof deps.maxCachedCanvases === 'number' && deps.maxCachedCanvases > 0
-        ? deps.maxCachedCanvases
-        : DEFAULT_MAX_CACHED_CANVASES;
+      (typeof win.requestAnimationFrame === 'function' ? win.requestAnimationFrame.bind(win) : (fn) => setTimeout(fn, 0));
+    const posOpt = (val, fb) => (typeof val === 'number' && val > 0 ? val : fb);
+    const fetchTimeoutMs = posOpt(deps.fetchTimeoutMs, DEFAULT_FETCH_TIMEOUT_MS);
+    const parseTimeoutMs = posOpt(deps.parseTimeoutMs, DEFAULT_PARSE_TIMEOUT_MS);
+    const maxPdfBytes = posOpt(deps.maxPdfBytes, DEFAULT_MAX_PDF_BYTES);
+    const maxCachedCanvases = posOpt(deps.maxCachedCanvases, DEFAULT_MAX_CACHED_CANVASES);
     const autoInit = deps.autoInit !== false;
 
-    function getExtUrl(relPath) {
-      if (chromeApi && chromeApi.runtime && typeof chromeApi.runtime.getURL === 'function') {
-        return chromeApi.runtime.getURL(relPath);
+    const createOversizeError = () =>
+      new Error(
+        `PDF 文件体积过大（超过 ${Math.max(1, Math.round(maxPdfBytes / (1024 * 1024)))}MB），请改用 Chrome 原生查看器打开`
+      );
+
+    function isAllowedPdfUrl(rawUrl) {
+      let parsed = null;
+      if (pdfUtils && typeof pdfUtils.safeParseUrl === 'function') {
+        parsed = pdfUtils.safeParseUrl(rawUrl);
+      } else if (typeof rawUrl === 'string' && rawUrl.trim()) {
+        try { parsed = new URL(rawUrl.trim()); } catch { parsed = null; }
       }
-      return `../${relPath}`;
+      if (!parsed) return false;
+      return pdfUtils && typeof pdfUtils.isSupportedPdfProtocol === 'function'
+        ? pdfUtils.isSupportedPdfProtocol(parsed.protocol)
+        : parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'file:';
     }
+
+    const getExtUrl = (relPath) =>
+      chromeApi?.runtime && typeof chromeApi.runtime.getURL === 'function'
+        ? chromeApi.runtime.getURL(relPath)
+        : `../${relPath}`;
 
     if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
       pdfjsLib.GlobalWorkerOptions.workerSrc = getExtUrl('vendor/pdfjs/pdf.worker.min.mjs');
     }
 
+    const byId = (id) => doc.getElementById(id);
     const dom = {
-      docTitle: doc.getElementById('doc-title'),
-      btnToggleOutline: doc.getElementById('btn-toggle-outline'),
-      btnCloseOutline: doc.getElementById('btn-close-outline'),
-      outlineSidebar: doc.getElementById('outline-sidebar'),
-      outlineList: doc.getElementById('outline-list'),
-      btnPrevPage: doc.getElementById('btn-prev-page'),
-      btnNextPage: doc.getElementById('btn-next-page'),
-      pageInput: doc.getElementById('page-input'),
-      pageCount: doc.getElementById('page-count'),
-      btnZoomOut: doc.getElementById('btn-zoom-out'),
-      btnZoomIn: doc.getElementById('btn-zoom-in'),
-      btnFitWidth: doc.getElementById('btn-fit-width'),
-      zoomLabel: doc.getElementById('zoom-label'),
-      btnReadPage: doc.getElementById('btn-read-page'),
-      btnSummaryPdf: doc.getElementById('btn-summary-pdf'),
-      btnTranslatePdf: doc.getElementById('btn-translate-pdf'),
-      btnOpenLocal: doc.getElementById('btn-open-local'),
-      localFileInput: doc.getElementById('local-file-input'),
-      btnOpenNative: doc.getElementById('btn-open-native'),
-      viewerMain: doc.getElementById('viewer-main'),
-      pdfPages: doc.getElementById('pdf-pages'),
-      statusBanner: doc.getElementById('status-banner'),
-      statusSpinner: doc.getElementById('status-spinner'),
-      statusTitle: doc.getElementById('status-title'),
-      statusDesc: doc.getElementById('status-desc'),
-      statusActions: doc.getElementById('status-actions'),
-      dropOverlay: doc.getElementById('drop-overlay')
+      docTitle: byId('doc-title'),
+      btnToggleOutline: byId('btn-toggle-outline'),
+      btnCloseOutline: byId('btn-close-outline'),
+      outlineSidebar: byId('outline-sidebar'),
+      outlineList: byId('outline-list'),
+      btnPrevPage: byId('btn-prev-page'),
+      btnNextPage: byId('btn-next-page'),
+      pageInput: byId('page-input'),
+      pageCount: byId('page-count'),
+      btnZoomOut: byId('btn-zoom-out'),
+      btnZoomIn: byId('btn-zoom-in'),
+      btnFitWidth: byId('btn-fit-width'),
+      zoomLabel: byId('zoom-label'),
+      btnReadPage: byId('btn-read-page'),
+      btnSummaryPdf: byId('btn-summary-pdf'),
+      btnTranslatePdf: byId('btn-translate-pdf'),
+      btnOpenLocal: byId('btn-open-local'),
+      localFileInput: byId('local-file-input'),
+      btnOpenNative: byId('btn-open-native'),
+      viewerMain: byId('viewer-main'),
+      pdfPages: byId('pdf-pages'),
+      statusBanner: byId('status-banner'),
+      statusSpinner: byId('status-spinner'),
+      statusTitle: byId('status-title'),
+      statusDesc: byId('status-desc'),
+      statusActions: byId('status-actions'),
+      dropOverlay: byId('drop-overlay')
     };
 
     const state = {
@@ -162,24 +179,11 @@
       dom.statusBanner.hidden = false;
     }
 
-    function hideStatus() {
-      dom.statusBanner.hidden = true;
-    }
+    const hideStatus = () => { dom.statusBanner.hidden = true; };
 
     function buildPdfErrorActions(sourceUrl = state.sourceUrl) {
-      const actions = [
-        {
-          label: '📂 选择本地 PDF 文件',
-          primary: true,
-          onClick: () => dom.localFileInput.click()
-        }
-      ];
-      if (sourceUrl) {
-        actions.push({
-          label: '↗ 用原生查看器打开',
-          onClick: openInNativeViewer
-        });
-      }
+      const actions = [{ label: '📂 选择本地 PDF 文件', primary: true, onClick: () => dom.localFileInput.click() }];
+      if (sourceUrl) actions.push({ label: '↗ 用原生查看器打开', onClick: openInNativeViewer });
       return actions;
     }
 
@@ -199,11 +203,8 @@
       dom.pageInput.disabled = !hasDoc;
       dom.btnPrevPage.disabled = !hasDoc || state.currentPage <= 1;
       dom.btnNextPage.disabled = !hasDoc || state.currentPage >= state.numPages;
-      dom.btnReadPage.disabled = !hasDoc;
-      dom.btnSummaryPdf.disabled = !hasDoc;
-      dom.btnTranslatePdf.disabled = !hasDoc;
-      const pct = Number.isFinite(state.scale) ? Math.round(state.scale * 100) : 100;
-      dom.zoomLabel.textContent = `${pct}%`;
+      dom.btnReadPage.disabled = dom.btnSummaryPdf.disabled = dom.btnTranslatePdf.disabled = !hasDoc;
+      dom.zoomLabel.textContent = `${Number.isFinite(state.scale) ? Math.round(state.scale * 100) : 100}%`;
       dom.btnOpenNative.style.display = state.sourceUrl ? 'inline-flex' : 'none';
     }
 
@@ -211,9 +212,14 @@
       if (pageNum === state.currentPage) return;
       state.currentPage = pageNum;
       updateToolbarState();
-      if (warmup && state.pdfDoc) {
-        warmupNearbyTextLayers(pageNum, state.renderEpoch);
-      }
+      if (warmup && state.pdfDoc) warmupNearbyTextLayers(pageNum, state.renderEpoch);
+    }
+
+    function resetPageCanvas(ps) {
+      ps.canvas.width = 0;
+      ps.canvas.height = 0;
+      ps.renderedScale = 0;
+      safeCleanupPage(ps.page);
     }
 
     function evictDistantCanvases() {
@@ -222,10 +228,7 @@
         let maxDist = -1;
         for (const p of state.renderedCanvasPages) {
           const dist = Math.abs(p - state.currentPage);
-          if (dist > maxDist) {
-            maxDist = dist;
-            victim = p;
-          }
+          if (dist > maxDist) { maxDist = dist; victim = p; }
         }
         if (victim === null) break;
         state.renderedCanvasPages.delete(victim);
@@ -233,17 +236,20 @@
         if (ps) {
           safeCancelRenderTask(ps.renderTask);
           ps.renderTask = null;
-          ps.canvas.width = 0;
-          ps.canvas.height = 0;
-          ps.renderedScale = 0;
           ps.textContent = null;
-          if (ps.page && typeof ps.page.cleanup === 'function') {
-            try {
-              ps.page.cleanup();
-            } catch {
-              // ignore cleanup error
-            }
-          }
+          resetPageCanvas(ps);
+        }
+      }
+
+      for (const ps of state.pageStates.values()) {
+        if (Math.abs(ps.pageNum - state.currentPage) <= TEXT_KEEP_WINDOW) continue;
+        if (state.renderedCanvasPages.has(ps.pageNum) || ps.renderPromise || ps.renderTask) continue;
+        if (ps.textScale > 0 || ps.layoutResult || ps.textContent || ps.page) {
+          ps.textLayer.innerHTML = '';
+          ps.textScale = 0;
+          ps.layoutResult = ps.textContent = null;
+          safeCleanupPage(ps.page);
+          ps.page = null;
         }
       }
     }
@@ -253,32 +259,14 @@
       state.renderEpoch += 1;
 
       if (state.activeFetchController) {
-        try {
-          state.activeFetchController.abort();
-        } catch {
-          // ignore abort error
-        }
+        safeCall(state.activeFetchController, 'abort');
         state.activeFetchController = null;
       }
-
       if (state.loadingTask) {
-        try {
-          if (typeof state.loadingTask.destroy === 'function') {
-            Promise.resolve(state.loadingTask.destroy()).catch(() => {});
-          }
-        } catch {
-          // ignore destroy error
-        }
+        safeDestroyLoadingTask(state.loadingTask);
         state.loadingTask = null;
       }
-
-      if (win.__chromeReaderController && typeof win.__chromeReaderController.stopReading === 'function') {
-        try {
-          win.__chromeReaderController.stopReading();
-        } catch {
-          // ignore stopReading error
-        }
-      }
+      safeCall(win.__chromeReaderController, 'stopReading');
 
       if (state.observer) {
         state.observer.disconnect();
@@ -287,36 +275,21 @@
 
       for (const ps of state.pageStates.values()) {
         safeCancelRenderTask(ps.renderTask);
-        ps.renderTask = null;
-        ps.renderPromise = null;
+        ps.renderTask = ps.renderPromise = null;
         ps.renderingScale = 0;
-        ps.canvas.width = 0;
-        ps.canvas.height = 0;
-        ps.renderedScale = 0;
-        if (ps.page && typeof ps.page.cleanup === 'function') {
-          try {
-            ps.page.cleanup();
-          } catch {
-            // ignore cleanup error
-          }
-        }
+        resetPageCanvas(ps);
       }
 
       state.pageStates.clear();
       state.renderedCanvasPages.clear();
-      state.fullTextCache = null;
-      state.fullTextPromise = null;
+      state.fullTextCache = state.fullTextPromise = null;
       dom.pdfPages.innerHTML = '';
       dom.outlineList.innerHTML = '';
       dom.outlineSidebar.hidden = true;
       dom.btnToggleOutline.disabled = true;
 
       if (state.pdfDoc) {
-        try {
-          state.pdfDoc.destroy();
-        } catch {
-          // ignore destroy error
-        }
+        safeDestroyPdfDoc(state.pdfDoc);
         state.pdfDoc = null;
       }
       state.numPages = 0;
@@ -365,7 +338,8 @@
         renderTask: null,
         page: null,
         textContent: null,
-        layoutResult: null
+        layoutResult: null,
+        plainText: null
       };
       state.pageStates.set(pageNum, ps);
       return ps;
@@ -377,10 +351,21 @@
       if (ps && ps.textContent) return ps.textContent;
       const page = existingPage || (await state.pdfDoc.getPage(pageNum));
       const content = await page.getTextContent({ includeMarkedContent: false });
-      if (ps && state.pageStates.get(pageNum) === ps) {
-        ps.textContent = content;
-      }
+      if (ps && state.pageStates.get(pageNum) === ps) ps.textContent = content;
       return content;
+    }
+
+    function syncPageViewport(ps, page, scale) {
+      ps.page = page;
+      const baseVp = page.getViewport({ scale: 1 });
+      if (baseVp.width > 0 && baseVp.height > 0) {
+        ps.baseWidth = baseVp.width;
+        ps.baseHeight = baseVp.height;
+      }
+      const viewport = page.getViewport({ scale });
+      ps.container.style.width = `${Math.round(viewport.width)}px`;
+      ps.container.style.height = `${Math.round(viewport.height)}px`;
+      return viewport;
     }
 
     function buildTextLayerDom(ps, page, viewport, textContent) {
@@ -416,25 +401,27 @@
             let displayStr = item.str;
             if (ii < line.items.length - 1) {
               const nextItem = line.items[ii + 1];
-              const gap = nextItem.left - item.right;
-              const avgFont = (item.fontSize + nextItem.fontSize) / 2;
-              if (pdfLayout.shouldInsertWordSpace(displayStr, nextItem.str, gap, avgFont)) {
+              if (
+                pdfLayout.shouldInsertWordSpace(
+                  displayStr,
+                  nextItem.str,
+                  nextItem.left - item.right,
+                  (item.fontSize + nextItem.fontSize) / 2
+                )
+              ) {
                 displayStr += ' ';
               }
             } else if (li < para.lines.length - 1) {
               const nextLine = para.lines[li + 1];
-              const nextFirstStr = nextLine && nextLine.items && nextLine.items[0] ? nextLine.items[0].str : '';
-              if (pdfLayout.shouldInsertLineJoinSpace(displayStr, nextFirstStr)) {
-                displayStr += ' ';
-              }
+              const nextFirstStr = nextLine?.items?.[0]?.str || '';
+              if (pdfLayout.shouldInsertLineJoinSpace(displayStr, nextFirstStr)) displayStr += ' ';
             }
             span.textContent = displayStr;
 
             const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
             const fontHeight = Math.max(4, Math.hypot(tx[2], tx[3]) || item.fontSize * viewport.scale);
             const angle = Math.atan2(tx[1], tx[0]);
-            const fontStyle = styles[item.fontName];
-            const fontFamily = (fontStyle && fontStyle.fontFamily) || 'sans-serif';
+            const fontFamily = (styles[item.fontName] && styles[item.fontName].fontFamily) || 'sans-serif';
 
             span.style.left = `${tx[4].toFixed(2)}px`;
             span.style.top = `${(tx[5] - fontHeight * 0.85).toFixed(2)}px`;
@@ -459,10 +446,7 @@
             pEl.appendChild(span);
           }
         }
-
-        if (pEl.childNodes.length > 0) {
-          frag.appendChild(pEl);
-        }
+        if (pEl.childNodes.length > 0) frag.appendChild(pEl);
       }
 
       ps.textLayer.innerHTML = '';
@@ -477,15 +461,7 @@
       const epoch = state.renderEpoch;
       const page = await state.pdfDoc.getPage(pageNum);
       if (epoch !== state.renderEpoch || !state.pdfDoc) return;
-      ps.page = page;
-      const baseVp = page.getViewport({ scale: 1 });
-      if (baseVp.width > 0 && baseVp.height > 0) {
-        ps.baseWidth = baseVp.width;
-        ps.baseHeight = baseVp.height;
-      }
-      const viewport = page.getViewport({ scale: state.scale });
-      ps.container.style.width = `${Math.round(viewport.width)}px`;
-      ps.container.style.height = `${Math.round(viewport.height)}px`;
+      const viewport = syncPageViewport(ps, page, state.scale);
       const textContent = await getPageTextContentCached(pageNum, page);
       if (epoch !== state.renderEpoch || !state.pdfDoc || !textContent) return;
       buildTextLayerDom(ps, page, viewport, textContent);
@@ -493,14 +469,11 @@
 
     function warmupNearbyTextLayers(centerPage, epoch = state.renderEpoch) {
       if (!state.pdfDoc || !state.numPages) return;
-      const start = Math.max(1, centerPage + 1);
       const end = Math.min(state.numPages, centerPage + 3);
-      for (let p = start; p <= end; p += 1) {
+      for (let p = Math.max(1, centerPage + 1); p <= end; p += 1) {
         if (epoch !== state.renderEpoch || !state.pdfDoc) return;
         const ps = state.pageStates.get(p);
-        if (ps && ps.textScale !== state.scale) {
-          ensurePageTextLayer(p).catch(safeLogAsyncError);
-        }
+        if (ps && ps.textScale !== state.scale) ensurePageTextLayer(p).catch(safeLogAsyncError);
       }
     }
 
@@ -511,27 +484,13 @@
       const epoch = state.renderEpoch;
       const targetScale = state.scale;
 
-      if (ps.renderedScale === targetScale && ps.textScale === targetScale) {
-        return Promise.resolve();
-      }
-
-      if (ps.renderPromise && ps.renderingScale === targetScale && ps.renderingEpoch === epoch) {
-        return ps.renderPromise;
-      }
+      if (ps.renderedScale === targetScale && ps.textScale === targetScale) return Promise.resolve();
+      if (ps.renderPromise && ps.renderingScale === targetScale && ps.renderingEpoch === epoch) return ps.renderPromise;
 
       const run = (async () => {
         const page = await state.pdfDoc.getPage(pageNum);
         if (epoch !== state.renderEpoch || !state.pdfDoc) return;
-
-        ps.page = page;
-        const baseVp = page.getViewport({ scale: 1 });
-        if (baseVp.width > 0 && baseVp.height > 0) {
-          ps.baseWidth = baseVp.width;
-          ps.baseHeight = baseVp.height;
-        }
-        const viewport = page.getViewport({ scale: targetScale });
-        ps.container.style.width = `${Math.round(viewport.width)}px`;
-        ps.container.style.height = `${Math.round(viewport.height)}px`;
+        const viewport = syncPageViewport(ps, page, targetScale);
 
         if (ps.renderedScale !== targetScale) {
           if (ps.renderTask) {
@@ -573,8 +532,7 @@
       })().finally(() => {
         if (ps.renderPromise === run) {
           ps.renderPromise = null;
-          ps.renderingScale = 0;
-          ps.renderingEpoch = 0;
+          ps.renderingScale = ps.renderingEpoch = 0;
         }
       });
 
@@ -593,29 +551,18 @@
           let bestRatio = -1;
           for (const entry of entries) {
             const pageNum = Number(entry.target.dataset.pageNumber);
-            if (!pageNum) continue;
-            if (entry.isIntersecting) {
-              renderPageCanvasAndText(pageNum).catch(safeLogAsyncError);
-              if (entry.intersectionRatio > bestRatio) {
-                bestRatio = entry.intersectionRatio;
-                topVisiblePage = pageNum;
-              }
+            if (!pageNum || !entry.isIntersecting) continue;
+            renderPageCanvasAndText(pageNum).catch(safeLogAsyncError);
+            if (entry.intersectionRatio > bestRatio) {
+              bestRatio = entry.intersectionRatio;
+              topVisiblePage = pageNum;
             }
           }
-          if (topVisiblePage !== null) {
-            setCurrentPage(topVisiblePage);
-          }
+          if (topVisiblePage !== null) setCurrentPage(topVisiblePage);
         },
-        {
-          root: dom.viewerMain,
-          rootMargin: '700px 0px',
-          threshold: [0.05, 0.25, 0.5]
-        }
+        { root: dom.viewerMain, rootMargin: '700px 0px', threshold: [0.05, 0.25, 0.5] }
       );
-
-      for (const ps of state.pageStates.values()) {
-        state.observer.observe(ps.container);
-      }
+      for (const ps of state.pageStates.values()) state.observer.observe(ps.container);
     }
 
     async function renderOutline() {
@@ -643,20 +590,14 @@
             btn.addEventListener('click', () => {
               (async () => {
                 if (!state.pdfDoc) return;
-                let dest = item.dest;
-                if (typeof dest === 'string') {
-                  dest = await state.pdfDoc.getDestination(dest);
-                }
+                const dest = typeof item.dest === 'string' ? await state.pdfDoc.getDestination(item.dest) : item.dest;
                 if (Array.isArray(dest) && dest[0] && state.pdfDoc) {
-                  const pageIdx = await state.pdfDoc.getPageIndex(dest[0]);
-                  scrollToPage(pageIdx + 1);
+                  scrollToPage((await state.pdfDoc.getPageIndex(dest[0])) + 1);
                 }
               })().catch(safeLogAsyncError);
             });
             frag.appendChild(btn);
-            if (Array.isArray(item.items) && item.items.length > 0) {
-              walk(item.items, depth + 1);
-            }
+            if (Array.isArray(item.items) && item.items.length > 0) walk(item.items, depth + 1);
           }
         };
 
@@ -690,42 +631,29 @@
       let lo = 1;
       let hi = state.numPages;
       let found = null;
-
       while (lo <= hi) {
         const mid = (lo + hi) >> 1;
         const ps = state.pageStates.get(mid);
         if (!ps) break;
         const r = ps.container.getBoundingClientRect();
-        if (r.top <= focusY && r.bottom >= focusY) {
-          found = mid;
-          break;
-        }
-        if (r.bottom < focusY) {
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
-        }
+        if (r.top <= focusY && r.bottom >= focusY) { found = mid; break; }
+        if (r.bottom < focusY) lo = mid + 1;
+        else hi = mid - 1;
       }
 
       let closestPage = found;
       if (closestPage === null) {
-        const candidates = [];
-        if (hi >= 1 && hi <= state.numPages) candidates.push(hi);
-        if (lo >= 1 && lo <= state.numPages) candidates.push(lo);
         let minDist = Infinity;
         closestPage = state.currentPage;
-        for (const p of candidates) {
+        for (const p of [hi, lo]) {
+          if (p < 1 || p > state.numPages) continue;
           const ps = state.pageStates.get(p);
           if (!ps) continue;
           const r = ps.container.getBoundingClientRect();
           const dist = Math.min(Math.abs(r.top - focusY), Math.abs(r.bottom - focusY));
-          if (dist < minDist) {
-            minDist = dist;
-            closestPage = p;
-          }
+          if (dist < minDist) { minDist = dist; closestPage = p; }
         }
       }
-
       setCurrentPage(closestPage);
     }
 
@@ -741,11 +669,10 @@
       for (const ps of state.pageStates.values()) {
         safeCancelRenderTask(ps.renderTask);
         ps.renderPromise = null;
-        ps.renderingScale = 0;
-        ps.renderingEpoch = 0;
+        ps.renderingScale = ps.renderingEpoch = 0;
       }
-
       if (!state.pdfDoc) return;
+
       const firstPage = await state.pdfDoc.getPage(1);
       if (epoch !== state.renderEpoch || !state.pdfDoc) return;
       const firstBaseVp = firstPage.getViewport({ scale: 1 });
@@ -753,24 +680,18 @@
       const fallbackH = firstBaseVp.height > 0 ? firstBaseVp.height : DEFAULT_BASE_HEIGHT;
 
       for (const ps of state.pageStates.values()) {
-        ps.renderedScale = 0;
-        ps.textScale = 0;
-        const bw = ps.baseWidth > 0 ? ps.baseWidth : fallbackW;
-        const bh = ps.baseHeight > 0 ? ps.baseHeight : fallbackH;
-        ps.container.style.width = `${Math.round(bw * state.scale)}px`;
-        ps.container.style.height = `${Math.round(bh * state.scale)}px`;
+        if (ps.renderedScale > 0 || state.renderedCanvasPages.has(ps.pageNum)) resetPageCanvas(ps);
+        ps.renderedScale = ps.textScale = 0;
+        ps.container.style.width = `${Math.round((ps.baseWidth > 0 ? ps.baseWidth : fallbackW) * state.scale)}px`;
+        ps.container.style.height = `${Math.round((ps.baseHeight > 0 ? ps.baseHeight : fallbackH) * state.scale)}px`;
       }
       state.renderedCanvasPages.clear();
 
       const targetPs = state.pageStates.get(anchorPage);
-      if (targetPs) {
-        targetPs.container.scrollIntoView({ behavior: 'auto', block: 'start' });
-      }
+      if (targetPs) targetPs.container.scrollIntoView({ behavior: 'auto', block: 'start' });
       await renderPageCanvasAndText(anchorPage);
       if (epoch !== state.renderEpoch || !state.pdfDoc) return;
-      if (anchorPage + 1 <= state.numPages) {
-        renderPageCanvasAndText(anchorPage + 1).catch(safeLogAsyncError);
-      }
+      if (anchorPage + 1 <= state.numPages) renderPageCanvasAndText(anchorPage + 1).catch(safeLogAsyncError);
       warmupNearbyTextLayers(anchorPage, epoch);
     }
 
@@ -782,8 +703,7 @@
       const vp1 = page.getViewport({ scale: 1 });
       const safeWidth = vp1.width > 0 ? vp1.width : DEFAULT_BASE_WIDTH;
       const availWidth = Math.max(320, dom.viewerMain.clientWidth - 48);
-      const ideal = Math.max(MIN_SCALE, Math.min(MAX_SCALE, availWidth / safeWidth));
-      await applyZoom(ideal);
+      await applyZoom(Math.max(MIN_SCALE, Math.min(MAX_SCALE, availWidth / safeWidth)));
     }
 
     function extractFullPdfTextAsync() {
@@ -801,46 +721,38 @@
         for (let p = 1; p <= totalPages; p += 1) {
           if (token !== state.loadToken || state.pdfDoc !== targetDoc) return null;
           const ps = state.pageStates.get(p);
-          let layout = ps && ps.layoutResult ? ps.layoutResult : null;
-          if (!layout) {
+          let pageText = '';
+          if (ps?.layoutResult && typeof ps.layoutResult.plainText === 'string') {
+            pageText = ps.layoutResult.plainText;
+          } else if (ps && typeof ps.plainText === 'string') {
+            pageText = ps.plainText;
+          } else {
             const page = await targetDoc.getPage(p);
             if (token !== state.loadToken || state.pdfDoc !== targetDoc) return null;
             const vp = page.getViewport({ scale: 1 });
             const content = await page.getTextContent({ includeMarkedContent: false });
             if (token !== state.loadToken || state.pdfDoc !== targetDoc) return null;
-            layout = pdfLayout.layoutPageText(content.items, {
+            const layout = pdfLayout.layoutPageText(content.items, {
               pageWidth: vp.width,
               pageHeight: vp.height,
               viewportTransform: vp.transform
             });
+            pageText = (layout && layout.plainText) || '';
+            const inWindow = state.renderedCanvasPages.has(p) || Math.abs(p - state.currentPage) <= TEXT_KEEP_WINDOW;
             if (ps && state.pageStates.get(p) === ps) {
-              ps.layoutResult = layout;
+              if (inWindow) ps.layoutResult = layout;
+              else ps.plainText = pageText;
             }
-            if (!state.renderedCanvasPages.has(p) && typeof page.cleanup === 'function') {
-              try {
-                page.cleanup();
-              } catch {
-                // ignore cleanup error
-              }
-            }
+            if (!state.renderedCanvasPages.has(p)) safeCleanupPage(page);
           }
-          if (layout && layout.plainText && layout.plainText.trim()) {
-            pageTexts.push(layout.plainText.trim());
-          }
+          if (pageText && pageText.trim()) pageTexts.push(pageText.trim());
         }
         if (token !== state.loadToken || state.pdfDoc !== targetDoc) return null;
-        const combined = pageTexts.join('\n\n').trim();
-        const result = {
-          title: docTitle,
-          text: combined,
-          pageCount: totalPages
-        };
+        const result = { title: docTitle, text: pageTexts.join('\n\n').trim(), pageCount: totalPages };
         state.fullTextCache = result;
         return result;
       })().finally(() => {
-        if (state.fullTextPromise === promise) {
-          state.fullTextPromise = null;
-        }
+        if (state.fullTextPromise === promise) state.fullTextPromise = null;
       });
 
       state.fullTextPromise = promise;
@@ -863,9 +775,7 @@
       if (!state.pdfDoc) return;
       const pageNum = state.currentPage || 1;
       await ensurePageTextLayer(pageNum);
-      if (pageNum + 1 <= state.numPages) {
-        ensurePageTextLayer(pageNum + 1).catch(safeLogAsyncError);
-      }
+      if (pageNum + 1 <= state.numPages) ensurePageTextLayer(pageNum + 1).catch(safeLogAsyncError);
 
       const ps = state.pageStates.get(pageNum);
       if (!ps) return;
@@ -873,7 +783,6 @@
       const bodyParas = Array.from(ps.textLayer.querySelectorAll('.cr-pdf-para')).filter(
         (p) => p.dataset.crPdfChrome !== 'true' && (p.textContent || '').trim().length > 0
       );
-
       if (bodyParas.length === 0) {
         showStatus({
           title: '当前页未检测到可读文字',
@@ -902,19 +811,11 @@
       const token = state.loadToken;
       state.sourceUrl = sourceUrl;
       setDocumentTitle(title);
-      showStatus({
-        title: '正在解析 PDF 文档...',
-        desc: title,
-        loading: true
-      });
+      showStatus({ title: '正在解析 PDF 文档...', desc: title, loading: true });
 
       let pdfDoc = null;
       try {
-        if (data && data.byteLength > maxPdfBytes) {
-          throw new Error(
-            `PDF 文件体积过大（超过 ${Math.max(1, Math.round(maxPdfBytes / (1024 * 1024)))}MB），请改用 Chrome 原生查看器打开`
-          );
-        }
+        if (data && data.byteLength > maxPdfBytes) throw createOversizeError();
 
         const loadingTask = pdfjsLib.getDocument({
           data,
@@ -924,18 +825,26 @@
           useSystemFonts: true
         });
         state.loadingTask = loadingTask;
-        pdfDoc = await loadingTask.promise;
-        if (state.loadingTask === loadingTask) {
-          state.loadingTask = null;
+        let parseTimeoutId = null;
+        try {
+          pdfDoc = await Promise.race([
+            loadingTask.promise,
+            new Promise((_resolve, reject) => {
+              parseTimeoutId = setTimeout(() => {
+                safeDestroyLoadingTask(loadingTask);
+                reject(
+                  new Error(
+                    `PDF 解析超时（超过 ${Math.max(1, Math.round(parseTimeoutMs / 1000))} 秒），请改用 Chrome 原生查看器打开`
+                  )
+                );
+              }, parseTimeoutMs);
+            })
+          ]);
+        } finally {
+          clearTimeout(parseTimeoutId);
+          if (state.loadingTask === loadingTask) state.loadingTask = null;
         }
-        if (token !== state.loadToken) {
-          try {
-            pdfDoc.destroy();
-          } catch {
-            // ignore
-          }
-          return;
-        }
+        if (token !== state.loadToken) { safeDestroyPdfDoc(pdfDoc); return; }
 
         state.pdfDoc = pdfDoc;
         state.numPages = pdfDoc.numPages;
@@ -943,43 +852,23 @@
 
         try {
           const meta = await pdfDoc.getMetadata();
-          if (token !== state.loadToken) {
-            try {
-              pdfDoc.destroy();
-            } catch {
-              // ignore
-            }
-            return;
-          }
-          const metaTitle = meta && meta.info && meta.info.Title && String(meta.info.Title).trim();
-          if (metaTitle && metaTitle.length >= 2 && metaTitle.length <= 140) {
-            setDocumentTitle(metaTitle);
-          }
-        } catch {
-          // keep inferred title
-        }
+          if (token !== state.loadToken) { safeDestroyPdfDoc(pdfDoc); return; }
+          const metaTitle = meta?.info?.Title && String(meta.info.Title).trim();
+          if (metaTitle && metaTitle.length >= 2 && metaTitle.length <= 140) setDocumentTitle(metaTitle);
+        } catch { /* keep inferred title */ }
 
         const firstPage = await pdfDoc.getPage(1);
-        if (token !== state.loadToken) {
-          try {
-            pdfDoc.destroy();
-          } catch {
-            // ignore
-          }
-          return;
-        }
+        if (token !== state.loadToken) { safeDestroyPdfDoc(pdfDoc); return; }
 
         const baseVp = firstPage.getViewport({ scale: 1 });
         const safeBaseW = baseVp.width > 0 ? baseVp.width : DEFAULT_BASE_WIDTH;
         const safeBaseH = baseVp.height > 0 ? baseVp.height : DEFAULT_BASE_HEIGHT;
         const availWidth = Math.max(360, dom.viewerMain.clientWidth - 64);
         state.scale = Math.max(0.85, Math.min(1.6, Math.min(availWidth / safeBaseW, 1.35)));
-        const firstW = safeBaseW * state.scale;
-        const firstH = safeBaseH * state.scale;
 
         const shellsFrag = doc.createDocumentFragment();
         for (let p = 1; p <= state.numPages; p += 1) {
-          createPageShell(p, firstW, firstH, safeBaseW, safeBaseH, shellsFrag);
+          createPageShell(p, safeBaseW * state.scale, safeBaseH * state.scale, safeBaseW, safeBaseH, shellsFrag);
         }
         dom.pdfPages.appendChild(shellsFrag);
 
@@ -989,22 +878,11 @@
 
         await renderPageCanvasAndText(1);
         if (token !== state.loadToken) return;
-        if (state.numPages >= 2) {
-          renderPageCanvasAndText(2).catch(safeLogAsyncError);
-        }
+        if (state.numPages >= 2) renderPageCanvasAndText(2).catch(safeLogAsyncError);
         renderOutline().catch(safeLogAsyncError);
         warmupNearbyTextLayers(1, state.renderEpoch);
       } catch (err) {
-        if (token !== state.loadToken) {
-          if (pdfDoc) {
-            try {
-              pdfDoc.destroy();
-            } catch {
-              // ignore
-            }
-          }
-          return;
-        }
+        if (token !== state.loadToken) { safeDestroyPdfDoc(pdfDoc); return; }
         console.error('[ChromeReader PDF] Load failed:', err);
         showStatus({
           title: 'PDF 解析失败',
@@ -1017,28 +895,32 @@
 
     async function openPdfFromUrl(sourceUrl) {
       cleanupCurrentDoc();
+      if (!isAllowedPdfUrl(sourceUrl)) {
+        state.sourceUrl = '';
+        setDocumentTitle('PDF 文档');
+        updateToolbarState();
+        showStatus({
+          title: '不支持的 PDF 地址',
+          desc: '仅支持打开 http://、https:// 或 file:// 协议的 PDF 文档。',
+          loading: false,
+          actions: buildPdfErrorActions('')
+        });
+        return;
+      }
+
       const token = state.loadToken;
       const title = pdfUtils ? pdfUtils.inferPdfTitleFromUrl(sourceUrl) : 'PDF 文档';
       state.sourceUrl = sourceUrl;
       setDocumentTitle(title);
       updateToolbarState();
-
-      showStatus({
-        title: '正在加载 PDF...',
-        desc: sourceUrl,
-        loading: true
-      });
+      showStatus({ title: '正在加载 PDF...', desc: sourceUrl, loading: true });
 
       const controller = new AbortController();
       state.activeFetchController = controller;
       let timedOut = false;
       const timeoutId = setTimeout(() => {
         timedOut = true;
-        try {
-          controller.abort();
-        } catch {
-          // ignore
-        }
+        safeCall(controller, 'abort');
       }, fetchTimeoutMs);
 
       const isFileUrl = sourceUrl.startsWith('file://');
@@ -1049,40 +931,82 @@
           signal: controller.signal
         });
         if (token !== state.loadToken) return;
-
         if (!resp.ok && resp.status !== 0) {
           throw new Error(`HTTP ${resp.status} ${resp.statusText || ''}`.trim());
         }
 
-        const contentLengthRaw = resp.headers && typeof resp.headers.get === 'function'
-          ? resp.headers.get('content-length')
-          : null;
-        const contentLength = contentLengthRaw ? Number(contentLengthRaw) : 0;
-        if (Number.isFinite(contentLength) && contentLength > maxPdfBytes) {
-          throw new Error(
-            `PDF 文件体积过大（超过 ${Math.max(1, Math.round(maxPdfBytes / (1024 * 1024)))}MB），请改用 Chrome 原生查看器打开`
-          );
+        const getHeader = (name) =>
+          resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get(name) : null;
+        const contentLength = Number(getHeader('content-length') || 0);
+        if (Number.isFinite(contentLength) && contentLength > maxPdfBytes) throw createOversizeError();
+        const contentType = (getHeader('content-type') || '').toLowerCase();
+
+        let bytes;
+        if (resp.body && typeof resp.body.getReader === 'function') {
+          const reader = resp.body.getReader();
+          let prealloc =
+            Number.isFinite(contentLength) && contentLength > 0 && contentLength <= maxPdfBytes
+              ? new Uint8Array(contentLength)
+              : null;
+          let preallocOffset = 0;
+          const chunks = [];
+          let totalBytes = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (token !== state.loadToken) {
+                if (typeof reader.cancel === 'function') await Promise.resolve(reader.cancel()).catch(() => {});
+                return;
+              }
+              if (value && value.byteLength > 0) {
+                totalBytes += value.byteLength;
+                if (totalBytes > maxPdfBytes) {
+                  prealloc = null;
+                  chunks.length = 0;
+                  if (typeof reader.cancel === 'function') await Promise.resolve(reader.cancel()).catch(() => {});
+                  safeCall(controller, 'abort');
+                  throw createOversizeError();
+                }
+                const view =
+                  value instanceof Uint8Array
+                    ? value
+                    : new Uint8Array(value.buffer, value.byteOffset || 0, value.byteLength);
+                if (prealloc && totalBytes <= prealloc.byteLength) {
+                  prealloc.set(view, preallocOffset);
+                  preallocOffset += view.byteLength;
+                } else {
+                  if (prealloc) {
+                    if (preallocOffset > 0) chunks.push(prealloc.subarray(0, preallocOffset));
+                    prealloc = null;
+                  }
+                  chunks.push(view);
+                }
+              }
+            }
+          } finally {
+            safeCall(reader, 'releaseLock');
+          }
+          if (token !== state.loadToken) return;
+          if (totalBytes === 0) throw new Error('返回的 PDF 文件为空');
+          bytes = prealloc
+            ? totalBytes === prealloc.byteLength ? prealloc : prealloc.subarray(0, totalBytes)
+            : mergeByteChunks(chunks, totalBytes, defaults);
+          prealloc = null;
+          chunks.length = 0;
+        } else {
+          const arrayBuffer = await resp.arrayBuffer();
+          if (token !== state.loadToken) return;
+          if (!arrayBuffer || arrayBuffer.byteLength === 0) throw new Error('返回的 PDF 文件为空');
+          if (arrayBuffer.byteLength > maxPdfBytes) throw createOversizeError();
+          bytes = new Uint8Array(arrayBuffer);
         }
 
-        const contentType = (
-          (resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('content-type') : '') || ''
-        ).toLowerCase();
-
-        const arrayBuffer = await resp.arrayBuffer();
-        if (token !== state.loadToken) return;
-
-        if (!arrayBuffer || arrayBuffer.byteLength === 0) {
-          throw new Error('返回的 PDF 文件为空');
-        }
-        if (arrayBuffer.byteLength > maxPdfBytes) {
-          throw new Error(
-            `PDF 文件体积过大（超过 ${Math.max(1, Math.round(maxPdfBytes / (1024 * 1024)))}MB），请改用 Chrome 原生查看器打开`
-          );
-        }
-
-        const bytes = new Uint8Array(arrayBuffer);
-        if (!isFileUrl && contentType.includes('text/html') && !isPdfMagicHeader(bytes)) {
-          throw new Error('服务器返回了 HTML 页面（可能需要登录或跳转验证），而非 PDF 文件');
+        if (!isFileUrl && !isPdfMagicHeader(bytes)) {
+          if (contentType.includes('text/html')) {
+            throw new Error('服务器返回了 HTML 页面（可能需要登录或跳转验证），而非 PDF 文件');
+          }
+          if (!contentType.includes('pdf')) throw new Error('返回内容不是有效的 PDF 文档');
         }
 
         await openPdfFromData(bytes, { title, sourceUrl });
@@ -1105,20 +1029,16 @@
         });
       } finally {
         clearTimeout(timeoutId);
-        if (state.activeFetchController === controller) {
-          state.activeFetchController = null;
-        }
+        if (state.activeFetchController === controller) state.activeFetchController = null;
       }
     }
 
     async function openLocalFile(file) {
       if (!file) return;
       try {
+        if (typeof file.size === 'number' && file.size > maxPdfBytes) throw createOversizeError();
         const buf = await file.arrayBuffer();
-        await openPdfFromData(new Uint8Array(buf), {
-          title: file.name || '本地 PDF',
-          sourceUrl: ''
-        });
+        await openPdfFromData(new Uint8Array(buf), { title: file.name || '本地 PDF', sourceUrl: '' });
       } catch (err) {
         console.error('[ChromeReader PDF] Local file read failed:', err);
         showStatus({
@@ -1132,16 +1052,12 @@
 
     function openInNativeViewer() {
       if (!state.sourceUrl) return;
-      const fallbackUrl = pdfUtils
-        ? pdfUtils.appendNativeBypassHash(state.sourceUrl)
-        : `${state.sourceUrl}#cr-native-pdf`;
-
-      if (chromeApi && chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
+      const fallbackUrl = pdfUtils ? pdfUtils.appendNativeBypassHash(state.sourceUrl) : `${state.sourceUrl}#cr-native-pdf`;
+      if (chromeApi?.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
         chromeApi.runtime.sendMessage(
           { type: MSG.BYPASS_PDF_AUTO_OPEN || 'CR_BYPASS_PDF_AUTO_OPEN', url: state.sourceUrl },
           (resp) => {
-            const lastErr = chromeApi.runtime.lastError;
-            const target = (!lastErr && resp && resp.nativeUrl) || fallbackUrl;
+            const target = (!chromeApi.runtime.lastError && resp && resp.nativeUrl) || fallbackUrl;
             win.location.replace(target);
           }
         );
@@ -1151,42 +1067,25 @@
     }
 
     function bindEvents() {
-      dom.btnToggleOutline.addEventListener('click', () => {
-        dom.outlineSidebar.hidden = !dom.outlineSidebar.hidden;
-      });
-      dom.btnCloseOutline.addEventListener('click', () => {
-        dom.outlineSidebar.hidden = true;
-      });
-
+      dom.btnToggleOutline.addEventListener('click', () => { dom.outlineSidebar.hidden = !dom.outlineSidebar.hidden; });
+      dom.btnCloseOutline.addEventListener('click', () => { dom.outlineSidebar.hidden = true; });
       dom.btnPrevPage.addEventListener('click', () => scrollToPage(state.currentPage - 1));
       dom.btnNextPage.addEventListener('click', () => scrollToPage(state.currentPage + 1));
       dom.pageInput.addEventListener('change', () => scrollToPage(Number(dom.pageInput.value)));
 
-      dom.btnZoomOut.addEventListener('click', () => {
-        applyZoom(state.scale - ZOOM_STEP).catch(safeLogAsyncError);
-      });
-      dom.btnZoomIn.addEventListener('click', () => {
-        applyZoom(state.scale + ZOOM_STEP).catch(safeLogAsyncError);
-      });
-      dom.btnFitWidth.addEventListener('click', () => {
-        fitToWidth().catch(safeLogAsyncError);
-      });
+      dom.btnZoomOut.addEventListener('click', () => applyZoom(state.scale - ZOOM_STEP).catch(safeLogAsyncError));
+      dom.btnZoomIn.addEventListener('click', () => applyZoom(state.scale + ZOOM_STEP).catch(safeLogAsyncError));
+      dom.btnFitWidth.addEventListener('click', () => fitToWidth().catch(safeLogAsyncError));
+      dom.btnReadPage.addEventListener('click', () => startReadingFromCurrentPage().catch(safeLogAsyncError));
 
-      dom.btnReadPage.addEventListener('click', () => {
-        startReadingFromCurrentPage().catch(safeLogAsyncError);
-      });
-      dom.btnSummaryPdf.addEventListener('click', () => {
+      const triggerPdfAiTask = (task) => {
         const ctrl = win.__chromeReaderController;
         if (ctrl && typeof ctrl.startSummaryReading === 'function') {
-          ctrl.startSummaryReading({ scope: 'page', task: 'summary', silentIfEmpty: false });
+          ctrl.startSummaryReading({ scope: 'page', task, silentIfEmpty: false });
         }
-      });
-      dom.btnTranslatePdf.addEventListener('click', () => {
-        const ctrl = win.__chromeReaderController;
-        if (ctrl && typeof ctrl.startSummaryReading === 'function') {
-          ctrl.startSummaryReading({ scope: 'page', task: 'translate', silentIfEmpty: false });
-        }
-      });
+      };
+      dom.btnSummaryPdf.addEventListener('click', () => triggerPdfAiTask('summary'));
+      dom.btnTranslatePdf.addEventListener('click', () => triggerPdfAiTask('translate'));
 
       dom.btnOpenLocal.addEventListener('click', () => dom.localFileInput.click());
       dom.localFileInput.addEventListener('change', (e) => {
@@ -1194,7 +1093,6 @@
         if (file) openLocalFile(file).catch(safeLogAsyncError);
         e.target.value = '';
       });
-
       dom.btnOpenNative.addEventListener('click', () => openInNativeViewer());
 
       let scrollTicking = false;
@@ -1213,9 +1111,7 @@
         dragDepth += 1;
         dom.dropOverlay.hidden = false;
       });
-      win.addEventListener('dragover', (e) => {
-        e.preventDefault();
-      });
+      win.addEventListener('dragover', (e) => e.preventDefault());
       win.addEventListener('dragleave', (e) => {
         e.preventDefault();
         dragDepth = Math.max(0, dragDepth - 1);
@@ -1225,12 +1121,11 @@
         e.preventDefault();
         dragDepth = 0;
         dom.dropOverlay.hidden = true;
-        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        const file = e.dataTransfer?.files?.[0];
         if (file && (/\.pdf$/i.test(file.name) || file.type === 'application/pdf')) {
           openLocalFile(file).catch(safeLogAsyncError);
         }
       });
-
       win.addEventListener('pagehide', cleanupCurrentDoc);
     }
 
@@ -1245,20 +1140,12 @@
           title: '欢迎使用 Chrome Reader PDF 阅读器',
           desc: '支持划词朗读、双层高亮跟随、跨页连读、AI 全文/划词说重点与译读。\n直接将本地 PDF 文件拖入窗口，或点击下方按钮打开文件。',
           loading: false,
-          actions: [
-            {
-              label: '📂 选择本地 PDF 文件',
-              primary: true,
-              onClick: () => dom.localFileInput.click()
-            }
-          ]
+          actions: [{ label: '📂 选择本地 PDF 文件', primary: true, onClick: () => dom.localFileInput.click() }]
         });
       }
     }
 
-    if (autoInit) {
-      init();
-    }
+    if (autoInit) init();
 
     return {
       state,
@@ -1287,10 +1174,7 @@
     };
   }
 
-  const exported = {
-    createPdfViewerController
-  };
-
+  const exported = { createPdfViewerController };
   globalScope.ChromeReaderPdfViewer = exported;
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported;

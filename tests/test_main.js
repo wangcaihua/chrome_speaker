@@ -2,6 +2,27 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const defaults = require('../shared/defaults.js');
+const { createFakePort } = require('./helpers/chrome-mock.js');
+
+function makeSel(text, rect = null, extra = {}) {
+  const { range, ...selExtra } = extra;
+  return () => ({
+    isCollapsed: false,
+    rangeCount: 1,
+    toString: () => (typeof text === 'function' ? text() : text),
+    removeAllRanges() {},
+    ...(rect || range
+      ? {
+          getRangeAt: () => ({
+            getClientRects: () => (rect ? [rect] : []),
+            getBoundingClientRect: () => rect || { width: 0, height: 0 },
+            ...(range || {})
+          })
+        }
+      : {}),
+    ...selExtra
+  });
+}
 
 function createHarness(overrides = {}) {
   let currentTime = overrides.startTime || 10000;
@@ -138,56 +159,24 @@ function createHarness(overrides = {}) {
   };
 
   const uiCalls = {
-    showSelectionButton: [],
-    hideSelectionButton: 0,
-    showPlayer: 0,
-    hidePlayer: 0,
-    setVoices: [],
-    syncSettings: [],
-    updatePlaybackState: [],
-    setUserScrollPaused: [],
-    showToast: [],
-    showSummaryLoading: [],
-    showSummaryContent: [],
-    appendSummarySentences: [],
-    updateSummaryTitle: [],
-    updateSummaryStreamingPreview: [],
-    updateSummaryActiveSentence: [],
-    hideSummaryCard: 0,
-    showDictionaryCard: [],
-    updateDictionaryCard: [],
-    setDictionarySpeakingKey: [],
-    hideDictionaryCard: [],
-    closePopover: 0,
-    dispose: 0
+    showSelectionButton: [], hideSelectionButton: 0, showPlayer: 0, hidePlayer: 0,
+    setVoices: [], syncSettings: [], updatePlaybackState: [], setUserScrollPaused: [],
+    showToast: [], showSummaryLoading: [], showSummaryContent: [], appendSummarySentences: [],
+    updateSummaryTitle: [], updateSummaryStreamingPreview: [], updateSummaryActiveSentence: [],
+    hideSummaryCard: 0, showDictionaryCard: [], updateDictionaryCard: [],
+    setDictionarySpeakingKey: [], hideDictionaryCard: [], closePopover: 0, dispose: 0
   };
   let popoverOpen = Boolean(overrides.popoverOpen);
   let dictionaryOpen = Boolean(overrides.dictionaryOpen);
   let uiCallbacks = null;
   class MockUI {
-    constructor(cbs) {
-      uiCallbacks = cbs;
-    }
-    isPopoverOpen() {
-      return popoverOpen;
-    }
-    closePopover() {
-      uiCalls.closePopover += 1;
-      popoverOpen = false;
-    }
-    isDictionaryOpen() {
-      return dictionaryOpen;
-    }
-    showDictionaryCard(opts) {
-      dictionaryOpen = true;
-      uiCalls.showDictionaryCard.push(opts);
-    }
-    updateDictionaryCard(opts) {
-      uiCalls.updateDictionaryCard.push(opts);
-    }
-    setDictionarySpeakingKey(key) {
-      uiCalls.setDictionarySpeakingKey.push(key);
-    }
+    constructor(cbs) { uiCallbacks = cbs; }
+    isPopoverOpen() { return popoverOpen; }
+    closePopover() { uiCalls.closePopover += 1; popoverOpen = false; }
+    isDictionaryOpen() { return dictionaryOpen; }
+    showDictionaryCard(opts) { dictionaryOpen = true; uiCalls.showDictionaryCard.push(opts); }
+    updateDictionaryCard(opts) { uiCalls.updateDictionaryCard.push(opts); }
+    setDictionarySpeakingKey(key) { uiCalls.setDictionarySpeakingKey.push(key); }
     hideDictionaryCard(opts) {
       const wasOpen = dictionaryOpen;
       dictionaryOpen = false;
@@ -196,142 +185,62 @@ function createHarness(overrides = {}) {
         uiCallbacks.onDictionaryClose();
       }
     }
-    showSelectionButton(x, y, opts) {
-      uiCalls.showSelectionButton.push({ x, y, opts });
-    }
-    hideSelectionButton() {
-      uiCalls.hideSelectionButton += 1;
-    }
-    showPlayer() {
-      uiCalls.showPlayer += 1;
-    }
-    hidePlayer() {
-      uiCalls.hidePlayer += 1;
-    }
-    setVoices(v, sel, opts) {
-      uiCalls.setVoices.push({ v, sel, opts });
-    }
-    syncSettings(s) {
-      uiCalls.syncSettings.push({ ...s });
-    }
-    updatePlaybackState(p) {
-      uiCalls.updatePlaybackState.push(p);
-    }
-    setUserScrollPaused(p) {
-      uiCalls.setUserScrollPaused.push(p);
-    }
-    showToast(text, duration) {
-      uiCalls.showToast.push({ text, duration });
-    }
-    showSummaryLoading(label) {
-      uiCalls.showSummaryLoading.push(label);
-    }
-    showSummaryContent(payload) {
-      uiCalls.showSummaryContent.push(payload);
-    }
-    appendSummarySentences(sentences, startIndex) {
-      uiCalls.appendSummarySentences.push({ sentences, startIndex });
-    }
-    updateSummaryTitle(title) {
-      uiCalls.updateSummaryTitle.push(title);
-    }
-    updateSummaryStreamingPreview(text) {
-      uiCalls.updateSummaryStreamingPreview.push(text);
-    }
-    updateSummaryActiveSentence(idx) {
-      uiCalls.updateSummaryActiveSentence.push(idx);
-    }
-    hideSummaryCard() {
-      uiCalls.hideSummaryCard += 1;
-    }
-    dispose() {
-      uiCalls.dispose += 1;
-    }
+    showSelectionButton(x, y, opts) { uiCalls.showSelectionButton.push({ x, y, opts }); }
+    hideSelectionButton() { uiCalls.hideSelectionButton += 1; }
+    showPlayer() { uiCalls.showPlayer += 1; }
+    hidePlayer() { uiCalls.hidePlayer += 1; }
+    setVoices(v, sel, opts) { uiCalls.setVoices.push({ v, sel, opts }); }
+    syncSettings(s) { uiCalls.syncSettings.push({ ...s }); }
+    updatePlaybackState(p) { uiCalls.updatePlaybackState.push(p); }
+    setUserScrollPaused(p) { uiCalls.setUserScrollPaused.push(p); }
+    showToast(text, duration) { uiCalls.showToast.push({ text, duration }); }
+    showSummaryLoading(label) { uiCalls.showSummaryLoading.push(label); }
+    showSummaryContent(payload) { uiCalls.showSummaryContent.push(payload); }
+    appendSummarySentences(sentences, startIndex) { uiCalls.appendSummarySentences.push({ sentences, startIndex }); }
+    updateSummaryTitle(title) { uiCalls.updateSummaryTitle.push(title); }
+    updateSummaryStreamingPreview(text) { uiCalls.updateSummaryStreamingPreview.push(text); }
+    updateSummaryActiveSentence(idx) { uiCalls.updateSummaryActiveSentence.push(idx); }
+    hideSummaryCard() { uiCalls.hideSummaryCard += 1; }
+    dispose() { uiCalls.dispose += 1; }
   }
 
   const hlCalls = {
-    applyTheme: [],
-    setAutoCenter: [],
-    startWatchingUserScroll: 0,
-    highlightSentence: [],
-    highlightWord: [],
-    resumeCenteringAndScrollNow: 0,
-    clear: 0
+    applyTheme: [], setAutoCenter: [], startWatchingUserScroll: 0,
+    highlightSentence: [], highlightWord: [], resumeCenteringAndScrollNow: 0, clear: 0
   };
   let hlScrollCb = null;
   class MockHighlighter {
-    constructor(onScrollPause) {
-      hlScrollCb = onScrollPause;
-    }
-    applyTheme(t) {
-      hlCalls.applyTheme.push(t);
-    }
-    setAutoCenter(v) {
-      hlCalls.setAutoCenter.push(v);
-    }
-    startWatchingUserScroll() {
-      hlCalls.startWatchingUserScroll += 1;
-    }
-    highlightSentence(ranges, opts) {
-      hlCalls.highlightSentence.push({ ranges, opts });
-    }
-    highlightWord(ranges) {
-      hlCalls.highlightWord.push(ranges);
-    }
-    resumeCenteringAndScrollNow() {
-      hlCalls.resumeCenteringAndScrollNow += 1;
-    }
-    clear() {
-      hlCalls.clear += 1;
-    }
+    constructor(onScrollPause) { hlScrollCb = onScrollPause; }
+    applyTheme(t) { hlCalls.applyTheme.push(t); }
+    setAutoCenter(v) { hlCalls.setAutoCenter.push(v); }
+    startWatchingUserScroll() { hlCalls.startWatchingUserScroll += 1; }
+    highlightSentence(ranges, opts) { hlCalls.highlightSentence.push({ ranges, opts }); }
+    highlightWord(ranges) { hlCalls.highlightWord.push(ranges); }
+    resumeCenteringAndScrollNow() { hlCalls.resumeCenteringAndScrollNow += 1; }
+    clear() { hlCalls.clear += 1; }
   }
 
   const edgeCalls = {
-    unlock: [],
-    setVolume: [],
-    prefetch: [],
-    speak: [],
-    order: [],
-    stop: 0,
-    clearPrefetchCache: 0,
-    suspend: 0,
-    dispose: 0
+    unlock: [], setVolume: [], prefetch: [], speak: [], order: [],
+    stop: 0, clearPrefetchCache: 0, suspend: 0, dispose: 0
   };
   class MockEdgePlayer {
-    unlock(v) {
-      edgeCalls.unlock.push(v);
-    }
-    setVolume(v) {
-      edgeCalls.setVolume.push(v);
-    }
-    prefetch(text, opts) {
-      edgeCalls.order.push('prefetch');
-      edgeCalls.prefetch.push({ text, opts });
-    }
+    unlock(v) { edgeCalls.unlock.push(v); }
+    setVolume(v) { edgeCalls.setVolume.push(v); }
+    prefetch(text, opts) { edgeCalls.order.push('prefetch'); edgeCalls.prefetch.push({ text, opts }); }
     speak(text, opts, cbs) {
       edgeCalls.order.push('speak');
       edgeCalls.speak.push({ text, opts, cbs });
       if (overrides.onEdgeSpeak) overrides.onEdgeSpeak(text, opts, cbs);
     }
-    stop() {
-      edgeCalls.stop += 1;
-    }
-    clearPrefetchCache() {
-      edgeCalls.order.push('clearPrefetchCache');
-      edgeCalls.clearPrefetchCache += 1;
-    }
-    suspend() {
-      edgeCalls.suspend += 1;
-    }
-    dispose() {
-      edgeCalls.dispose += 1;
-    }
+    stop() { edgeCalls.stop += 1; }
+    clearPrefetchCache() { edgeCalls.order.push('clearPrefetchCache'); edgeCalls.clearPrefetchCache += 1; }
+    suspend() { edgeCalls.suspend += 1; }
+    dispose() { edgeCalls.dispose += 1; }
   }
 
-  const extractorCalls = {
-    relocateSentenceSegments: [],
-    extractAfterPosition: []
-  };
+  const ZERO_STATS = { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 };
+  const extractorCalls = { relocateSentenceSegments: [], extractAfterPosition: [] };
   const mockExtractor = {
     extractFullPageText: overrides.extractFullPageText || (() => null),
     extractFromSelection:
@@ -343,7 +252,7 @@ function createHarness(overrides = {}) {
           { text: '第三句话。', globalStart: 10, globalEnd: 15 }
         ],
         segments: [{ textStart: 0, textEnd: 15, node: { isConnected: true }, nodeStart: 0, nodeEnd: 15 }],
-        skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+        skippedStats: { ...ZERO_STATS }
       })),
     extractFromElements: overrides.extractFromElements || (() => null),
     extractFromPlainText:
@@ -351,27 +260,21 @@ function createHarness(overrides = {}) {
       ((txt) => ({
         sentences: [{ text: txt, globalStart: 0, globalEnd: txt.length }],
         segments: [],
-        skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
+        skippedStats: { ...ZERO_STATS }
       })),
     extractAfterPosition(anchorNode, anchorOffset, settings, baseOffset) {
       extractorCalls.extractAfterPosition.push({ anchorNode, anchorOffset, settings, baseOffset });
-      return overrides.extractAfterPosition
-        ? overrides.extractAfterPosition(anchorNode, anchorOffset, settings, baseOffset)
-        : null;
+      return overrides.extractAfterPosition ? overrides.extractAfterPosition(anchorNode, anchorOffset, settings, baseOffset) : null;
     },
     relocateSentenceSegments(sentence, ctx) {
       extractorCalls.relocateSentenceSegments.push({ sentence, ctx });
-      return overrides.relocateSentenceSegments
-        ? overrides.relocateSentenceSegments(sentence, ctx)
-        : [];
+      return overrides.relocateSentenceSegments ? overrides.relocateSentenceSegments(sentence, ctx) : [];
     },
     buildDomRanges:
       overrides.buildDomRanges ||
       ((segments, start, end) => {
-        if (!segments || segments.length === 0) return [];
-        const live = segments.filter((s) => s.node && s.node.isConnected);
-        if (live.length === 0) return [];
-        return [{ endContainer: live[0].node, endOffset: end - start }];
+        const live = (segments || []).filter((s) => s.node && s.node.isConnected);
+        return live.length ? [{ endContainer: live[0].node, endOffset: end - start }] : [];
       })
   };
 
@@ -403,11 +306,25 @@ function createHarness(overrides = {}) {
     }
   });
 
+  const ports = [];
+  function enableStreamPorts(extra = {}) {
+    mockChrome.runtime.connect = ({ name } = {}) => {
+      const port = createFakePort(name, extra);
+      ports.push(port);
+      return port;
+    };
+    return ports;
+  }
+  if (overrides.enableStreamPorts) enableStreamPorts(typeof overrides.enableStreamPorts === 'object' ? overrides.enableStreamPorts : {});
+
   return {
     controller,
     mockWindow,
     mockDocument,
     mockChrome,
+    ports,
+    enableStreamPorts,
+    lastPort: () => ports.at(-1),
     uiCalls,
     hlCalls,
     edgeCalls,
@@ -522,16 +439,7 @@ test('P1-5: tryCopySelectedTextFallback protects old clipboard privacy and resto
 test('P1-6: lazy voice loading, no mouseup unlock, rich-doc-only custom rect scan, pagehide dispose', async () => {
   const h = createHarness({
     hostname: 'example.com',
-    getSelection: () => ({
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => '这是一段测试正文。',
-      removeAllRanges() {},
-      getRangeAt: () => ({
-        getClientRects: () => [{ right: 200, bottom: 100, width: 100, height: 20 }],
-        getBoundingClientRect: () => ({ right: 200, bottom: 100, width: 100, height: 20 })
-      })
-    })
+    getSelection: makeSel('这是一段测试正文。', { right: 200, bottom: 100, width: 100, height: 20 })
   });
 
   // Startup MUST NOT call GET_VOICES / EDGE_GET_VOICES
@@ -598,11 +506,7 @@ test('P1-6: findCustomSelectionRect scans on rich doc sites (Feishu/Notion)', ()
 test('P1-7, P1-9, P2-1: WeakMap relocation cache, 800ms failure cooldown, and context anchors', async () => {
   let relocateResult = [];
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '选区',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('选区'),
     extractFromSelection: () => ({
       sentences: [
         { text: '前一句。', globalStart: 0, globalEnd: 4 },
@@ -653,11 +557,7 @@ test('P1-7, P1-9, P2-1: WeakMap relocation cache, 800ms failure cooldown, and co
 test('P1-11: 2-level fallback (edge-direct -> system TTS) with 30s circuit breaker', async () => {
   const h = createHarness({
     edgeOfflineCooldownMs: 30000,
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '三句话',
-      removeAllRanges() {}
-    })
+    getSelection: makeSel('三句话')
   });
 
   await h.controller.startReadingCurrentSelection();
@@ -729,11 +629,7 @@ test('P2-3: startReadingCurrentSelection isStarting re-entrancy lock prevents co
 
 test('P2-8: chrome.storage.onChanged applies popup changes immediately without duplicate self-echo', async () => {
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '测试句子',
-      removeAllRanges() {}
-    })
+    getSelection: makeSel('测试句子')
   });
 
   await h.controller.startReadingCurrentSelection();
@@ -771,11 +667,7 @@ test('P2-9 & P3-2: initial state, noMoreFollowing guard, finish/stop memory clea
   let relocateCount = 0;
   const h = createHarness({
     initialSettings: { continueReading: true },
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '选区',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('选区'),
     extractAfterPosition: () => {
       appendCalls += 1;
       return null; // End of document
@@ -847,16 +739,7 @@ test('P2-9 & P3-2: initial state, noMoreFollowing guard, finish/stop memory clea
 test('full interaction coverage: continueReading append/truncate, TTS events, shortcuts, UI callbacks, runtime messages', async () => {
   let appendedOnce = false;
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => 'Hello world sentence.',
-      removeAllRanges() {},
-      getRangeAt: () => ({
-        getClientRects: () => [{ right: 150, bottom: 80, width: 80, height: 16 }],
-        getBoundingClientRect: () => ({ right: 150, bottom: 80, width: 80, height: 16 })
-      })
-    }),
+    getSelection: makeSel('Hello world sentence.', { right: 150, bottom: 80, width: 80, height: 16 }),
     extractFromSelection: () => ({
       sentences: [{ text: 'Hello world.', globalStart: 0, globalEnd: 12 }],
       segments: [{ textStart: 0, textEnd: 12, node: { isConnected: true }, nodeStart: 0, nodeEnd: 12 }],
@@ -994,11 +877,7 @@ test('full interaction coverage: continueReading append/truncate, TTS events, sh
 test('edge cases: empty selection toast, all-skipped toast, visible form input ignored, non-offline edge error', async () => {
   // 1. All-skipped content shows skipped toast
   const h1 = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => 'const x = 1;',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('const x = 1;'),
     extractFromSelection: () => ({
       sentences: [],
       segments: [],
@@ -1010,11 +889,7 @@ test('edge cases: empty selection toast, all-skipped toast, visible form input i
 
   // 2. Empty extracted sentences with 0 skipped shows empty toast
   const h2 = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '   ...',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('   ...'),
     extractFromSelection: () => ({
       sentences: [],
       segments: [],
@@ -1050,13 +925,7 @@ test('edge cases: empty selection toast, all-skipped toast, visible form input i
   assert.equal(prevented, false);
 
   // 5. Legacy 'edge' setting migrates to 'edge-direct' and non-offline error does NOT activate 30s circuit breaker
-  const h5 = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '两句话',
-      removeAllRanges() {}
-    })
-  });
+  const h5 = createHarness({ getSelection: makeSel('两句话') });
   h5.controller.updateSettings({ ttsEngine: 'edge' });
   assert.equal(h5.controller.getSettings().ttsEngine, 'edge-direct');
   await h5.controller.startReadingCurrentSelection();
@@ -1184,13 +1053,7 @@ test('resilience & edge paths: hidden IME textarea, Tier 2 custom elements, clip
 
 test('P0-1: speakWithEdgeEngine sends CLAIM_SESSION (with STOP_SPEAK fallback) and interrupted/cancelled stops edgePlayer even with null utteranceId', async () => {
   // 1. Sends MSG.CLAIM_SESSION with engine & utteranceId
-  const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '跨标签页测试句。',
-      removeAllRanges() {}
-    })
-  });
+  const h = createHarness({ getSelection: makeSel('跨标签页测试句。') });
   await h.controller.startReadingCurrentSelection();
   const uid = h.controller.getState().utteranceId;
   const claimMsgs = h.sentMessages.filter((m) => m.type === defaults.MSG.CLAIM_SESSION);
@@ -1237,11 +1100,7 @@ test('P0-1: speakWithEdgeEngine sends CLAIM_SESSION (with STOP_SPEAK fallback) a
   };
   const hLegacy = createHarness({
     defaults: legacyDefaults,
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '兼容测试。',
-      removeAllRanges() {}
-    })
+    getSelection: makeSel('兼容测试。')
   });
   await hLegacy.controller.startReadingCurrentSelection();
   assert.equal(
@@ -1257,11 +1116,7 @@ test('P1-6 & P3-6: granular circuit breaker, legacy edge -> edge-direct migratio
   try {
     const h = createHarness({
       edgeOfflineCooldownMs: 30000,
-      getSelection: () => ({
-        isCollapsed: false,
-        toString: () => '机密段落句子',
-        removeAllRanges() {}
-      }),
+      getSelection: makeSel('机密段落句子'),
       extractFromSelection: () => ({
         sentences: [
           { text: 'SECRET_SENTENCE_ALPHA', globalStart: 0, globalEnd: 21 },
@@ -1308,11 +1163,7 @@ test('P1-6 & P3-6: granular circuit breaker, legacy edge -> edge-direct migratio
     //    and shows edge-direct offline toast on offline error
     const hLegacy = createHarness({
       initialSettings: { ttsEngine: 'edge' },
-      getSelection: () => ({
-        isCollapsed: false,
-        toString: () => '旧配置迁移测试。',
-        removeAllRanges() {}
-      })
+      getSelection: makeSel('旧配置迁移测试。')
     });
     assert.equal(hLegacy.controller.getSettings().ttsEngine, 'edge-direct');
     await hLegacy.controller.startReadingCurrentSelection();
@@ -1354,16 +1205,7 @@ test('P2-22: storage.onChanged refreshes edge voices and normalizes legacy edge 
 
 test('P3-4: pagehide clears pending selectionTimer and resets active/paused playback UI state', async () => {
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => '页面隐藏清理测试。',
-      removeAllRanges() {},
-      getRangeAt: () => ({
-        getClientRects: () => [{ right: 200, bottom: 100, width: 100, height: 20 }],
-        getBoundingClientRect: () => ({ right: 200, bottom: 100, width: 100, height: 20 })
-      })
-    })
+    getSelection: makeSel('页面隐藏清理测试。', { right: 200, bottom: 100, width: 100, height: 20 })
   });
 
   // Start reading so status is 'playing'
@@ -1390,11 +1232,7 @@ test('P3-4: pagehide clears pending selectionTimer and resets active/paused play
 
 test('R2 P2-1: speakWithEdgeEngine invokes speak before prefetch and applySettingsPatch clears prefetch cache on voice/rate/pitch/engine change', async () => {
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '第一句话。第二句话。第三句话。',
-      removeAllRanges() {}
-    })
+    getSelection: makeSel('第一句话。第二句话。第三句话。')
   });
 
   await h.controller.startReadingCurrentSelection();
@@ -1432,13 +1270,7 @@ test('R2 P2-1: speakWithEdgeEngine invokes speak before prefetch and applySettin
 
 test('R2 P2-7: pagehide sends MSG.STOP_SPEAK when active (playing or paused) and skips it when idle', async () => {
   // 1. Playing state -> sends MSG.STOP_SPEAK and disposes
-  const hPlaying = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '测试句。',
-      removeAllRanges() {}
-    })
-  });
+  const hPlaying = createHarness({ getSelection: makeSel('测试句。') });
   await hPlaying.controller.startReadingCurrentSelection();
   const stopBefore = hPlaying.sentMessages.filter((m) => m.type === defaults.MSG.STOP_SPEAK).length;
   hPlaying.mockWindow.dispatch('pagehide');
@@ -1448,13 +1280,7 @@ test('R2 P2-7: pagehide sends MSG.STOP_SPEAK when active (playing or paused) and
   assert.equal(hPlaying.edgeCalls.dispose, 1);
 
   // 2. Paused state -> also sends MSG.STOP_SPEAK and disposes
-  const hPaused = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '测试句。',
-      removeAllRanges() {}
-    })
-  });
+  const hPaused = createHarness({ getSelection: makeSel('测试句。') });
   await hPaused.controller.startReadingCurrentSelection();
   hPaused.controller.togglePause();
   assert.equal(hPaused.controller.getState().status, 'paused');
@@ -1521,11 +1347,7 @@ test('R2 P3-6: fallback console.debug includes closeCode when present without le
   console.debug = (...args) => debugLogs.push(args.join(' '));
   try {
     const h = createHarness({
-      getSelection: () => ({
-        isCollapsed: false,
-        toString: () => 'TOP_SECRET_TEXT_999',
-        removeAllRanges() {}
-      }),
+      getSelection: makeSel('TOP_SECRET_TEXT_999'),
       extractFromSelection: () => ({
         sentences: [{ text: 'TOP_SECRET_TEXT_999', globalStart: 0, globalEnd: 19 }],
         segments: [
@@ -1622,11 +1444,7 @@ test('Summary-TTS: startSummaryReading supports page & selection scopes, renders
   // 2. Selection summary error -> shows toast and hides player
   h.controller.stopReading();
   const hErr = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => 'FAIL_CASE text',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('FAIL_CASE text'),
     extractFromSelection: () => ({
       sentences: [{ text: 'FAIL_CASE text', globalStart: 0, globalEnd: 14 }],
       segments: [],
@@ -1647,11 +1465,7 @@ test('Summary-TTS: startSummaryReading supports page & selection scopes, renders
 test('TTS sanitization: strips ASCII and full-width underscores before Edge/System synthesis and skips underscore-only sentences', async () => {
   const h = createHarness({
     initialSettings: { ttsEngine: 'edge-direct' },
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '____\nhello_world 测试＿文本。',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('____\nhello_world 测试＿文本。'),
     extractFromSelection: () => ({
       sentences: [
         { text: '____', globalStart: 0, globalEnd: 4 },
@@ -1678,11 +1492,7 @@ test('TTS sanitization: strips ASCII and full-width underscores before Edge/Syst
   const sysSent = [];
   const hSys = createHarness({
     initialSettings: { ttsEngine: 'system' },
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => 'foo_bar_baz',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('foo_bar_baz'),
     extractFromSelection: () => ({
       sentences: [{ text: 'foo_bar_baz', globalStart: 0, globalEnd: 11 }],
       segments: [],
@@ -1797,11 +1607,7 @@ test('Selection state sync: custom selected blocks with normalized-empty text do
 test('P1-1: LLM loading state, isStarting release before network wait, Escape/stopReading/pagehide sends CANCEL_LLM, ignores stale TTS_EVENT', async () => {
   let resolveLlm;
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '一段需要提炼重点的长文本内容。',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('一段需要提炼重点的长文本内容。'),
     onSendMessage: (msg, cb) => {
       if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
         resolveLlm = cb;
@@ -1950,15 +1756,7 @@ test('P2-5: rich doc selection perf (no double DOM scan, textContent preferred o
 test('P2-9: hasForeignText detects Japanese kana and Korean Hangul even with high Kanji/CJK ratio', () => {
   let selText = '';
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => selText,
-      getRangeAt: () => ({
-        getClientRects: () => [{ right: 200, bottom: 100, width: 100, height: 20 }],
-        getBoundingClientRect: () => ({ right: 200, bottom: 100, width: 100, height: 20 })
-      })
-    })
+    getSelection: makeSel(() => selText, { right: 200, bottom: 100, width: 100, height: 20 })
   });
 
   // Japanese with >= 50% Kanji + >= 2 kana -> showTranslate: true
@@ -1971,8 +1769,13 @@ test('P2-9: hasForeignText detects Japanese kana and Korean Hangul even with hig
   h.controller.checkSelectionButton();
   assert.equal(h.uiCalls.showSelectionButton.at(-1).opts.showTranslate, true);
 
-  // Pure Chinese -> showTranslate: false
+  // Pure Chinese (> 5 units) -> showTranslate: true (CN -> EN)
   selText = '这是一段纯中文测试文本';
+  h.controller.checkSelectionButton();
+  assert.equal(h.uiCalls.showSelectionButton.at(-1).opts.showTranslate, true);
+
+  // Pure Chinese (<= 5 units) -> showTranslate: false
+  selText = '纯中文测试';
   h.controller.checkSelectionButton();
   assert.equal(h.uiCalls.showSelectionButton.at(-1).opts.showTranslate, false);
 });
@@ -2007,11 +1810,7 @@ test('P1-5: splitter integration, all 4 AI runtime messages, and summary UI call
       text: 'Full page article text for testing AI summary and translation.',
       title: 'Test Page'
     }),
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => 'Selected paragraph for testing AI summary and translation.',
-      removeAllRanges() {}
-    }),
+    getSelection: makeSel('Selected paragraph for testing AI summary and translation.'),
     onSendMessage: (msg, cb) => {
       if (msg.type === defaults.MSG.SUMMARIZE_TEXT) {
         cb({
@@ -2086,35 +1885,26 @@ test('P1-5: splitter integration, all 4 AI runtime messages, and summary UI call
 test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on first sentence, resumes after awaitingStreamMore, and shows truncation toast', async () => {
   const h = createHarness({
     initialSettings: { ttsEngine: 'edge-direct' },
-    extractFullPageText: () => ({ text: 'English source paragraph.', title: 'Streaming Test' })
+    extractFullPageText: () => ({ text: 'English source paragraph.', title: 'Streaming Test' }),
+    enableStreamPorts: true
   });
-
-  let portMsgCb = null;
-  let portDisconnected = false;
-  h.mockChrome.runtime.connect = ({ name }) => {
-    assert.equal(name, 'cr-llm-stream');
-    return {
-      onMessage: { addListener: (fn) => { portMsgCb = fn; } },
-      onDisconnect: { addListener: () => {} },
-      postMessage: () => {},
-      disconnect: () => { portDisconnected = true; }
-    };
-  };
 
   const runPromise = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.lastPort().name, 'cr-llm-stream');
   assert.equal(h.controller.getState().status, 'loading');
 
   // Thinking event updates loading status before first token
-  portMsgCb({ type: 'thinking' });
+  h.lastPort().emitMessage({ type: 'thinking' });
   assert.match(h.uiCalls.showSummaryLoading.at(-1), /深度思考/);
 
   // Partial delta before first sentence ends triggers live typewriter preview immediately
-  portMsgCb({ type: 'delta', delta: '第一句' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '第一句' });
   assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '第一句');
 
   // Finishing first sentence graduates to sentence 0 and starts speaking immediately!
-  portMsgCb({ type: 'delta', delta: '译文。' });
+  h.advanceTime(20);
+  h.lastPort().emitMessage({ type: 'delta', delta: '译文。' });
   assert.equal(h.controller.getState().status, 'playing');
   assert.equal(h.controller.getState().sentences.length, 1);
   assert.equal(h.edgeCalls.speak.length, 1);
@@ -2126,29 +1916,23 @@ test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on
   assert.equal(h.controller.getState().finished, false);
 
   // Second sentence arrives -> automatically resumes speaking sentence 1!
-  portMsgCb({ type: 'delta', delta: '\n第二句译文。' });
+  h.advanceTime(20);
+  h.lastPort().emitMessage({ type: 'delta', delta: '\n第二句译文。' });
   assert.equal(h.controller.getState().sentences.length, 2);
   assert.equal(h.edgeCalls.speak.length, 2);
   assert.equal(h.edgeCalls.speak[1].text, '第二句译文。');
 
   // Stream completes with truncated: true -> shows truncation toast
-  portMsgCb({ type: 'done', translation: '第一句译文。\n第二句译文。', model: 'deepseek-chat', truncated: true });
+  const firstPort = h.lastPort();
+  firstPort.emitMessage({ type: 'done', translation: '第一句译文。\n第二句译文。', model: 'deepseek-chat', truncated: true });
   await runPromise;
-  assert.equal(portDisconnected, true);
+  assert.equal(firstPort.disconnected, true);
   assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('Max Tokens')));
 
   // Stream error before first sentence hides player & shows toast
-  let errMsgCb = null;
-  let discCb = null;
-  h.mockChrome.runtime.connect = () => ({
-    onMessage: { addListener: (fn) => { errMsgCb = fn; } },
-    onDisconnect: { addListener: (fn) => { discCb = fn; } },
-    postMessage: () => {},
-    disconnect: () => {}
-  });
   const errRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
-  errMsgCb({ type: 'error', error: '模型接口报错（HTTP 500）' });
+  h.lastPort().emitMessage({ type: 'error', error: '模型接口报错（HTTP 500）' });
   await errRun;
   assert.equal(h.controller.getState().status, 'idle');
   assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('HTTP 500')));
@@ -2156,7 +1940,7 @@ test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on
   // Unexpected port disconnect before first sentence resets idle and shows reconnect toast
   const discRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
-  discCb();
+  h.lastPort().emitDisconnect();
   await discRun;
   assert.equal(h.controller.getState().status, 'idle');
   assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('连接已断开')));
@@ -2168,43 +1952,37 @@ test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on
   // Empty done (!cardOpened) -> resets idle & shows empty toast
   const emptyDoneRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
-  errMsgCb({ type: 'done', translation: '', summary: '' });
+  h.lastPort().emitMessage({ type: 'done', translation: '', summary: '' });
   await emptyDoneRun;
   assert.equal(h.controller.getState().status, 'idle');
   assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('未返回有效译文')));
 
   // Mid-stream stopReading() disconnects active port cleanly
-  let midStreamDisc = false;
-  h.mockChrome.runtime.connect = () => ({
-    onMessage: { addListener: (fn) => { errMsgCb = fn; } },
-    onDisconnect: { addListener: (fn) => { discCb = fn; } },
-    postMessage: () => {},
-    disconnect: () => { midStreamDisc = true; }
-  });
   const stopRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
-  errMsgCb({ type: 'delta', delta: '流式第一句。' });
+  const stopPort = h.lastPort();
+  stopPort.emitMessage({ type: 'delta', delta: '流式第一句。' });
   h.controller.stopReading();
-  assert.equal(midStreamDisc, true);
+  assert.equal(stopPort.disconnected, true);
   assert.equal(h.controller.getState().status, 'idle');
-  discCb();
+  stopPort.emitDisconnect();
   await stopRun;
 
   // done arriving while awaitingStreamMore finishes reading cleanly
   const waitDoneRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
-  errMsgCb({ type: 'delta', delta: '唯一一句。' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '唯一一句。' });
   h.edgeCalls.speak.at(-1).cbs.onEnd();
   assert.equal(h.controller.getState().finished, false);
-  errMsgCb({ type: 'done', translation: '唯一一句。', model: 'deepseek-chat', truncated: false });
+  h.lastPort().emitMessage({ type: 'done', translation: '唯一一句。', model: 'deepseek-chat', truncated: false });
   await waitDoneRun;
   assert.equal(h.controller.getState().finished, true);
 
   // Mid-stream error after cardOpened keeps buffered sentence playing & shows toast, then finishes naturally on end
   const midErrRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
-  errMsgCb({ type: 'delta', delta: '半途一句。' });
-  errMsgCb({ type: 'error', error: '中途断流' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '半途一句。' });
+  h.lastPort().emitMessage({ type: 'error', error: '中途断流' });
   await midErrRun;
   assert.equal(h.controller.getState().status, 'playing');
   assert.equal(h.controller.getState().finished, false);
@@ -2215,9 +1993,9 @@ test('Progressive streaming LLM -> TTS via cr-llm-stream Port starts speaking on
   // Mid-stream disconnect while cardOpened && awaitingStreamMore finishes reading
   const midDiscRun = h.controller.startTranslateReading({ scope: 'page' });
   await new Promise((r) => setTimeout(r, 0));
-  errMsgCb({ type: 'delta', delta: '断连前一句。' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '断连前一句。' });
   h.edgeCalls.speak.at(-1).cbs.onEnd();
-  discCb();
+  h.lastPort().emitDisconnect();
   await midDiscRun;
   assert.equal(h.controller.getState().finished, true);
 
@@ -2322,6 +2100,7 @@ test('Streaming prefetch & multi-chunk long translation relay & onJumpToIndex', 
   portHandlers[0].msgCb({ type: 'delta', delta: '第一段第一句。' });
   assert.equal(h.edgeCalls.speak.length, 1);
   const prefetchBefore = h.edgeCalls.prefetch.length;
+  h.advanceTime(20);
   portHandlers[0].msgCb({ type: 'delta', delta: '第一段第二句。' });
   assert.ok(h.edgeCalls.prefetch.length > prefetchBefore, 'newly appended stream sentence must be prefetched immediately');
   assert.equal(h.edgeCalls.prefetch.at(-1).text, '第一段第二句。');
@@ -2460,25 +2239,10 @@ test('Stage2 P1-2: streaming concurrency races (startReading cancels LLM, loadin
   const h = createHarness({
     initialSettings: { ttsEngine: 'edge-direct' },
     splitter: realSplitter,
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '选中的朗读文本。',
-      removeAllRanges() {}
-    }),
-    extractFullPageText: () => ({ text: 'Streaming concurrency test.', title: 'P1-2' })
+    getSelection: makeSel('选中的朗读文本。'),
+    extractFullPageText: () => ({ text: 'Streaming concurrency test.', title: 'P1-2' }),
+    enableStreamPorts: true
   });
-
-  let portMsgCb = null;
-  let portDisconnected = false;
-  h.mockChrome.runtime.connect = () => {
-    portDisconnected = false;
-    return {
-      onMessage: { addListener: (fn) => { portMsgCb = fn; } },
-      onDisconnect: { addListener: () => {} },
-      postMessage: () => {},
-      disconnect: () => { portDisconnected = true; }
-    };
-  };
 
   // 1. Start regular reading first to populate state.sentences
   await h.controller.startReadingCurrentSelection();
@@ -2487,6 +2251,7 @@ test('Stage2 P1-2: streaming concurrency races (startReading cancels LLM, loadin
   // 2. Start summary reading -> enters loading AND clears stale sentences/segments/currentIndex/finished
   const p1 = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
   await new Promise((r) => setTimeout(r, 0));
+  const port1 = h.lastPort();
   assert.equal(h.controller.getState().status, 'loading');
   assert.deepEqual(h.controller.getState().sentences, []);
   assert.deepEqual(h.controller.getState().segments, []);
@@ -2503,29 +2268,26 @@ test('Stage2 P1-2: streaming concurrency races (startReading cancels LLM, loadin
   h.advanceTime(500);
   const cancelBefore = h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length;
   await h.controller.startReadingCurrentSelection();
-  assert.equal(portDisconnected, true);
+  assert.equal(port1.disconnected, true);
   assert.equal(
     h.sentMessages.filter((m) => m.type === defaults.MSG.CANCEL_LLM).length,
     cancelBefore + 1
   );
   // Stale port messages after cancellation are ignored
-  portMsgCb({ type: 'delta', delta: '旧流幽灵句子。' });
-  portMsgCb({ type: 'done', summary: '旧流幽灵句子。' });
+  port1.emitMessage({ type: 'delta', delta: '旧流幽灵句子。' });
+  port1.emitMessage({ type: 'done', summary: '旧流幽灵句子。' });
   await p1;
   assert.equal(h.controller.getState().mode, 'read');
 
   // 5. togglePause during awaitingStreamMore clears awaitingStreamMore so done does NOT force finishReading()
   const p2 = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
   await new Promise((r) => setTimeout(r, 0));
-  portMsgCb({ type: 'delta', delta: '流式第一句。' });
-  // Sentence 0 ends -> enters awaitingStreamMore while still 'playing'
+  h.lastPort().emitMessage({ type: 'delta', delta: '流式第一句。' });
   h.edgeCalls.speak.at(-1).cbs.onEnd();
   assert.equal(h.controller.getState().finished, false);
-  // User pauses while awaiting more stream tokens
   h.controller.togglePause();
   assert.equal(h.controller.getState().status, 'paused');
-  // Stream finishes while paused -> MUST NOT call finishReading() (finished stays false)
-  portMsgCb({ type: 'done', summary: '流式第一句。', model: 'gpt-4o-mini' });
+  h.lastPort().emitMessage({ type: 'done', summary: '流式第一句。', model: 'gpt-4o-mini' });
   await p2;
   assert.equal(h.controller.getState().status, 'paused');
   assert.equal(h.controller.getState().finished, false);
@@ -2533,10 +2295,9 @@ test('Stage2 P1-2: streaming concurrency races (startReading cancels LLM, loadin
   // 6. flushReadySentences handles done stage where cleaned sentence count shrinks/shifts but has a new tail sentence
   const p3 = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
   await new Promise((r) => setTimeout(r, 0));
-  portMsgCb({ type: 'delta', delta: '第一句。第二句。第三句。' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '第一句。第二句。第三句。' });
   assert.equal(h.controller.getState().sentences.length, 3);
-  // done returns cleaned text where first two merged/changed so total count is STILL 3, with new tail sentence '第四句。'
-  portMsgCb({
+  h.lastPort().emitMessage({
     type: 'done',
     summary: '第一句和第二句。第三句。第四句。',
     model: 'gpt-4o-mini'
@@ -2553,11 +2314,7 @@ test('Stage2 P1-4: first Edge play waits for CLAIM_SESSION callback (with timeou
     let resolveClaim = null;
     const h = createHarness({
       initialSettings: { ttsEngine: 'edge-direct' },
-      getSelection: () => ({
-        isCollapsed: false,
-        toString: () => '冷启动测试。',
-        removeAllRanges() {}
-      }),
+      getSelection: makeSel('冷启动测试。'),
       onSendMessage: (msg, cb) => {
         if (msg.type === defaults.MSG.CLAIM_SESSION) {
           resolveClaim = cb;
@@ -2599,11 +2356,7 @@ test('Stage2 P1-4: first Edge play waits for CLAIM_SESSION callback (with timeou
     const h = createHarness({
       initialSettings: { ttsEngine: 'edge-direct' },
       edgeClaimTimeoutMs: 500,
-      getSelection: () => ({
-        isCollapsed: false,
-        toString: () => '超时兜底测试。',
-        removeAllRanges() {}
-      }),
+      getSelection: makeSel('超时兜底测试。'),
       onSendMessage: (msg, cb) => {
         if (msg.type === defaults.MSG.CLAIM_SESSION) {
           // Intentionally never invoke cb
@@ -2647,18 +2400,11 @@ test('Stage2 P1-8: excludes code/contentEditable/monaco/CodeMirror on normal sit
     const textNode = makeNodeIn(excludedParent);
     const h = createHarness({
       hostname: 'github.com',
-      getSelection: () => ({
-        isCollapsed: false,
-        rangeCount: 1,
-        anchorNode: textNode,
-        focusNode: textNode,
-        toString: () => 'const x = 1; // some code text',
-        getRangeAt: () => ({
-          commonAncestorContainer: excludedParent,
-          getClientRects: () => [{ top: 750, right: 300, bottom: 774, width: 120, height: 24 }],
-          getBoundingClientRect: () => ({ top: 750, right: 300, bottom: 774, width: 120, height: 24 })
-        })
-      })
+      getSelection: makeSel(
+        'const x = 1; // some code text',
+        { top: 750, right: 300, bottom: 774, width: 120, height: 24 },
+        { anchorNode: textNode, focusNode: textNode, range: { commonAncestorContainer: excludedParent } }
+      )
     });
     h.controller.checkSelectionButton();
     assert.equal(
@@ -2674,18 +2420,11 @@ test('Stage2 P1-8: excludes code/contentEditable/monaco/CodeMirror on normal sit
     const textNode = makeNodeIn(editorDiv);
     const h = createHarness({
       hostname: 'bytedance.feishu.cn',
-      getSelection: () => ({
-        isCollapsed: false,
-        rangeCount: 1,
-        anchorNode: textNode,
-        focusNode: textNode,
-        toString: () => '飞书富文本编辑器中的选中正文。',
-        getRangeAt: () => ({
-          commonAncestorContainer: editorDiv,
-          getClientRects: () => [{ top: 720, right: 310, bottom: 744, width: 180, height: 24 }],
-          getBoundingClientRect: () => ({ top: 720, right: 310, bottom: 744, width: 180, height: 24 })
-        })
-      })
+      getSelection: makeSel(
+        '飞书富文本编辑器中的选中正文。',
+        { top: 720, right: 310, bottom: 744, width: 180, height: 24 },
+        { anchorNode: textNode, focusNode: textNode, range: { commonAncestorContainer: editorDiv } }
+      )
     });
     h.controller.checkSelectionButton();
     assert.equal(h.uiCalls.showSelectionButton.length, 1);
@@ -2716,13 +2455,7 @@ test('Stage2 P1-8: excludes code/contentEditable/monaco/CodeMirror on normal sit
 });
 
 test('Stage2 P1-10: Escape closes open popover without stopping, ignores finished/idle/paused-outside-host, stops playing/loading/paused-in-host', async () => {
-  const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '测试 Escape 交互逻辑。',
-      removeAllRanges() {}
-    })
-  });
+  const h = createHarness({ getSelection: makeSel('测试 Escape 交互逻辑。') });
 
   // 1. Playing + popover open -> Escape closes popover ONLY, keeps playing
   await h.controller.startReadingCurrentSelection();
@@ -2854,29 +2587,19 @@ test('Stage2 Fixer6 P1-5: startSummaryReading sends empty title for selection sc
     const posted = [];
     const h = createHarness({
       title: 'Irrelevant Full Page Title',
-      getSelection: () => ({
-        isCollapsed: false,
-        toString: () => 'Selected snippet only.',
-        removeAllRanges() {}
-      }),
+      getSelection: makeSel('Selected snippet only.'),
       extractFromSelection: () => ({
         sentences: [{ text: 'Selected snippet only.', globalStart: 0, globalEnd: 22 }],
         segments: [],
         skippedStats: { code: 0, formula: 0, table: 0, caption: 0, url: 0, citation: 0 }
-      })
-    });
-    h.mockChrome.runtime.connect = () => {
-      let msgCb = null;
-      return {
-        onMessage: { addListener: (fn) => { msgCb = fn; } },
-        onDisconnect: { addListener: () => {} },
-        postMessage: (m) => {
+      }),
+      enableStreamPorts: {
+        onPostMessage: (m, p) => {
           posted.push(m);
-          msgCb({ type: 'done', summary: '选区重点。', model: 'gpt-4o-mini' });
-        },
-        disconnect: () => {}
-      };
-    };
+          p.emitMessage({ type: 'done', summary: '选区重点。', model: 'gpt-4o-mini' });
+        }
+      }
+    });
 
     await h.controller.startSummaryReading({ scope: 'selection', task: 'summary' });
     assert.equal(posted.length, 1);
@@ -2889,11 +2612,7 @@ test('Stage2 Fixer6 P1-5: startSummaryReading sends empty title for selection sc
     const sent = [];
     const h = createHarness({
       title: 'Fallback Doc Title',
-      getSelection: () => ({
-        isCollapsed: false,
-        toString: () => 'Selected text.',
-        removeAllRanges() {}
-      }),
+      getSelection: makeSel('Selected text.'),
       extractFromSelection: () => ({
         sentences: [{ text: 'Selected text.', globalStart: 0, globalEnd: 14 }],
         segments: [],
@@ -2972,11 +2691,7 @@ test('Stage2 Fixer6 P1-6: debounces selectionchange/keyup/focus menu sync, keeps
 
 test('Stage2 Fixer6 P2-1: replaying after finishReading re-enables highlighter.startWatchingUserScroll()', async () => {
   const h = createHarness({
-    getSelection: () => ({
-      isCollapsed: false,
-      toString: () => '第一句话。第二句话。第三句话。',
-      removeAllRanges() {}
-    })
+    getSelection: makeSel('第一句话。第二句话。第三句话。')
   });
 
   await h.controller.startReadingCurrentSelection();
@@ -3011,34 +2726,20 @@ test('Stage2 Fixer6 P2-4: streaming error and port disconnect after cardOpened c
     const h = createHarness({
       initialSettings: { ttsEngine: 'edge-direct' },
       splitter: realSplitter,
-      extractFullPageText: () => ({ text: 'Streaming error cleanup test.', title: 'P2-4' })
-    });
-    let msgCb = null;
-    h.mockChrome.runtime.connect = () => ({
-      onMessage: { addListener: (fn) => { msgCb = fn; } },
-      onDisconnect: { addListener: () => {} },
-      postMessage: () => {},
-      disconnect: () => {}
+      extractFullPageText: () => ({ text: 'Streaming error cleanup test.', title: 'P2-4' }),
+      enableStreamPorts: true
     });
 
     const run = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
     await new Promise((r) => setTimeout(r, 0));
-    msgCb({ type: 'delta', delta: '第一句重点。正在生成中的半句' });
+    h.lastPort().emitMessage({ type: 'delta', delta: '第一句重点。正在生成中的半句' });
     assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '正在生成中的半句');
 
-    msgCb({ type: 'error', error: '上游超时' });
+    h.lastPort().emitMessage({ type: 'error', error: '上游超时' });
     await run;
 
-    assert.equal(
-      h.uiCalls.updateSummaryStreamingPreview.at(-1),
-      '',
-      'Error after cardOpened must clear streaming preview cursor'
-    );
-    assert.equal(
-      h.uiCalls.updateSummaryTitle.at(-1),
-      'AI 全文重点 · 已中断',
-      'Error after cardOpened must update title to 已中断'
-    );
+    assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '', 'Error after cardOpened must clear streaming preview cursor');
+    assert.equal(h.uiCalls.updateSummaryTitle.at(-1), 'AI 全文重点 · 已中断', 'Error after cardOpened must update title to 已中断');
     assert.ok(h.uiCalls.showToast.some((t) => String(t.text).includes('上游超时')));
   }
 
@@ -3047,23 +2748,16 @@ test('Stage2 Fixer6 P2-4: streaming error and port disconnect after cardOpened c
     const h = createHarness({
       initialSettings: { ttsEngine: 'edge-direct' },
       splitter: realSplitter,
-      extractFullPageText: () => ({ text: 'Streaming disconnect cleanup test.', title: 'P2-4' })
-    });
-    let msgCb = null;
-    let discCb = null;
-    h.mockChrome.runtime.connect = () => ({
-      onMessage: { addListener: (fn) => { msgCb = fn; } },
-      onDisconnect: { addListener: (fn) => { discCb = fn; } },
-      postMessage: () => {},
-      disconnect: () => {}
+      extractFullPageText: () => ({ text: 'Streaming disconnect cleanup test.', title: 'P2-4' }),
+      enableStreamPorts: true
     });
 
     const run = h.controller.startTranslateReading({ scope: 'page' });
     await new Promise((r) => setTimeout(r, 0));
-    msgCb({ type: 'delta', delta: '第一句译文。未完成的半句' });
+    h.lastPort().emitMessage({ type: 'delta', delta: '第一句译文。未完成的半句' });
     assert.equal(h.uiCalls.updateSummaryStreamingPreview.at(-1), '未完成的半句');
 
-    discCb();
+    h.lastPort().emitDisconnect();
     await run;
 
     assert.equal(
@@ -3332,24 +3026,17 @@ test('P2-2: streaming error and streamConnectError after cardOpened only call fi
     const h = createHarness({
       initialSettings: { ttsEngine: 'edge-direct' },
       splitter: realSplitter,
-      extractFullPageText: () => ({ text: 'Streaming error playing test.', title: 'P2-2-A' })
-    });
-    let msgCb = null;
-    h.mockChrome.runtime.connect = () => ({
-      onMessage: { addListener: (fn) => { msgCb = fn; } },
-      onDisconnect: { addListener: () => {} },
-      postMessage: () => {},
-      disconnect: () => {}
+      extractFullPageText: () => ({ text: 'Streaming error playing test.', title: 'P2-2-A' }),
+      enableStreamPorts: true
     });
 
     const run = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
     await new Promise((r) => setTimeout(r, 0));
-    msgCb({ type: 'delta', delta: '第一句重点。生成中的半句' });
+    h.lastPort().emitMessage({ type: 'delta', delta: '第一句重点。生成中的半句' });
     assert.equal(h.controller.getState().status, 'playing');
     assert.equal(h.edgeCalls.speak.length, 1);
 
-    // Error arrives while sentence 0 is still playing -> must NOT call finishReading or flash '朗读完成'
-    msgCb({ type: 'error', error: '上游超时' });
+    h.lastPort().emitMessage({ type: 'error', error: '上游超时' });
     await run;
 
     assert.equal(h.controller.getState().status, 'playing', 'Buffered sentence must keep playing on mid-stream error');
@@ -3375,26 +3062,18 @@ test('P2-2: streaming error and streamConnectError after cardOpened only call fi
     const h = createHarness({
       initialSettings: { ttsEngine: 'edge-direct' },
       splitter: realSplitter,
-      extractFullPageText: () => ({ text: 'Streaming error awaiting test.', title: 'P2-2-B' })
-    });
-    let msgCb = null;
-    h.mockChrome.runtime.connect = () => ({
-      onMessage: { addListener: (fn) => { msgCb = fn; } },
-      onDisconnect: { addListener: () => {} },
-      postMessage: () => {},
-      disconnect: () => {}
+      extractFullPageText: () => ({ text: 'Streaming error awaiting test.', title: 'P2-2-B' }),
+      enableStreamPorts: true
     });
 
     const run = h.controller.startSummaryReading({ scope: 'page', task: 'summary' });
     await new Promise((r) => setTimeout(r, 0));
-    msgCb({ type: 'delta', delta: '第一句重点。' });
+    h.lastPort().emitMessage({ type: 'delta', delta: '第一句重点。' });
 
-    // Sentence 0 ends while stream is still open -> awaitingStreamMore becomes true
     h.edgeCalls.speak.at(-1).cbs.onEnd();
     assert.equal(h.controller.getState().finished, false);
 
-    // Now error arrives -> must call finishReading() since we were awaiting more stream
-    msgCb({ type: 'error', error: '模型中断' });
+    h.lastPort().emitMessage({ type: 'error', error: '模型中断' });
     await run;
 
     assert.equal(h.controller.getState().status, 'paused');
@@ -3841,65 +3520,37 @@ test('Packet E [R-05] & [R-15c]: system TTS support, Edge cooldown skip, Edge er
 });
 
 test('Packet E [R-07]: pagehide calls cancelDictionaryLookup to disconnect port and stop dictionary audio', () => {
-  let portDisconnected = 0;
-  const h = createHarness({
-    onConnect: () => ({
-      onMessage: { addListener() {} },
-      onDisconnect: { addListener() {} },
-      postMessage() {},
-      disconnect() {
-        portDisconnected += 1;
-      }
-    })
-  });
-
+  const h = createHarness({ enableStreamPorts: true });
   h.controller.startDictionaryLookup({ word: 'lifecycle' });
   h.controller.speakDictionaryText('lifecycle', 'word');
   const stopBefore = h.edgeCalls.stop;
 
   h.mockWindow.dispatch('pagehide');
-  assert.equal(portDisconnected, 1, 'pagehide must disconnect active dictionary stream port');
+  assert.equal(h.lastPort().disconnected, true, 'pagehide must disconnect active dictionary stream port');
   assert.ok(h.edgeCalls.stop > stopBefore, 'pagehide must stop active dictionary audio');
   assert.equal(h.uiCalls.setDictionarySpeakingKey.at(-1), '');
 });
 
 test('Packet E [R-12b]: dictionary streaming deltas are throttled (~50ms), flush on done, and cancel timer on error/disconnect', () => {
-  let msgListener = null;
-  let disconnectListener = null;
-  const h = createHarness({
-    onConnect: () => ({
-      onMessage: {
-        addListener(fn) {
-          msgListener = fn;
-        }
-      },
-      onDisconnect: {
-        addListener(fn) {
-          disconnectListener = fn;
-        }
-      },
-      postMessage() {},
-      disconnect() {}
-    })
-  });
+  const h = createHarness({ enableStreamPorts: true });
 
   h.controller.startDictionaryLookup({ word: 'throttle' });
-  assert.equal(typeof msgListener, 'function');
+  assert.equal(typeof h.lastPort().emitMessage, 'function');
 
   // thinking event updates status text
-  msgListener({ type: 'thinking' });
+  h.lastPort().emitMessage({ type: 'thinking' });
   assert.equal(h.uiCalls.updateDictionaryCard.at(-1).statusText, 'AI 思考中...');
 
   // Delta 1 at t=10000 -> renders immediately (leading edge)
-  msgListener({ type: 'delta', delta: '{"word":"throttle","phonetic":{"us":"/ˈθrɑːtəl/"}' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '{"word":"throttle","phonetic":{"us":"/ˈθrɑːtəl/"}' });
   const streamingUpdates1 = h.uiCalls.updateDictionaryCard.filter((u) => u.isStreaming && u.data);
   assert.equal(streamingUpdates1.length, 1);
 
   // Deltas 2 & 3 within 50ms -> throttled, timer scheduled
   h.advanceTime(10);
-  msgListener({ type: 'delta', delta: ',"meanings":[{"pos":"v.",' });
+  h.lastPort().emitMessage({ type: 'delta', delta: ',"meanings":[{"pos":"v.",' });
   h.advanceTime(10);
-  msgListener({ type: 'delta', delta: '"zh":"节流；限制"}]}' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '"zh":"节流；限制"}]}' });
   const streamingUpdates2 = h.uiCalls.updateDictionaryCard.filter((u) => u.isStreaming && u.data);
   assert.equal(streamingUpdates2.length, 1, 'Deltas within 50ms must be throttled');
   assert.ok(h.getPendingTimersCount() >= 1, 'Trailing throttle timer must be scheduled');
@@ -3913,9 +3564,9 @@ test('Packet E [R-12b]: dictionary streaming deltas are throttled (~50ms), flush
 
   // Another delta within 50ms schedules a timer, then done cancels it and flushes immediately
   h.advanceTime(10);
-  msgListener({ type: 'delta', delta: ' ' });
+  h.lastPort().emitMessage({ type: 'delta', delta: ' ' });
   assert.ok(h.getPendingTimersCount() >= 1);
-  msgListener({
+  h.lastPort().emitMessage({
     type: 'done',
     dictionary: { word: 'throttle', meanings: [{ pos: 'v.', zh: '节流' }], examples: [] }
   });
@@ -3925,32 +3576,29 @@ test('Packet E [R-12b]: dictionary streaming deltas are throttled (~50ms), flush
 
   // Test error & unexpected disconnect cancel pending timer and update card
   h.controller.startDictionaryLookup({ word: 'errword' });
-  msgListener({ type: 'delta', delta: '{"word":"errword"' });
+  h.lastPort().emitMessage({ type: 'delta', delta: '{"word":"errword"' });
   h.advanceTime(10);
-  msgListener({ type: 'delta', delta: ',"lemma":"err"' });
+  h.lastPort().emitMessage({ type: 'delta', delta: ',"lemma":"err"' });
   assert.ok(h.getPendingTimersCount() >= 1);
-  msgListener({ type: 'error', error: 'rate limited' });
+  h.lastPort().emitMessage({ type: 'error', error: 'rate limited' });
   assert.equal(h.getPendingTimersCount(), 0, 'error must cancel pending throttle timer');
   assert.equal(h.uiCalls.updateDictionaryCard.at(-1).error, 'rate limited');
 
   // Test done with invalid JSON -> error message
   h.controller.startDictionaryLookup({ word: 'badjson' });
-  msgListener({ type: 'done', raw: 'not valid json' });
-  assert.equal(
-    h.uiCalls.updateDictionaryCard.at(-1).error,
-    '模型未返回有效的词典结果，请重试'
-  );
+  h.lastPort().emitMessage({ type: 'done', raw: 'not valid json' });
+  assert.equal(h.uiCalls.updateDictionaryCard.at(-1).error, '模型未返回有效的词典结果，请重试');
 
   // Test unexpected onDisconnect with partial data -> fallbackData
   h.controller.startDictionaryLookup({ word: 'disc1' });
-  msgListener({ type: 'delta', delta: '{"word":"disc1","meanings":[{"pos":"n.","zh":"断开"}]}' });
-  disconnectListener();
+  h.lastPort().emitMessage({ type: 'delta', delta: '{"word":"disc1","meanings":[{"pos":"n.","zh":"断开"}]}' });
+  h.lastPort().emitDisconnect();
   assert.equal(h.uiCalls.updateDictionaryCard.at(-1).isStreaming, false);
   assert.equal(h.uiCalls.updateDictionaryCard.at(-1).data.word, 'disc1');
 
   // Test unexpected onDisconnect with no data -> disconnect error
   h.controller.startDictionaryLookup({ word: 'disc2' });
-  disconnectListener();
+  h.lastPort().emitDisconnect();
   assert.equal(h.uiCalls.updateDictionaryCard.at(-1).error, '查词连接已中断，请重试');
 });
 
@@ -4395,4 +4043,388 @@ test('Packet P3-A [P3-5]: cancelDictionaryLookup sends CANCEL_LLM with task dict
     1,
     'Settled non-streaming lookup must clear dictNonStreamInFlight so cancel does not send CANCEL_LLM'
   );
+});
+
+test('Bidirectional translate: enforces unitLength > 5 for selection and routes CN->EN TTS to English voice', async () => {
+  // 1. Selection <= 5 units is blocked with toast and does NOT invoke LLM
+  let llmCalls = 0;
+  const hShort = createHarness({
+    getSelection: makeSel('人工智能', { right: 100, bottom: 100, width: 50, height: 20 }),
+    extractFromSelection: () => ({
+      sentences: [{ text: '人工智能', globalStart: 0, globalEnd: 4 }],
+      segments: [],
+      skippedStats: null
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.TRANSLATE_TEXT) {
+        llmCalls += 1;
+        cb({ ok: true, translation: 'AI', model: 'gpt-4o-mini' });
+      }
+    }
+  });
+  await hShort.controller.startTranslateReading({ scope: 'selection' });
+  assert.equal(llmCalls, 0, 'Selection <= 5 units must not invoke translate LLM');
+  assert.ok(
+    hShort.uiCalls.showToast.some((t) => /超过 5/.test(t.text)),
+    'Selection <= 5 units must show > 5 threshold toast'
+  );
+
+  // 2. Full-page Chinese -> English sets targetLang='en', speaks via Edge English voice, preserves on restore, and clears on manual voice change
+  const translateReqs = [];
+  const hCnEn = createHarness({
+    initialSettings: { ttsEngine: 'edge-direct', edgeVoiceName: 'zh-CN-XiaoxiaoNeural' },
+    extractFullPageText: () => ({
+      title: '中文测试页',
+      text: '这是一篇用于测试中文自动翻译为英文并朗读的完整文章。'
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.CLAIM_SESSION) {
+        cb && cb({ ok: true });
+        return;
+      }
+      if (msg.type === defaults.MSG.TRANSLATE_TEXT) {
+        translateReqs.push(msg);
+        cb({
+          ok: true,
+          translation: 'This is a test article translated into English.',
+          model: 'gpt-4o-mini'
+        });
+      }
+    }
+  });
+
+  await hCnEn.controller.startTranslateReading({ scope: 'page' });
+  assert.equal(translateReqs.length, 1);
+  assert.equal(translateReqs[0].targetLang, 'en');
+  assert.equal(
+    hCnEn.edgeCalls.speak.at(-1).opts.voice,
+    'en-US-JennyNeural',
+    'CN->EN translation must auto-select English Edge voice when user voice is Chinese'
+  );
+
+  // Restore last summary preserves English voice routing
+  hCnEn.controller.stopReading();
+  assert.equal(hCnEn.controller.restoreLastSummary(), true);
+  assert.equal(
+    hCnEn.edgeCalls.speak.at(-1).opts.voice,
+    'en-US-JennyNeural',
+    'restoreLastSummary must preserve CN->EN English voice routing'
+  );
+
+  // Manual voice selection in floating bar overrides auto English voice
+  hCnEn.getUiCallbacks().onVoiceChange('zh-CN-YunxiNeural');
+  assert.equal(
+    hCnEn.edgeCalls.speak.at(-1).opts.voice,
+    'zh-CN-YunxiNeural',
+    'Manual voice change must override auto CN->EN voice'
+  );
+
+  // 3. System TTS CN->EN clears non-English voiceName and forces lang='en-US'
+  const hSys = createHarness({
+    initialSettings: { ttsEngine: 'system', voiceName: 'Tingting' },
+    extractFullPageText: () => ({
+      title: '系统语音中译英',
+      text: '系统语音模式下中译英也应使用英文语言提示朗读。'
+    }),
+    onSendMessage: (msg, cb) => {
+      if (msg.type === defaults.MSG.TRANSLATE_TEXT) {
+        cb({
+          ok: true,
+          translation: 'System TTS should speak English cleanly.',
+          model: 'gpt-4o-mini'
+        });
+      }
+    }
+  });
+  await hSys.controller.startTranslateReading({ scope: 'page' });
+  const speakMsg = hSys.sentMessages.find((m) => m.type === defaults.MSG.SPEAK_CHUNK);
+  assert.ok(speakMsg);
+  assert.equal(speakMsg.voiceName, '');
+  assert.equal(speakMsg.lang, 'en-US');
+});
+
+test('P1-4: streaming LLM deltas throttle preview updates (50ms), flush immediately on sentence-end punctuation, and clear timer on done/error', async () => {
+  const h = createHarness({
+    extractFullPageText: () => ({ text: 'Long page content for streaming throttle test.', title: 'P1-4' }),
+    enableStreamPorts: true
+  });
+
+  const run = h.controller.startSummaryReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  for (let i = 0; i < 6; i += 1) {
+    h.lastPort().emitMessage({ type: 'delta', delta: `词${i}` });
+  }
+  assert.equal(
+    h.uiCalls.updateSummaryStreamingPreview.length,
+    1,
+    'Rapid partial deltas within 50ms must be throttled (1 leading flush, not 6)'
+  );
+  assert.equal(h.uiCalls.updateSummaryStreamingPreview[0], '词0');
+  assert.ok(h.getPendingTimersCount() >= 1, 'A 50ms trailing throttle timer must be scheduled');
+
+  h.runTimers();
+  assert.equal(h.uiCalls.updateSummaryStreamingPreview.length, 2);
+  assert.equal(h.uiCalls.updateSummaryStreamingPreview[1], '词0词1词2词3词4词5');
+
+  h.advanceTime(20);
+  h.lastPort().emitMessage({ type: 'delta', delta: '。' });
+  assert.equal(h.controller.getState().sentences.length, 1);
+  assert.equal(h.controller.getState().sentences[0].text, '词0词1词2词3词4词5。');
+
+  const previewCountBeforeErr = h.uiCalls.updateSummaryStreamingPreview.length;
+  h.lastPort().emitMessage({ type: 'delta', delta: '未完成碎片' });
+  h.lastPort().emitMessage({ type: 'error', error: 'stream aborted' });
+  await run;
+  const previewCountAfterErr = h.uiCalls.updateSummaryStreamingPreview.length;
+  h.runTimers();
+  assert.equal(
+    h.uiCalls.updateSummaryStreamingPreview.length,
+    previewCountAfterErr,
+    'Pending throttle timer must be cleared on error so no stale flush runs later'
+  );
+  assert.ok(previewCountAfterErr >= previewCountBeforeErr);
+});
+
+test('P2-10: streaming summary realignment preserves legitimate repeated short sentences instead of dropping via global Set', async () => {
+  const h = createHarness({
+    extractFullPageText: () => ({ text: 'Dialogue test content for P2-10.', title: 'P2-10' }),
+    enableStreamPorts: true
+  });
+
+  const run = h.controller.startSummaryReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  h.lastPort().emitMessage({ type: 'delta', delta: '他说了一段话。\n是。\n接着继续往前走。' });
+  assert.deepEqual(
+    h.controller.getState().sentences.map((s) => s.text),
+    ['他说了一段话。', '是。', '接着继续往前走。']
+  );
+
+  h.lastPort().emitMessage({
+    type: 'done',
+    summary: '他说了一段话！\n是。\n接着继续往前走。\n她回答道。\n是。'
+  });
+  await run;
+
+  const finalTexts = h.controller.getState().sentences.map((s) => s.text);
+  assert.deepEqual(
+    finalTexts,
+    ['他说了一段话。', '是。', '接着继续往前走。', '她回答道。', '是。'],
+    'Realignment must keep subsequent legitimate repeated short sentence "是。"'
+  );
+});
+
+test('P1-6: lastSummarySnapshot validates canonical pageKey and popstate route change stops playback and clears stale snapshot', async () => {
+  const h = createHarness({
+    extractFullPageText: () => ({ text: 'Page A content for SPA route test.', title: 'Page A' }),
+    enableStreamPorts: true
+  });
+  h.mockWindow.location = { origin: 'https://spa.example.com', pathname: '/doc/a', search: '?v=1', hostname: 'spa.example.com' };
+
+  const run = h.controller.startSummaryReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  h.lastPort().emitMessage({ type: 'delta', delta: '页面A的摘要句。' });
+  h.lastPort().emitMessage({ type: 'done', summary: '页面A的摘要句。' });
+  await run;
+  assert.equal(h.controller.getState().status, 'playing');
+
+  let statusResp = null;
+  h.mockChrome.runtime.onMessage.emit({ type: defaults.MSG.GET_PLAYBACK_STATUS }, {}, (r) => { statusResp = r; });
+  assert.equal(statusResp.hasLastSummary, true);
+
+  h.mockWindow.location = { origin: 'https://spa.example.com', pathname: '/doc/b', search: '', hostname: 'spa.example.com' };
+  const popListeners = h.getWinListeners('popstate');
+  assert.ok(popListeners.length >= 1, 'Controller must listen to window popstate');
+  for (const l of popListeners) l.fn();
+
+  assert.equal(h.controller.getState().status, 'idle', 'popstate route change must stop active reading');
+  statusResp = null;
+  h.mockChrome.runtime.onMessage.emit({ type: defaults.MSG.GET_PLAYBACK_STATUS }, {}, (r) => { statusResp = r; });
+  assert.equal(statusResp.hasLastSummary, false, 'Stale snapshot from Page A must be cleared on Page B');
+  assert.equal(h.controller.restoreLastSummary(), false, 'restoreLastSummary must fail on mismatched pageKey');
+
+  const run2 = h.controller.startSummaryReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+  h.lastPort().emitMessage({ type: 'delta', delta: '页面B的摘要句。' });
+  h.lastPort().emitMessage({ type: 'done', summary: '页面B的摘要句。' });
+  await run2;
+  h.controller.stopReading();
+
+  h.mockWindow.location = { origin: 'https://spa.example.com', pathname: '/doc/c', search: '', hostname: 'spa.example.com' };
+  statusResp = null;
+  h.mockChrome.runtime.onMessage.emit({ type: defaults.MSG.GET_PLAYBACK_STATUS }, {}, (r) => { statusResp = r; });
+  assert.equal(statusResp.hasLastSummary, false, 'GET_PLAYBACK_STATUS must invalidate snapshot on pageKey mismatch');
+  assert.equal(h.controller.restoreLastSummary(), false);
+});
+
+test('P1-11: Edge failure backoff delegates to defaults.getEdgeBackoffDelay with edgeOfflineCooldownMs', async () => {
+  const backoffCalls = [];
+  let nowVal = 1000;
+  const customDefaults = {
+    ...defaults,
+    getEdgeBackoffDelay: (failCount, baseCooldownMs) => {
+      backoffCalls.push({ failCount, baseCooldownMs });
+      return defaults.getEdgeBackoffDelay(failCount, baseCooldownMs);
+    }
+  };
+
+  const h = createHarness({
+    defaults: customDefaults,
+    now: () => nowVal,
+    edgeOfflineCooldownMs: 5000,
+    initialSettings: { ttsEngine: 'edge-direct' },
+    getSelection: makeSel('选区')
+  });
+
+  await h.controller.startReadingCurrentSelection();
+  h.edgeCalls.speak.at(-1).cbs.onError(new Error('network down'));
+
+  assert.deepEqual(backoffCalls, [{ failCount: 1, baseCooldownMs: 5000 }]);
+});
+
+test('P2-19: applySettingsPatch catches async rejection from storage.sync.set and logs console.debug', async () => {
+  const debugLogs = [];
+  const origDebug = console.debug;
+  console.debug = (...args) => debugLogs.push(args);
+
+  try {
+    const h = createHarness();
+    h.mockChrome.storage.sync.set = () => Promise.reject(new Error('QUOTA_BYTES exceeded'));
+
+    h.controller.updateSettings({ rate: 1.5 });
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(h.controller.getSettings().rate, 1.5);
+    assert.ok(
+      debugLogs.some((args) => args.some((a) => String(a).includes('storage.sync.set'))),
+      'Async rejection from storage.sync.set must be caught and logged via console.debug'
+    );
+  } finally {
+    console.debug = origDebug;
+  }
+});
+
+test('R2 P1-6 & P2-8: streaming cleans italics/URL consistently, advances committedRawOffset incrementally (O(N)), and throttles rapid punctuation deltas (<16ms)', async () => {
+  let msgCb = null;
+  const realSplitter = require('../content/splitter.js');
+  const splitInputs = [];
+
+  const h = createHarness({
+    extractFullPageText: () => ({ text: '长文正文内容用于流式测试。', title: 'Test' }),
+    splitter: {
+      ...realSplitter,
+      splitBlocksToSentences: (blocks) => {
+        const joined = (blocks || []).map((b) => b.text).join('\n');
+        splitInputs.push(joined);
+        return realSplitter.splitBlocksToSentences(blocks);
+      }
+    },
+    onConnect: () => ({
+      onMessage: { addListener: (fn) => { msgCb = fn; } },
+      onDisconnect: { addListener() {} },
+      postMessage() {},
+      disconnect() {}
+    })
+  });
+
+  const runPromise = h.controller.startSummaryReading({ scope: 'page' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 1. Clean italics (*word*, _word_) and URL before Chinese punctuation consistently with cleanSummaryForTts
+  msgCb({ type: 'delta', delta: '这是 *重点* 和 _要点_ 参见 https://example.com/a。下一' });
+  h.advanceTime(30);
+
+  const firstEmitted = h.controller.getState().sentences[0].text;
+  assert.equal(firstEmitted.includes('*'), false, 'Italics asterisk must be cleaned in streaming snippet');
+  assert.equal(firstEmitted.includes('_'), false, 'Italics underscore must be cleaned in streaming snippet');
+  assert.equal(firstEmitted.includes('https://'), false, 'URL before Chinese punctuation must be cleaned');
+  assert.ok(firstEmitted.includes('重点') && firstEmitted.includes('要点'));
+  assert.ok(firstEmitted.endsWith('。'), 'Chinese punctuation after URL must be preserved');
+
+  // 2. Incremental committedRawOffset advancement: emit 15 sentences where every delta leaves a trailing prefix
+  splitInputs.length = 0;
+  for (let i = 1; i <= 15; i += 1) {
+    h.advanceTime(30);
+    msgCb({ type: 'delta', delta: `句第${i}条核心结论内容很长很长用来检测是否线性增长。下` });
+  }
+  const maxSplitLen = Math.max(...splitInputs.map((s) => s.length));
+  assert.ok(
+    maxSplitLen < 120,
+    `committedRawOffset must advance incrementally per committed sentence (max split input was ${maxSplitLen} chars, indicating O(N^2) rescan)`
+  );
+
+  // 3. Rapid punctuation deltas within <16ms must be coalesced via scheduleStreamFlush instead of bypassing throttle
+  splitInputs.length = 0;
+  h.advanceTime(30);
+  msgCb({ type: 'delta', delta: '1.' }); // elapsed >= 16ms -> flushes immediately (count = 1)
+  h.advanceTime(2);
+  msgCb({ type: 'delta', delta: '2.' }); // elapsed 2ms < 16ms -> must schedule instead of immediate flush
+  h.advanceTime(2);
+  msgCb({ type: 'delta', delta: '3.\n' }); // elapsed 4ms < 16ms -> must stay coalesced
+  assert.equal(
+    splitInputs.length,
+    1,
+    `Rapid punctuation deltas within 16ms must be throttled/coalesced (got ${splitInputs.length} immediate flushes)`
+  );
+
+  msgCb({ type: 'done', summary: '' });
+  await runPromise;
+});
+
+test('R2 P2-12: controller.dispose() unbinds all DOM & runtime/storage listeners, and pagehide distinguishes e.persisted (bfcache) vs real unload', async () => {
+  let runtimeRemoved = 0;
+  let storageRemoved = 0;
+  const h = createHarness({ getSelection: makeSel('选区文本') });
+  // Attach removeListener spies to runtime.onMessage and storage.onChanged
+  h.mockChrome.runtime.onMessage.removeListener = () => {
+    runtimeRemoved += 1;
+  };
+  h.mockChrome.storage.onChanged.removeListener = () => {
+    storageRemoved += 1;
+  };
+
+  assert.equal(typeof h.controller.dispose, 'function', 'Controller must expose dispose()');
+
+  // 1. bfcache pagehide ({ persisted: true }): stops playback & releases audio, keeps UI & listeners alive
+  await h.controller.startReadingCurrentSelection();
+  assert.equal(h.controller.getState().status, 'playing');
+  const uiDisposeBefore = h.uiCalls.dispose;
+  const edgeDisposeBefore = h.edgeCalls.dispose;
+  const storageGetsBefore = h.getStorageGetCalls();
+
+  h.mockWindow.dispatch('pagehide', { persisted: true });
+  assert.equal(h.controller.getState().status, 'idle', 'bfcache pagehide must stop active playback');
+  assert.equal(h.edgeCalls.dispose, edgeDisposeBefore + 1, 'bfcache pagehide must release audio context');
+  assert.equal(h.uiCalls.dispose, uiDisposeBefore, 'bfcache pagehide must preserve UI for pageshow restore');
+  assert.ok(h.getWinListeners('pageshow').length >= 1, 'bfcache pagehide must preserve listeners');
+
+  // pageshow ({ persisted: true }) still works after bfcache pagehide
+  h.mockWindow.dispatch('pageshow', { persisted: true });
+  assert.ok(h.getStorageGetCalls() > storageGetsBefore, 'pageshow must reload settings after bfcache');
+
+  // 2. Real unload pagehide ({ persisted: false }): runs full dispose()
+  h.mockWindow.dispatch('pagehide', { persisted: false });
+  assert.equal(h.uiCalls.dispose, uiDisposeBefore + 1, 'Real pagehide must call ui.dispose()');
+  assert.equal(h.getWinListeners('mouseup').length, 0, 'Real pagehide/dispose must unbind window listeners');
+  assert.equal(h.getWinListeners('pageshow').length, 0, 'Real pagehide/dispose must unbind pageshow');
+  assert.equal(runtimeRemoved, 1, 'dispose() must remove chrome.runtime.onMessage listener');
+  assert.equal(storageRemoved, 1, 'dispose() must remove chrome.storage.onChanged listener');
+});
+
+test('R2 P2-13: REMOTE_CONTROL stop also cancels active dictionary lookup and disconnects its stream port', () => {
+  const h = createHarness({ enableStreamPorts: true });
+
+  h.controller.startDictionaryLookup({ word: 'resilient' });
+  assert.equal(h.uiCalls.showDictionaryCard.length, 1);
+
+  let resp = null;
+  h.mockChrome.runtime.onMessage.emit(
+    { type: defaults.MSG.REMOTE_CONTROL, action: 'stop' },
+    {},
+    (r) => { resp = r; }
+  );
+  assert.equal(resp.ok, true);
+  assert.equal(h.lastPort().disconnected, true, 'REMOTE_CONTROL stop must cancel active dictionary lookup port');
+  assert.ok(h.uiCalls.hideDictionaryCard.length >= 1, 'REMOTE_CONTROL stop must hide dictionary card');
 });

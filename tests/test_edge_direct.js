@@ -5,16 +5,23 @@ const path = require('node:path');
 
 const edgeDirect = require('../edge-direct.js');
 const defaults = require('../shared/defaults.js');
+const {
+  buildBinaryAudioFrame,
+  buildEdgeTurnEndFrame,
+  buildEdgeWordBoundaryFrame
+} = require('./helpers/edge-ws-mock.js');
 
-function buildBinaryAudioFrame(audioPayload, headerStr = 'X-RequestId:abc\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n') {
-  const headerBytes = new TextEncoder().encode(headerStr);
-  const frame = new Uint8Array(2 + headerBytes.length + audioPayload.length);
-  const view = new DataView(frame.buffer);
-  view.setUint16(0, headerBytes.length, false);
-  frame.set(headerBytes, 2);
-  frame.set(audioPayload, 2 + headerBytes.length);
-  return frame.buffer;
-}
+const createClient = (WebSocketImpl, overrides = {}) =>
+  edgeDirect.createDirectEdgeClient({
+    WebSocketImpl,
+    chromeApi: null,
+    retryDelaysMs: [],
+    ...overrides
+  });
+const emitAudioAndDone = (ws, bytes) => {
+  ws.onmessage?.({ data: buildBinaryAudioFrame(new Uint8Array(bytes)) });
+  ws.onmessage?.({ data: buildEdgeTurnEndFrame() });
+};
 
 describe('P2-1 & P2-3 & P2-2: module split, manifest wiring & unified voice source', () => {
   it('splits protocol layer into shared/edge-protocol.js and keeps both files under 500 lines', () => {
@@ -282,27 +289,16 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
         if (this.sent.length === 2) {
           queueMicrotask(() => {
             this.onmessage({
-              data:
-                'Path:audio.metadata\r\n\r\n' +
-                JSON.stringify({
-                  Metadata: [
-                    { Type: 'WordBoundary', Data: { Offset: 1000000, Duration: 2500000, text: { Text: '你好' } } }
-                  ]
-                })
+              data: buildEdgeWordBoundaryFrame([{ offsetMs: 100, durationMs: 250, text: '你好' }])
             });
-            this.onmessage({ data: buildBinaryAudioFrame(new Uint8Array([10, 20, 30])) });
-            this.onmessage({ data: 'Path:turn.end\r\n\r\n' });
+            emitAudioAndDone(this, [10, 20, 30]);
           });
         }
       }
       close() {}
     }
 
-    const client = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: MockWS,
-      chromeApi: null,
-      retryDelaysMs: [1]
-    });
+    const client = createClient(MockWS, { retryDelaysMs: [1] });
 
     assert.deepEqual(client.getVoices(), defaults.EDGE_DEFAULT_VOICES);
 
@@ -348,12 +344,7 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       close() {}
     }
 
-    const client = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: ThrowingSendWS,
-      chromeApi: null,
-      fetchFn: null,
-      retryDelaysMs: []
-    });
+    const client = createClient(ThrowingSendWS, { fetchFn: null });
 
     await assert.rejects(
       client.synthesize({ text: '发送异常', voice: 'zh-CN-XiaoxiaoNeural' }),
@@ -380,30 +371,18 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       send() {
         if (seenUrls.length === 2 && !this._sent) {
           this._sent = true;
-          queueMicrotask(() => {
-            this.onmessage({ data: buildBinaryAudioFrame(new Uint8Array([7, 8, 9])) });
-            this.onmessage({ data: 'Path:turn.end\r\n\r\n' });
-          });
+          queueMicrotask(() => emitAudioAndDone(this, [7, 8, 9]));
         }
       }
       close() {}
     }
 
-    const client = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: SkewCheckingWS,
-      chromeApi: null,
-      retryDelaysMs: [],
+    const client = createClient(SkewCheckingWS, {
       fetchFn: async (url, opts) => {
         fetchCalls += 1;
         assert.equal(url, 'https://speech.platform.bing.com/');
         assert.equal(opts.method, 'HEAD');
-        return {
-          headers: {
-            get(name) {
-              return name.toLowerCase() === 'date' ? serverDate : null;
-            }
-          }
-        };
+        return { headers: { get: (name) => (name.toLowerCase() === 'date' ? serverDate : null) } };
       }
     });
 
@@ -433,12 +412,7 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       close() {}
     }
 
-    const clientEmpty = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: EmptyAudioWS,
-      chromeApi: null,
-      fetchFn: null,
-      retryDelaysMs: [10, 20]
-    });
+    const clientEmpty = createClient(EmptyAudioWS, { fetchFn: null, retryDelaysMs: [10, 20] });
 
     // EMPTY_TEXT: offline=false, no WS
     await assert.rejects(
@@ -463,12 +437,7 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       send() {}
       close() {}
     }
-    const clientBackoff = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: AlwaysFailWS,
-      chromeApi: null,
-      fetchFn: null,
-      retryDelaysMs: [5000]
-    });
+    const clientBackoff = createClient(AlwaysFailWS, { fetchFn: null, retryDelaysMs: [5000] });
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 15);
     const start = Date.now();
@@ -494,12 +463,7 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       close() {}
     }
 
-    const clientErr = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: ErrorThenCloseWS,
-      chromeApi: null,
-      fetchFn: null,
-      retryDelaysMs: []
-    });
+    const clientErr = createClient(ErrorThenCloseWS, { fetchFn: null });
 
     await assert.rejects(
       clientErr.synthesize({ text: '关闭码透传' }),
@@ -538,11 +502,7 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       close() {}
     }
 
-    const clientBlob = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: AsyncBlobWS,
-      chromeApi: null,
-      retryDelaysMs: []
-    });
+    const clientBlob = createClient(AsyncBlobWS);
     const resp = await clientBlob.synthesize({ text: '异步Blob顺序' });
     assert.equal(resp.ok, true);
     assert.deepEqual(Array.from(resp.audioBytes), [42, 43]);
@@ -580,12 +540,7 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
       }
     }
 
-    const client = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: ControlledWS,
-      chromeApi: null,
-      maxConcurrent: 2,
-      retryDelaysMs: []
-    });
+    const client = createClient(ControlledWS, { maxConcurrent: 2 });
 
     // Single-flight: 3 identical concurrent requests share 1 WS
     const p1 = client.synthesize({ text: '并发去重', voice: 'zh-CN-XiaoxiaoNeural' });
@@ -661,43 +616,25 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
           queueMicrotask(() => {
             if (idx === 0) {
               this.onmessage({
-                data:
-                  'Path:audio.metadata\r\n\r\n' +
-                  JSON.stringify({
-                    Metadata: [
-                      { Type: 'WordBoundary', Data: { Offset: 1000000, Duration: 2000000, text: { Text: '第一句' } } }
-                    ]
-                  })
+                data: buildEdgeWordBoundaryFrame([{ offsetMs: 100, durationMs: 200, text: '第一句' }])
               });
               this.onmessage({ data: buildBinaryAudioFrame(new Uint8Array([1, 2])) });
             } else if (idx === 1) {
-              // No WordBoundary for segment 2, 6000 bytes => 1000ms at 48kbps (6 bytes/ms)
               this.onmessage({ data: buildBinaryAudioFrame(new Uint8Array(6000).fill(3)) });
             } else {
               this.onmessage({
-                data:
-                  'Path:audio.metadata\r\n\r\n' +
-                  JSON.stringify({
-                    Metadata: [
-                      { Type: 'WordBoundary', Data: { Offset: 1500000, Duration: 2500000, text: { Text: '第三句' } } }
-                    ]
-                  })
+                data: buildEdgeWordBoundaryFrame([{ offsetMs: 150, durationMs: 250, text: '第三句' }])
               });
               this.onmessage({ data: buildBinaryAudioFrame(new Uint8Array([4, 5])) });
             }
-            this.onmessage({ data: 'Path:turn.end\r\n\r\n' });
+            this.onmessage({ data: buildEdgeTurnEndFrame() });
           });
         }
       }
       close() {}
     }
 
-    const client = edgeDirect.createDirectEdgeClient({
-      WebSocketImpl: MultiChunkBoundaryWS,
-      chromeApi: null,
-      maxSsmlBytes: 24,
-      retryDelaysMs: []
-    });
+    const client = createClient(MultiChunkBoundaryWS, { maxSsmlBytes: 24 });
 
     const rawText = '   第一句内容。第二句内容。第三句内容。';
     const events = [];
@@ -1250,5 +1187,193 @@ describe('createDirectEdgeClient: resilience, clock skew, structured errors, sin
     const resTimeout = await clientTimeout.probeConnection({ timeoutMs: 25 });
     assert.equal(resTimeout.ok, false);
     assert.equal(resTimeout.code, 'TIMEOUT');
+  });
+
+  it('P2-4: synthesize synchronously evicts aborted inFlight flight and preserves replacement flight on stale finally', async () => {
+    const sockets = [];
+    class ControlledWS {
+      constructor() {
+        this.readyState = 0;
+        sockets.push(this);
+        queueMicrotask(() => {
+          if (this.readyState === 0) {
+            this.readyState = 1;
+            if (this.onopen) this.onopen();
+          }
+        });
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+      emitSuccess(bytes) {
+        this.onmessage({ data: buildBinaryAudioFrame(new Uint8Array(bytes)) });
+        this.onmessage({ data: 'Path:turn.end\r\n\r\n' });
+      }
+    }
+
+    const client = edgeDirect.createDirectEdgeClient({
+      WebSocketImpl: ControlledWS,
+      chromeApi: null,
+      retryDelaysMs: []
+    });
+
+    const ac1 = new AbortController();
+    const p1 = client.synthesize({ text: '并发去重竞态', signal: ac1.signal });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(sockets.length, 1);
+
+    // Abort sole waiter and synchronously start a new request for the same cacheKey
+    ac1.abort();
+    const p2 = client.synthesize({ text: '并发去重竞态' });
+
+    await assert.rejects(p1, (err) => err.code === 'ABORTED');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(sockets.length, 2, 'new request after synchronous abort must start a fresh flight instead of joining aborted flight');
+
+    // After flight1.finally() has settled, flight2 must still remain in inFlight for deduplication
+    const p3 = client.synthesize({ text: '并发去重竞态' });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(sockets.length, 2, 'stale flight1 finally must not delete flight2 from inFlight');
+
+    sockets[1].emitSuccess([42, 43]);
+    const [r2, r3] = await Promise.all([p2, p3]);
+    assert.deepEqual(Array.from(r2.audioBytes), [42, 43]);
+    assert.deepEqual(Array.from(r3.audioBytes), [42, 43]);
+  });
+
+  it('P2-8: probeConnection supports AbortSignal, clock-sync abort passthrough, dispose(), and cleans up handlers/errorTimer', async () => {
+    // 1. Pre-aborted signal returns ABORTED without constructing WebSocket
+    let ctorCalls = 0;
+    class CountingHangWS {
+      constructor() {
+        ctorCalls += 1;
+        this.readyState = 0;
+        this.closed = false;
+        CountingHangWS.last = this;
+      }
+      close() {
+        this.closed = true;
+        this.readyState = 3;
+      }
+    }
+    const client = edgeDirect.createDirectEdgeClient({
+      WebSocketImpl: CountingHangWS,
+      chromeApi: null,
+      syncClockFn: async () => Date.now()
+    });
+    const preAc = new AbortController();
+    preAc.abort();
+    const preRes = await client.probeConnection({ timeoutMs: 300, signal: preAc.signal });
+    assert.equal(preRes.ok, false);
+    assert.equal(preRes.code, 'ABORTED');
+    assert.equal(ctorCalls, 0, 'pre-aborted probeConnection must not open a WebSocket');
+
+    // 2. External signal aborts in-flight probe, closes WS, and clears handlers
+    const ac = new AbortController();
+    const probeP = client.probeConnection({ timeoutMs: 300, signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 5));
+    const ws1 = CountingHangWS.last;
+    assert.equal(ctorCalls, 1);
+    ac.abort();
+    const abortedRes = await probeP;
+    assert.equal(abortedRes.ok, false);
+    assert.equal(abortedRes.code, 'ABORTED');
+    assert.equal(ws1.closed, true);
+    assert.equal(ws1.onopen, null);
+    assert.equal(ws1.onerror, null);
+    assert.equal(ws1.onclose, null);
+
+    // 3. dispose() aborts in-flight probe even without external signal
+    const probeDisposeP = client.probeConnection({ timeoutMs: 300 });
+    await new Promise((r) => setTimeout(r, 5));
+    const ws2 = CountingHangWS.last;
+    client.dispose();
+    const disposedRes = await probeDisposeP;
+    assert.equal(disposedRes.ok, false);
+    assert.equal(disposedRes.code, 'ABORTED');
+    assert.equal(ws2.closed, true);
+
+    // 4. Signal is forwarded to calibrateClockSkew and prevents second attempt
+    let clockSignalAborted = false;
+    let probeAttempts = 0;
+    class FailFirstWS {
+      constructor() {
+        probeAttempts += 1;
+        this.readyState = 0;
+        queueMicrotask(() => {
+          if (this.onerror) this.onerror();
+          if (this.onclose) this.onclose({ code: 1006 });
+        });
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    const clockAc = new AbortController();
+    const clientClock = edgeDirect.createDirectEdgeClient({
+      WebSocketImpl: FailFirstWS,
+      chromeApi: null,
+      syncClockFn: (sig) => new Promise((resolve) => {
+        sig.addEventListener('abort', () => {
+          clockSignalAborted = true;
+          resolve(NaN);
+        }, { once: true });
+        setTimeout(() => clockAc.abort(), 5);
+      })
+    });
+    const clockAbortRes = await clientClock.probeConnection({ timeoutMs: 300, signal: clockAc.signal });
+    assert.equal(clockSignalAborted, true, 'probeConnection must forward abort signal to calibrateClockSkew');
+    assert.equal(clockAbortRes.ok, false);
+    assert.equal(clockAbortRes.code, 'ABORTED');
+    assert.equal(probeAttempts, 1, 'aborted clock sync must not trigger second probe attempt');
+  });
+
+  it('P2-15: malformed audio.metadata JSON is caught locally, logged via console.debug, and does not reject or trigger offline circuit breaker', async () => {
+    let attempts = 0;
+    class MalformedMetadataWS {
+      constructor() {
+        attempts += 1;
+        queueMicrotask(() => this.onopen && this.onopen());
+      }
+      send(frame) {
+        if (typeof frame === 'string' && frame.includes('Path:ssml')) {
+          queueMicrotask(() => {
+            // 1. Malformed JSON metadata frame
+            this.onmessage({ data: 'Path:audio.metadata\r\nContent-Type:application/json\r\n\r\n{"Metadata":[{broken' });
+            // 2. Subsequent valid metadata frame + audio + turn.end
+            this.onmessage({
+              data: buildEdgeWordBoundaryFrame([{ offsetMs: 10, durationMs: 25, text: '正常' }])
+            });
+            emitAudioAndDone(this, [11, 22, 33]);
+          });
+        }
+      }
+      close() {}
+    }
+
+    const debugLogs = [];
+    const origDebug = console.debug;
+    console.debug = (...args) => debugLogs.push(args);
+    try {
+      const client = edgeDirect.createDirectEdgeClient({
+        WebSocketImpl: MalformedMetadataWS,
+        chromeApi: null,
+        fetchFn: null,
+        retryDelaysMs: [10]
+      });
+      const res = await client.synthesize({ text: '正常音频' });
+      assert.equal(res.ok, true);
+      assert.deepEqual(Array.from(res.audioBytes), [11, 22, 33]);
+      assert.equal(res.boundaries.length, 1);
+      assert.equal(res.boundaries[0].text, '正常');
+      assert.equal(attempts, 1, 'must not retry or trigger offline fallback on malformed metadata JSON');
+      assert.ok(
+        debugLogs.some((args) => String(args[0]).includes('[ChromeReader EdgeDirect] Invalid audio.metadata JSON:')),
+        'must log console.debug for malformed audio.metadata JSON'
+      );
+    } finally {
+      console.debug = origDebug;
+    }
   });
 });

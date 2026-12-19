@@ -13,7 +13,7 @@
  */
 
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -21,18 +21,32 @@ const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const VALID_THEMES = new Set(['amber', 'sky', 'mint', 'lavender', 'rose']);
+const RUNTIME_FILES_PATH = path.join(__dirname, 'runtime-files.json');
+const RUNTIME_FILES_CONFIG = JSON.parse(fs.readFileSync(RUNTIME_FILES_PATH, 'utf8'));
 const EXTENSION_RUNTIME_ENTRIES = [
-  'manifest.json',
-  'rules.json',
-  'background.js',
-  'edge-direct.js',
-  'shared',
-  'content',
-  'popup',
-  'pdf-viewer',
-  'vendor',
-  'icons'
+  ...(Array.isArray(RUNTIME_FILES_CONFIG.entries)
+    ? RUNTIME_FILES_CONFIG.entries
+    : ['manifest.json', 'pdf-viewer', 'vendor'])
 ];
+const EXTENSION_RUNTIME_EXCLUDES = Array.isArray(RUNTIME_FILES_CONFIG.exclude)
+  ? RUNTIME_FILES_CONFIG.exclude
+  : [];
+
+function isExcludedPath(relPath) {
+  const normalized = relPath.split(path.sep).join('/');
+  const base = path.basename(normalized);
+  for (const pattern of EXTENSION_RUNTIME_EXCLUDES) {
+    if (pattern === normalized || pattern === base) return true;
+    if (pattern.startsWith('*') && pattern.endsWith('*')) {
+      const needle = pattern.slice(1, -1);
+      if (needle && normalized.includes(needle)) return true;
+    } else if (pattern.startsWith('*')) {
+      const suffix = pattern.slice(1);
+      if (suffix && (normalized.endsWith(suffix) || base.endsWith(suffix))) return true;
+    }
+  }
+  return false;
+}
 
 function findChromeExecutable() {
   if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) {
@@ -66,13 +80,27 @@ function findChromeExecutable() {
 function createExtensionStagingDir() {
   const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-e2e-ext-'));
   try {
+    if (process.env.E2E_FROM_ZIP === '1') {
+      const zipPath = path.join(REPO_ROOT, 'dist', 'chrome-reader.zip');
+      if (!fs.existsSync(zipPath)) {
+        throw new Error(`Missing packed extension zip: ${zipPath} (run "npm run pack" first)`);
+      }
+      execFileSync('unzip', ['-qq', zipPath, '-d', stagingDir], { stdio: 'inherit' });
+      return stagingDir;
+    }
     for (const entry of EXTENSION_RUNTIME_ENTRIES) {
       const src = path.join(REPO_ROOT, entry);
       if (!fs.existsSync(src)) {
         throw new Error(`Missing required extension runtime asset: ${entry}`);
       }
       const dest = path.join(stagingDir, entry);
-      fs.cpSync(src, dest, { recursive: true });
+      fs.cpSync(src, dest, {
+        recursive: true,
+        filter: (srcPath) => {
+          const rel = path.relative(REPO_ROOT, srcPath);
+          return !isExcludedPath(rel);
+        }
+      });
     }
     return stagingDir;
   } catch (err) {
@@ -85,7 +113,38 @@ function createExtensionStagingDir() {
   }
 }
 
+function buildMinimalSamplePdf() {
+  const streamContent = 'BT /F1 18 Tf 72 720 Td (Chrome Reader E2E Sample PDF) Tj ET\n';
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `5 0 obj\n<< /Length ${Buffer.byteLength(streamContent, 'utf8')} >>\nstream\n${streamContent}endstream\nendobj\n`
+  ];
+
+  const chunks = ['%PDF-1.4\n'];
+  const offsets = [0];
+  let byteOffset = Buffer.byteLength(chunks[0], 'utf8');
+
+  for (const obj of objects) {
+    offsets.push(byteOffset);
+    chunks.push(obj);
+    byteOffset += Buffer.byteLength(obj, 'utf8');
+  }
+
+  const xrefOffset = byteOffset;
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i += 1) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  chunks.push(xref, trailer);
+  return Buffer.from(chunks.join(''), 'utf8');
+}
+
 function startFixtureServer() {
+  const samplePdfBuffer = buildMinimalSamplePdf();
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -117,9 +176,54 @@ function startFixtureServer() {
 
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
-      if (req.url === '/fixture.css') {
+      const reqPath = (req.url || '/').split('?')[0];
+      if (reqPath === '/fixture.css') {
         res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
         res.end(css);
+        return;
+      }
+      if (reqPath === '/sample.pdf') {
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Length': String(samplePdfBuffer.byteLength),
+          'Access-Control-Allow-Origin': '*'
+        });
+        res.end(samplePdfBuffer);
+        return;
+      }
+      if (reqPath === '/mock-llm') {
+        const corsHeaders = {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Headers': '*',
+          'Access-Control-Allow-Methods': 'POST, GET, OPTIONS'
+        };
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, corsHeaders);
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          ...corsHeaders,
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive'
+        });
+        const chunk1 = JSON.stringify({
+          id: 'mock-sse-1',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: '这是一段' }, finish_reason: null }]
+        });
+        const chunk2 = JSON.stringify({
+          id: 'mock-sse-1',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { content: '流式摘要测试。' }, finish_reason: 'stop' }]
+        });
+        res.write(`data: ${chunk1}\n\n`);
+        setTimeout(() => {
+          res.write(`data: ${chunk2}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }, 20);
         return;
       }
       // Strict CSP: disallow inline <style>, disallow external connect-src & blob: media-src
@@ -272,6 +376,124 @@ async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function testPdfViewerLoad(cdp, extId, baseUrl) {
+  const samplePdfUrl = `${baseUrl}sample.pdf`;
+  const viewerUrl = `chrome-extension://${extId}/pdf-viewer/viewer.html?src=${encodeURIComponent(samplePdfUrl)}`;
+  const { targetId: pdfTargetId } = await cdp.send('Target.createTarget', { url: viewerUrl });
+  const { sessionId: pdfSessionId } = await cdp.send('Target.attachToTarget', {
+    targetId: pdfTargetId,
+    flatten: true
+  });
+  await cdp.send('Page.enable', {}, pdfSessionId);
+  await cdp.send('Runtime.enable', {}, pdfSessionId);
+
+  let pdfCheck = null;
+  for (let i = 0; i < 60; i += 1) {
+    pdfCheck = await cdp.evalInPage(
+      pdfSessionId,
+      `(() => {
+        const pageCountEl = document.getElementById('page-count');
+        const statusBanner = document.getElementById('status-banner');
+        const statusDesc = document.getElementById('status-desc');
+        const canvas = document.querySelector('#pdf-pages canvas');
+        return {
+          ready: document.readyState,
+          href: location.href,
+          pageCount: pageCountEl ? pageCountEl.textContent.trim() : '',
+          statusHidden: Boolean(statusBanner && statusBanner.hidden),
+          statusDesc: statusDesc ? statusDesc.textContent.trim() : '',
+          hasCanvas: Boolean(canvas),
+          canvasWidth: canvas ? canvas.width : 0,
+          canvasHeight: canvas ? canvas.height : 0
+        };
+      })()`
+    );
+    if (
+      pdfCheck &&
+      pdfCheck.ready === 'complete' &&
+      pdfCheck.pageCount === '1' &&
+      pdfCheck.hasCanvas &&
+      pdfCheck.canvasWidth > 0 &&
+      pdfCheck.canvasHeight > 0
+    ) {
+      break;
+    }
+    await sleep(150);
+  }
+
+  const pdfExceptions = cdp.exceptions.filter((e) => e.sessionId === pdfSessionId);
+  assert.ok(pdfCheck, 'Expected PDF viewer page evaluation result');
+  assert.equal(
+    pdfCheck.pageCount,
+    '1',
+    `Expected PDF viewer to parse 1-page /sample.pdf (got pageCount=${JSON.stringify(pdfCheck.pageCount)}, status=${JSON.stringify(pdfCheck.statusDesc)})`
+  );
+  assert.equal(pdfCheck.hasCanvas, true, 'Expected rendered <canvas> in #pdf-pages');
+  assert.ok(
+    pdfCheck.canvasWidth > 0 && pdfCheck.canvasHeight > 0,
+    `Expected non-zero PDF canvas dimensions, got ${pdfCheck.canvasWidth}x${pdfCheck.canvasHeight}`
+  );
+  assert.equal(
+    pdfExceptions.length,
+    0,
+    `Expected zero uncaught exceptions in PDF viewer, got: ${JSON.stringify(pdfExceptions)}`
+  );
+  console.log('✔ [10/11] PDF viewer loaded /sample.pdf, rendered 1-page canvas, with zero uncaught exceptions');
+}
+
+async function testMockLlmSseEndpoint(cdp, sessionId, baseUrl) {
+  const mockLlmUrl = `${baseUrl}mock-llm`;
+  const sseCheck = await cdp.evalInPage(
+    sessionId,
+    `(async () => {
+      const resp = await fetch(${JSON.stringify(mockLlmUrl)}, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'mock', stream: true, messages: [{ role: 'user', content: 'ping' }] })
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let raw = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        raw += decoder.decode(value, { stream: true });
+      }
+      raw += decoder.decode();
+      let content = '';
+      let sawDone = false;
+      for (const line of raw.split(/\\r?\\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const payload = trimmed.slice(5).trim();
+        if (payload === '[DONE]') {
+          sawDone = true;
+          continue;
+        }
+        const parsed = JSON.parse(payload);
+        const delta = parsed && parsed.choices && parsed.choices[0] && parsed.choices[0].delta;
+        if (delta && delta.content) content += delta.content;
+      }
+      return {
+        status: resp.status,
+        contentType,
+        content,
+        sawDone
+      };
+    })()`
+  );
+
+  assert.equal(sseCheck.status, 200, `Expected /mock-llm HTTP 200, got ${sseCheck.status}`);
+  assert.ok(
+    sseCheck.contentType.includes('text/event-stream'),
+    `Expected text/event-stream content-type, got ${JSON.stringify(sseCheck.contentType)}`
+  );
+  assert.equal(sseCheck.content, '这是一段流式摘要测试。', 'Expected streamed SSE delta content to concatenate cleanly');
+  assert.equal(sseCheck.sawDone, true, 'Expected SSE stream to terminate with [DONE]');
+  console.log('✔ [11/11] Local /mock-llm SSE streaming endpoint verified end-to-end');
+}
+
 async function run() {
   if (typeof WebSocket !== 'function') {
     console.error(
@@ -347,7 +569,7 @@ async function run() {
     const swExtIdMatch = swTarget.url.match(/^chrome-extension:\/\/([a-p]{32})\//);
     const extId = loadedExtId || (swExtIdMatch ? swExtIdMatch[1] : null);
     assert.ok(extId, 'Expected to resolve extension ID from loaded extension / service worker');
-    console.log('✔ [1/9] MV3 extension & background.js service worker loaded from isolated staging dir');
+    console.log('✔ [1/11] MV3 extension & background.js service worker loaded from isolated staging dir');
 
     // Open a fresh tab AFTER extension SW is active so content_scripts inject reliably
     const { targetId } = await cdp.send('Target.createTarget', { url });
@@ -397,7 +619,7 @@ async function run() {
     assert.equal(proseCheck.hasHost, true, 'Expected #chrome-reader-host to mount on prose selection');
     assert.equal(proseCheck.visible, true, 'Expected selection floating button group to be visible');
     assert.ok(proseCheck.rect && proseCheck.rect.width > 0, 'Expected visible selection button box');
-    console.log('✔ [2/9] Prose selection mounts Shadow DOM floating button under strict CSP');
+    console.log('✔ [2/11] Prose selection mounts Shadow DOM floating button under strict CSP');
 
     // 3. Scroll hides selection floating button
     const afterScroll = await cdp.evalInPage(
@@ -412,7 +634,7 @@ async function run() {
       })()`
     );
     assert.equal(afterScroll, false, 'Expected selection button to hide on scroll');
-    console.log('✔ [3/9] Selection floating button hides immediately on scroll');
+    console.log('✔ [3/11] Selection floating button hides immediately on scroll');
 
     // 4. Selecting inside <code> and contenteditable must NOT show floating button
     const excludedCheck = await cdp.evalInPage(
@@ -440,7 +662,7 @@ async function run() {
     );
     assert.equal(excludedCheck.codeVisible, false, 'Must not show selection button inside <code>');
     assert.equal(excludedCheck.editableVisible, false, 'Must not show selection button inside contenteditable');
-    console.log('✔ [4/9] Selection inside <code> and contenteditable suppressed cleanly');
+    console.log('✔ [4/11] Selection inside <code> and contenteditable suppressed cleanly');
 
     // 5. Strict CSP highlight check: no dynamic <style> injected AND data-cr-theme attribute set
     const cspHighlightCheck = await cdp.evalInPage(
@@ -457,7 +679,7 @@ async function run() {
       VALID_THEMES.has(cspHighlightCheck.crThemeAttr),
       `Expected documentElement data-cr-theme to be a valid theme, got: ${JSON.stringify(cspHighlightCheck.crThemeAttr)}`
     );
-    console.log(`✔ [5/9] Zero dynamic <style> injection & static highlight theme data-cr-theme="${cspHighlightCheck.crThemeAttr}" verified`);
+    console.log(`✔ [5/11] Zero dynamic <style> injection & static highlight theme data-cr-theme="${cspHighlightCheck.crThemeAttr}" verified`);
 
     // 6. Scroll #bottom-prose near bottom of viewport -> selection button flips upward inside viewport
     const bottomFlipCheck = await cdp.evalInPage(
@@ -504,7 +726,7 @@ async function run() {
       bottomFlipCheck.btnRect.top >= 0 && bottomFlipCheck.btnRect.bottom <= bottomFlipCheck.innerHeight,
       `Expected flipped selection button within viewport (top=${bottomFlipCheck.btnRect.top}, bottom=${bottomFlipCheck.btnRect.bottom}, vh=${bottomFlipCheck.innerHeight})`
     );
-    console.log('✔ [6/9] Selection near bottom viewport flips floating button upward inside bounds');
+    console.log('✔ [6/11] Selection near bottom viewport flips floating button upward inside bounds');
 
     // 7. Click "朗读" button -> floating player (.cr-player.visible) mounts in viewport; Escape closes it
     const playerEscCheck = await cdp.evalInPage(
@@ -566,7 +788,7 @@ async function run() {
       `Expected floating player inside viewport, got rect=${JSON.stringify(playerEscCheck.playerRect)}`
     );
     assert.equal(playerEscCheck.playerVisibleAfter, false, 'Expected .cr-player to close after pressing Escape');
-    console.log('✔ [7/9] Clicking "朗读" mounts floating player in viewport and Escape closes it');
+    console.log('✔ [7/11] Clicking "朗读" mounts floating player in viewport and Escape closes it');
 
     // 8. Select #dark-prose inside #dark-box (#0f172a) and click "朗读" -> data-cr-dark="1"
     const darkModeCheck = await cdp.evalInPage(
@@ -605,7 +827,7 @@ async function run() {
     );
     assert.equal(darkModeCheck.clicked, true, 'Expected to find and click "朗读" on #dark-prose');
     assert.equal(darkModeCheck.crDarkAttr, '1', 'Expected data-cr-dark="1" when reading dark background #dark-box');
-    console.log('✔ [8/9] Dark background (#dark-box) reading activates data-cr-dark="1"');
+    console.log('✔ [8/11] Dark background (#dark-box) reading activates data-cr-dark="1"');
 
     // 9. Open extension popup page and verify DOM renders cleanly with zero uncaught exceptions
     const popupUrl = `chrome-extension://${extId}/popup/popup.html`;
@@ -651,7 +873,13 @@ async function run() {
       0,
       `Expected zero uncaught exceptions in Popup, got: ${JSON.stringify(popupExceptions)}`
     );
-    console.log('✔ [9/9] Extension popup.html rendered cleanly with key controls and zero uncaught exceptions');
+    console.log('✔ [9/11] Extension popup.html rendered cleanly with key controls and zero uncaught exceptions');
+
+    // 10. Open extension PDF viewer with /sample.pdf and verify 1-page render
+    await testPdfViewerLoad(cdp, extId, url);
+
+    // 11. Verify /mock-llm SSE streaming endpoint from extension context
+    await testMockLlmSseEndpoint(cdp, popupSessionId, url);
 
     const pageExceptions = cdp.exceptions.filter((e) => e.sessionId === sessionId);
     assert.equal(
@@ -660,7 +888,7 @@ async function run() {
       `Expected zero uncaught exceptions in main test page, got: ${JSON.stringify(pageExceptions)}`
     );
 
-    console.log('\nPASS: All 9 real-Chromium E2E assertions succeeded!');
+    console.log('\nPASS: All 11 real-Chromium E2E assertions succeeded!');
   } finally {
     if (cdp) cdp.close();
     if (chromeProc) {

@@ -2,24 +2,54 @@ import https from 'node:https';
 import WsLib from 'ws';
 import { ChromeReaderEdgeProtocol } from './shared-bridge';
 
+function rawDataToBuffer(data: WsLib.RawData): Buffer {
+  if (Array.isArray(data)) return Buffer.concat(data);
+  if (Buffer.isBuffer(data)) return data;
+  return Buffer.from(data as any);
+}
+
 function bufferToArrayBuffer(data: WsLib.RawData): ArrayBuffer {
-  if (data instanceof ArrayBuffer) {
-    return data;
-  }
-  const buf = Array.isArray(data)
-    ? Buffer.concat(data)
-    : Buffer.isBuffer(data)
-      ? data
-      : Buffer.from(data as any);
+  if (data instanceof ArrayBuffer) return data;
+  const buf = rawDataToBuffer(data);
   const copy = new Uint8Array(buf.byteLength);
   copy.set(buf);
   return copy.buffer;
 }
 
-/**
- * Browser-WebSocket-compatible wrapper around Node's `ws` library that injects
- * the Edge ReadAloud headers directly at handshake time (replacing Chrome's DNR rules).
- */
+export interface NodeEdgeWebSocketOptions {
+  agent?: https.Agent | any;
+  handshakeTimeout?: number;
+}
+
+export interface SyncEdgeClockOptions {
+  signal?: AbortSignal;
+  agent?: https.Agent | any;
+}
+
+function getConfiguredProxyUrl(): string {
+  return (
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    ''
+  ).trim();
+}
+
+function attachProxyHintIfNeeded(err: Error, hasCustomAgent: boolean, hasOpened: boolean): Error {
+  if (hasCustomAgent || hasOpened) return err;
+  const proxyUrl = getConfiguredProxyUrl();
+  if (!proxyUrl) return err;
+  const hint = `（检测到代理环境变量 ${proxyUrl}，Node WebSocket 默认不会自动使用系统代理；可传入自定义 agent 或切换系统离线语音）`;
+  const wrapped = new Error(`${err.message || 'WebSocket handshake failed'} ${hint}`) as Error & {
+    code?: string;
+    cause?: unknown;
+  };
+  if ((err as any).code !== undefined) wrapped.code = (err as any).code;
+  wrapped.cause = err;
+  return wrapped;
+}
+
 export class NodeEdgeWebSocket {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
@@ -33,59 +63,80 @@ export class NodeEdgeWebSocket {
   public onclose: ((ev: { code: number; reason: string }) => void) | null = null;
 
   private readonly socket: WsLib;
+  private readonly hasCustomAgent: boolean;
+  private hasOpened = false;
   private closeFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, options: NodeEdgeWebSocketOptions = {}) {
     const muid =
       typeof ChromeReaderEdgeProtocol.randomHexUpper === 'function'
         ? ChromeReaderEdgeProtocol.randomHexUpper(16)
-        : Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16))
-            .join('')
-            .toUpperCase();
+        : Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('').toUpperCase();
 
-    const headers: Record<string, string> = {
-      'User-Agent': ChromeReaderEdgeProtocol.EDGE_USER_AGENT,
-      Origin: ChromeReaderEdgeProtocol.EDGE_ORIGIN,
-      Cookie: `muid=${muid};`,
-      Pragma: 'no-cache',
-      'Cache-Control': 'no-cache'
+    const wsOptions: WsLib.ClientOptions = {
+      headers: {
+        'User-Agent': ChromeReaderEdgeProtocol.EDGE_USER_AGENT,
+        Origin: ChromeReaderEdgeProtocol.EDGE_ORIGIN,
+        Cookie: `muid=${muid};`,
+        Pragma: 'no-cache',
+        'Cache-Control': 'no-cache'
+      },
+      handshakeTimeout: options.handshakeTimeout ?? 8000
     };
+    this.hasCustomAgent = Boolean(options.agent);
+    if (options.agent) wsOptions.agent = options.agent;
 
-    this.socket = new WsLib(url, { headers, handshakeTimeout: 8000 });
+    this.socket = new WsLib(url, wsOptions);
 
     this.socket.on('open', () => {
-      this.onopen && this.onopen({ type: 'open' });
+      this.hasOpened = true;
+      this.onopen?.({ type: 'open' });
     });
 
     this.socket.on('message', (data: WsLib.RawData, isBinary: boolean) => {
       if (!this.onmessage) return;
-      if (isBinary) {
-        this.onmessage({ data: bufferToArrayBuffer(data) });
-      } else {
-        const text =
-          typeof data === 'string'
+      this.onmessage({
+        data: isBinary
+          ? bufferToArrayBuffer(data)
+          : typeof data === 'string'
             ? data
-            : Buffer.isBuffer(data)
-              ? data.toString('utf8')
-              : Array.isArray(data)
-                ? Buffer.concat(data).toString('utf8')
-                : Buffer.from(data as ArrayBuffer).toString('utf8');
-        this.onmessage({ data: text });
-      }
+            : rawDataToBuffer(data).toString('utf8')
+      });
     });
 
     this.socket.on('error', (err: Error) => {
-      this.onerror && this.onerror({ type: 'error', error: err, message: err.message });
+      this.clearCloseFallbackTimer();
+      const finalErr = attachProxyHintIfNeeded(err, this.hasCustomAgent, this.hasOpened);
+      this.onerror?.({ type: 'error', error: finalErr, message: finalErr.message });
     });
 
     this.socket.on('close', (code: number, reasonBuf: Buffer) => {
-      if (this.closeFallbackTimer) {
-        clearTimeout(this.closeFallbackTimer);
-        this.closeFallbackTimer = null;
-      }
-      const reason = reasonBuf ? reasonBuf.toString('utf8') : '';
-      this.onclose && this.onclose({ code: code || 0, reason });
+      this.clearCloseFallbackTimer();
+      this.onclose?.({ code: code || 0, reason: reasonBuf ? reasonBuf.toString('utf8') : '' });
     });
+  }
+
+  private clearCloseFallbackTimer(): void {
+    if (this.closeFallbackTimer) {
+      clearTimeout(this.closeFallbackTimer);
+      this.closeFallbackTimer = null;
+    }
+  }
+
+  private armCloseFallbackTimer(): void {
+    if (this.closeFallbackTimer) return;
+    this.closeFallbackTimer = setTimeout(() => {
+      this.closeFallbackTimer = null;
+      this.terminateSafely();
+    }, 1500);
+  }
+
+  private terminateSafely(): void {
+    try {
+      if (this.socket.readyState !== WsLib.CLOSED) this.socket.terminate();
+    } catch {
+      // Ignore
+    }
   }
 
   get readyState(): number {
@@ -99,39 +150,38 @@ export class NodeEdgeWebSocket {
   close(code?: number, reason?: string): void {
     try {
       if (this.socket.readyState === WsLib.CONNECTING) {
+        this.clearCloseFallbackTimer();
         this.socket.terminate();
       } else if (this.socket.readyState === WsLib.OPEN) {
         this.socket.close(code, reason);
-        if (this.closeFallbackTimer) {
-          clearTimeout(this.closeFallbackTimer);
-        }
-        this.closeFallbackTimer = setTimeout(() => {
-          this.closeFallbackTimer = null;
-          try {
-            if (this.socket.readyState !== WsLib.CLOSED) {
-              this.socket.terminate();
-            }
-          } catch {
-            // Ignore
-          }
-        }, 1500);
+        this.armCloseFallbackTimer();
+      } else if (this.socket.readyState === WsLib.CLOSING) {
+        this.armCloseFallbackTimer();
       }
     } catch {
-      try {
-        this.socket.terminate();
-      } catch {
-        // Ignore
-      }
+      this.clearCloseFallbackTimer();
+      this.terminateSafely();
     }
   }
 }
 
-/**
- * CORS-free Edge server clock calibration via Node https HEAD request.
- */
-export function syncEdgeClockViaHttps(signal?: AbortSignal): Promise<number | null> {
+export function syncEdgeClockViaHttps(
+  signalOrOptions?: AbortSignal | SyncEdgeClockOptions
+): Promise<number | null> {
+  const isAbortSignal =
+    signalOrOptions &&
+    typeof signalOrOptions === 'object' &&
+    'aborted' in signalOrOptions &&
+    typeof (signalOrOptions as AbortSignal).addEventListener === 'function';
+  const signal = isAbortSignal
+    ? (signalOrOptions as AbortSignal)
+    : (signalOrOptions as SyncEdgeClockOptions | undefined)?.signal;
+  const agent = isAbortSignal
+    ? undefined
+    : (signalOrOptions as SyncEdgeClockOptions | undefined)?.agent;
+
   return new Promise((resolve) => {
-    if (signal && signal.aborted) {
+    if (signal?.aborted) {
       resolve(null);
       return;
     }
@@ -144,32 +194,29 @@ export function syncEdgeClockViaHttps(signal?: AbortSignal): Promise<number | nu
         clearTimeout(totalTimer);
         totalTimer = null;
       }
-      if (signal) signal.removeEventListener('abort', onAbort);
+      if (signal) signal.removeEventListener('abort', abortAndFinish);
       resolve(val);
     };
 
+    const reqOptions: https.RequestOptions = {
+      method: 'HEAD',
+      timeout: 3000,
+      headers: { 'User-Agent': ChromeReaderEdgeProtocol.EDGE_USER_AGENT }
+    };
+    if (agent) reqOptions.agent = agent;
+
     const req = https.request(
       ChromeReaderEdgeProtocol.EDGE_CLOCK_URL || 'https://speech.platform.bing.com/',
-      {
-        method: 'HEAD',
-        timeout: 3000,
-        headers: {
-          'User-Agent': ChromeReaderEdgeProtocol.EDGE_USER_AGENT
-        }
-      },
+      reqOptions,
       (res) => {
         const dateHeader = res.headers.date;
         res.resume();
-        if (!dateHeader) {
-          finish(null);
-          return;
-        }
-        const parsed = Date.parse(dateHeader);
+        const parsed = dateHeader ? Date.parse(dateHeader) : NaN;
         finish(Number.isFinite(parsed) ? parsed : null);
       }
     );
 
-    const onAbort = () => {
+    const abortAndFinish = () => {
       try {
         req.destroy();
       } catch {
@@ -178,20 +225,9 @@ export function syncEdgeClockViaHttps(signal?: AbortSignal): Promise<number | nu
       finish(null);
     };
 
-    totalTimer = setTimeout(() => {
-      try {
-        req.destroy();
-      } catch {
-        // Ignore
-      }
-      finish(null);
-    }, 3500);
-
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    req.on('timeout', () => {
-      req.destroy();
-      finish(null);
-    });
+    totalTimer = setTimeout(abortAndFinish, 3500);
+    if (signal) signal.addEventListener('abort', abortAndFinish, { once: true });
+    req.on('timeout', abortAndFinish);
     req.on('error', (err) => {
       console.debug('[ObsidianReader] Edge clock sync error:', err?.message);
       finish(null);

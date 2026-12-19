@@ -9,3 +9,4 @@ node_modules/
 _metadata/
 .env
 dist/
+obsidian/.test-dist/

@@ -2,62 +2,64 @@
   const DEFAULT_MAX_SCAN_CHARS = 4096;
   const DEFAULT_MAX_LEXICAL_UNITS = 128;
 
+  const EMPTY_METRICS = Object.freeze({
+    nonWsCount: 0,
+    hanCount: 0,
+    kanaCount: 0,
+    hangulCount: 0,
+    thaiCount: 0,
+    latinLetterCount: 0,
+    foreignLetterCount: 0,
+    foreignWordCount: 0,
+    numberTokenCount: 0,
+    unitLength: 0,
+    isJapaneseOrKorean: false,
+    isForeign: false,
+    langHint: 'en-US',
+    hasMixedHan: false,
+    hasAtOrScheme: false
+  });
+
+  const BLOCK_CONTEXT_TAGS = new Set([
+    'P', 'LI', 'DIV', 'BLOCKQUOTE', 'TD', 'TH', 'DD', 'DT',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'ARTICLE', 'SECTION'
+  ]);
+
   function isIgnoredOrWhitespaceCp(cp) {
     return (
-      cp <= 0x20 ||
-      cp === 0x7f ||
-      cp === 0x00a0 ||
-      cp === 0x00ad ||
-      cp === 0x3000 ||
-      (cp >= 0x2000 && cp <= 0x200f) ||
-      (cp >= 0x2028 && cp <= 0x202f) ||
-      cp === 0xfeff
+      cp <= 0x20 || cp === 0x7f || cp === 0x00a0 || cp === 0x00ad || cp === 0x3000 ||
+      (cp >= 0x2000 && cp <= 0x200f) || (cp >= 0x2028 && cp <= 0x202f) || cp === 0xfeff
     );
   }
 
   function isHanCp(cp) {
     return (
-      (cp >= 0x4e00 && cp <= 0x9fff) ||
-      (cp >= 0x3400 && cp <= 0x4dbf) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0x20000 && cp <= 0x2fa1f)
+      (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf) ||
+      (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0x20000 && cp <= 0x2fa1f)
     );
   }
 
   function isKanaLetterCp(cp) {
-    return (
-      (cp >= 0x3041 && cp <= 0x3096) ||
-      (cp >= 0x30a1 && cp <= 0x30fa) ||
-      (cp >= 0xff66 && cp <= 0xff9d)
-    );
+    return (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30a1 && cp <= 0x30fa) || (cp >= 0xff66 && cp <= 0xff9d);
   }
 
   function isHangulCp(cp) {
-    return (
-      (cp >= 0xac00 && cp <= 0xd7af) ||
-      (cp >= 0x1100 && cp <= 0x11ff) ||
-      (cp >= 0x3130 && cp <= 0x318f)
-    );
+    return (cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0x1100 && cp <= 0x11ff) || (cp >= 0x3130 && cp <= 0x318f);
   }
 
   function isLatinLetterCp(cp) {
     return (
-      (cp >= 0x41 && cp <= 0x5a) ||
-      (cp >= 0x61 && cp <= 0x7a) ||
-      (cp >= 0x00c0 && cp <= 0x024f) ||
-      (cp >= 0x1e00 && cp <= 0x1eff)
+      (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) ||
+      (cp >= 0x00c0 && cp <= 0x024f) || (cp >= 0x1e00 && cp <= 0x1eff)
     );
   }
 
   function isForeignLetterCp(cp) {
     return (
       isLatinLetterCp(cp) ||
-      (cp >= 0x0370 && cp <= 0x03ff) ||
-      (cp >= 0x0400 && cp <= 0x04ff) ||
-      (cp >= 0x0590 && cp <= 0x05ff) ||
-      (cp >= 0x0600 && cp <= 0x06ff) ||
-      (cp >= 0x0900 && cp <= 0x097f) ||
-      (cp >= 0x0e00 && cp <= 0x0e7f)
+      (cp >= 0x0370 && cp <= 0x03ff) || (cp >= 0x0400 && cp <= 0x04ff) ||
+      (cp >= 0x0590 && cp <= 0x05ff) || (cp >= 0x0600 && cp <= 0x06ff) ||
+      (cp >= 0x0900 && cp <= 0x097f) || (cp >= 0x0e00 && cp <= 0x0e7f)
     );
   }
 
@@ -66,25 +68,7 @@
     { maxScanChars = DEFAULT_MAX_SCAN_CHARS, maxLexicalUnits = DEFAULT_MAX_LEXICAL_UNITS } = {}
   ) {
     const raw = typeof text === 'string' ? text : String(text || '');
-    if (!raw) {
-      return {
-        nonWsCount: 0,
-        hanCount: 0,
-        kanaCount: 0,
-        hangulCount: 0,
-        thaiCount: 0,
-        latinLetterCount: 0,
-        foreignLetterCount: 0,
-        foreignWordCount: 0,
-        numberTokenCount: 0,
-        unitLength: 0,
-        isJapaneseOrKorean: false,
-        isForeign: false,
-        langHint: 'en-US',
-        hasMixedHan: false,
-        hasAtOrScheme: false
-      };
-    }
+    if (!raw) return { ...EMPTY_METRICS };
 
     let nonWsCount = 0;
     let hanCount = 0;
@@ -102,23 +86,21 @@
     let prevWasNumSep = false;
     let hasAtOrScheme = false;
 
+    const resetTokens = () => {
+      inForeignWord = prevWasWordJoiner = inNumber = prevWasNumSep = false;
+    };
+
     const effectiveScanLimit =
-      typeof maxScanChars === 'number' && maxScanChars > 0
-        ? Math.min(raw.length, maxScanChars)
-        : raw.length;
+      typeof maxScanChars === 'number' && maxScanChars > 0 ? Math.min(raw.length, maxScanChars) : raw.length;
     const effectiveUnitLimit =
       typeof maxLexicalUnits === 'number' && maxLexicalUnits > 0 ? maxLexicalUnits : Infinity;
 
     for (let i = 0; i < effectiveScanLimit && lexicalCount < effectiveUnitLimit; ) {
       const cp = raw.codePointAt(i);
-      const step = cp > 0xffff ? 2 : 1;
-      i += step;
+      i += cp > 0xffff ? 2 : 1;
 
       if (isIgnoredOrWhitespaceCp(cp)) {
-        inForeignWord = false;
-        prevWasWordJoiner = false;
-        inNumber = false;
-        prevWasNumSep = false;
+        resetTokens();
         continue;
       }
 
@@ -128,39 +110,24 @@
       if (isHanCp(cp)) {
         hanCount += 1;
         lexicalCount += 1;
-        inForeignWord = false;
-        prevWasWordJoiner = false;
-        inNumber = false;
-        prevWasNumSep = false;
+        resetTokens();
       } else if (isKanaLetterCp(cp)) {
         kanaCount += 1;
         lexicalCount += 1;
-        inForeignWord = false;
-        prevWasWordJoiner = false;
-        inNumber = false;
-        prevWasNumSep = false;
+        resetTokens();
       } else if (isHangulCp(cp)) {
         hangulCount += 1;
         lexicalCount += 1;
-        inForeignWord = false;
-        prevWasWordJoiner = false;
-        inNumber = false;
-        prevWasNumSep = false;
+        resetTokens();
       } else if (cp >= 0x0e00 && cp <= 0x0e7f) {
         thaiCount += 1;
         lexicalCount += 1;
         foreignLetterCount += 1;
-        inForeignWord = false;
-        prevWasWordJoiner = false;
-        inNumber = false;
-        prevWasNumSep = false;
+        resetTokens();
       } else if (isForeignLetterCp(cp)) {
-        inNumber = false;
-        prevWasNumSep = false;
+        inNumber = prevWasNumSep = false;
         foreignLetterCount += 1;
-        if (isLatinLetterCp(cp)) {
-          latinLetterCount += 1;
-        }
+        if (isLatinLetterCp(cp)) latinLetterCount += 1;
         if (!inForeignWord) {
           foreignWordCount += 1;
           lexicalCount += 1;
@@ -168,68 +135,33 @@
         }
         prevWasWordJoiner = false;
       } else if (cp >= 0x30 && cp <= 0x39) {
-        inForeignWord = false;
-        prevWasWordJoiner = false;
+        inForeignWord = prevWasWordJoiner = false;
         if (!inNumber) {
           numberTokenCount += 1;
           lexicalCount += 1;
           inNumber = true;
         }
         prevWasNumSep = false;
-      } else if (
-        inForeignWord &&
-        !prevWasWordJoiner &&
-        (cp === 0x27 || cp === 0x2019 || cp === 0x2d)
-      ) {
-        // Keep single apostrophe/hyphen (don't, state-of-the-art) within one word,
-        // while double hyphen (performance--which) breaks the word boundary.
+      } else if (inForeignWord && !prevWasWordJoiner && (cp === 0x27 || cp === 0x2019 || cp === 0x2d)) {
         prevWasWordJoiner = true;
       } else if (inNumber && !prevWasNumSep && (cp === 0x2e || cp === 0x2c)) {
-        // Keep decimal/thousands separator (120.5, 1,000) within one number token.
         prevWasNumSep = true;
       } else {
-        inForeignWord = false;
-        prevWasWordJoiner = false;
-        inNumber = false;
-        prevWasNumSep = false;
+        resetTokens();
       }
     }
 
-    if (nonWsCount === 0) {
-      return {
-        nonWsCount: 0,
-        hanCount: 0,
-        kanaCount: 0,
-        hangulCount: 0,
-        thaiCount: 0,
-        latinLetterCount: 0,
-        foreignLetterCount: 0,
-        foreignWordCount: 0,
-        numberTokenCount: 0,
-        unitLength: 0,
-        isJapaneseOrKorean: false,
-        isForeign: false,
-        langHint: 'en-US',
-        hasMixedHan: false,
-        hasAtOrScheme: false
-      };
-    }
+    if (nonWsCount === 0) return { ...EMPTY_METRICS };
 
     const jkCount = kanaCount + hangulCount;
     const isJapaneseOrKorean =
       (jkCount >= 1 && nonWsCount <= 10) ||
       (jkCount >= 2 && (hanCount === 0 || jkCount / (jkCount + hanCount) >= 0.15));
     const isForeign =
-      isJapaneseOrKorean ||
-      thaiCount >= 2 ||
-      (foreignLetterCount >= 2 && foreignWordCount > hanCount);
-
-    let langHint = 'en-US';
-    if (isJapaneseOrKorean) {
-      langHint = kanaCount >= hangulCount ? 'ja-JP' : 'ko-KR';
-    } else if (!isForeign && hanCount > 0) {
-      langHint = 'zh-CN';
-    }
+      isJapaneseOrKorean || thaiCount >= 2 || (foreignLetterCount >= 2 && foreignWordCount > hanCount);
+    const langHint = isJapaneseOrKorean
+      ? kanaCount >= hangulCount ? 'ja-JP' : 'ko-KR'
+      : !isForeign && hanCount > 0 ? 'zh-CN' : 'en-US';
 
     return {
       nonWsCount,
@@ -250,87 +182,51 @@
     };
   }
 
-  function countTextUnits(text, opts) {
-    return analyzeTextMetrics(text, opts).unitLength;
-  }
+  const countTextUnits = (text, opts) => analyzeTextMetrics(text, opts).unitLength;
+  const isForeignText = (text, opts) => analyzeTextMetrics(text, opts).isForeign;
+  const detectLanguageHint = (text, opts) => analyzeTextMetrics(text, opts).langHint;
 
-  function isForeignText(text, opts) {
-    return analyzeTextMetrics(text, opts).isForeign;
-  }
-
-  function detectLanguageHint(text, opts) {
-    return analyzeTextMetrics(text, opts).langHint;
+  function resolveTranslateTargetLang(text, opts) {
+    const m = analyzeTextMetrics(text, { maxScanChars: 4096, maxLexicalUnits: 1024, ...opts });
+    return !m.isForeign && m.hanCount > 0 ? 'en' : 'zh';
   }
 
   function getSelectionActionVisibility(text) {
     const raw = typeof text === 'string' ? text : String(text || '');
     const m = analyzeTextMetrics(raw);
     if (m.nonWsCount === 0) {
-      return {
-        isForeign: false,
-        unitLength: 0,
-        showRead: false,
-        showDictionary: false,
-        showTranslate: false,
-        showSummary: false
-      };
+      return { isForeign: false, unitLength: 0, showRead: false, showDictionary: false, showTranslate: false, showSummary: false };
     }
-
     const isUrlOrEmail =
       m.hasAtOrScheme || (m.nonWsCount <= 80 && /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)/i.test(raw));
     const showDictionary = Boolean(
-      m.isForeign &&
-        !m.hasMixedHan &&
-        !m.isJapaneseOrKorean &&
-        m.thaiCount === 0 &&
-        m.latinLetterCount >= 2 &&
-        !isUrlOrEmail &&
-        m.nonWsCount <= 64 &&
-        m.unitLength > 0 &&
-        m.unitLength <= 5
+      m.isForeign && !m.hasMixedHan && !m.isJapaneseOrKorean && m.thaiCount === 0 &&
+      m.latinLetterCount >= 2 && !isUrlOrEmail && m.nonWsCount <= 64 &&
+      m.unitLength > 0 && m.unitLength <= 5
     );
-    const showRead = !showDictionary;
-    const showTranslate = Boolean(m.isForeign && !showDictionary);
-    const showSummary = m.unitLength > 20;
-
     return {
       isForeign: m.isForeign,
       unitLength: m.unitLength,
-      showRead,
+      showRead: !showDictionary,
       showDictionary,
-      showTranslate,
-      showSummary
+      showTranslate: Boolean(m.unitLength > 5 && !showDictionary),
+      showSummary: m.unitLength > 20
     };
   }
 
-  function isEnglishDictionaryCandidate(text) {
-    return getSelectionActionVisibility(text).showDictionary;
-  }
-
-  const BLOCK_CONTEXT_TAGS = new Set([
-    'P',
-    'LI',
-    'DIV',
-    'BLOCKQUOTE',
-    'TD',
-    'TH',
-    'DD',
-    'DT',
-    'H1',
-    'H2',
-    'H3',
-    'H4',
-    'H5',
-    'H6',
-    'ARTICLE',
-    'SECTION'
-  ]);
+  const isEnglishDictionaryCandidate = (text) => getSelectionActionVisibility(text).showDictionary;
 
   function normalizeContextText(text) {
     return String(text || '')
       .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+  }
+
+  function isSentenceStop(text, idx) {
+    const ch = text[idx];
+    if (ch === '。' || ch === '！' || ch === '？') return true;
+    return (ch === '.' || ch === '!' || ch === '?') && (idx + 1 >= text.length || /\s/.test(text[idx + 1]));
   }
 
   function extractCenteredSentence(rawText, selStart, selEnd, selectedWord, maxLen = 280) {
@@ -341,12 +237,7 @@
 
     let sentStart = 0;
     for (let i = clampedStart - 1; i >= 0; i--) {
-      const ch = text[i];
-      if (ch === '\n' || ch === '。' || ch === '！' || ch === '？') {
-        sentStart = i + 1;
-        break;
-      }
-      if ((ch === '.' || ch === '!' || ch === '?') && (i + 1 >= text.length || /\s/.test(text[i + 1]))) {
+      if (text[i] === '\n' || isSentenceStop(text, i)) {
         sentStart = i + 1;
         break;
       }
@@ -354,51 +245,30 @@
 
     let sentEnd = text.length;
     for (let i = clampedEnd; i < text.length; i++) {
-      const ch = text[i];
-      if (ch === '\n') {
-        sentEnd = i;
-        break;
-      }
-      if (ch === '。' || ch === '！' || ch === '？') {
-        sentEnd = i + 1;
-        break;
-      }
-      if ((ch === '.' || ch === '!' || ch === '?') && (i + 1 >= text.length || /\s/.test(text[i + 1]))) {
-        sentEnd = i + 1;
-        break;
-      }
+      if (text[i] === '\n') { sentEnd = i; break; }
+      if (isSentenceStop(text, i)) { sentEnd = i + 1; break; }
     }
 
     let slice = text.slice(sentStart, sentEnd);
-    const wordRelStart = clampedStart - sentStart;
-    const wordRelEnd = clampedEnd - sentStart;
-
     if (slice.length > maxLen) {
-      const wordCenter = Math.floor((wordRelStart + wordRelEnd) / 2);
+      const wordCenter = Math.floor((clampedStart + clampedEnd - 2 * sentStart) / 2);
       let winStart = Math.max(0, wordCenter - Math.floor(maxLen / 2));
-      let winEnd = winStart + maxLen;
-      if (winEnd > slice.length) {
-        winEnd = slice.length;
-        winStart = Math.max(0, winEnd - maxLen);
-      }
+      const winEnd = Math.min(slice.length, winStart + maxLen);
+      winStart = Math.max(0, winEnd - maxLen);
       slice = slice.slice(winStart, winEnd);
     }
 
     const clean = normalizeContextText(slice);
     const lowerWord = normalizeContextText(selectedWord).toLowerCase();
-    if (!clean || clean.toLowerCase() === lowerWord) return '';
-    return clean;
+    return !clean || clean.toLowerCase() === lowerWord ? '' : clean;
   }
 
   function extractDomRangeContextSentence(range, selectedWord, maxLen = 280) {
     const word = normalizeContextText(selectedWord);
     if (!range || !word) return '';
     try {
-      let node = range.commonAncestorContainer || null;
-      if (node && node.nodeType === 3) {
-        node = node.parentElement || node.parentNode;
-      }
-      let cur = node;
+      let cur = range.commonAncestorContainer || null;
+      if (cur && cur.nodeType === 3) cur = cur.parentElement || cur.parentNode;
       let containerText = '';
       for (let depth = 0; cur && depth < 6; depth++) {
         const tag = cur.tagName ? String(cur.tagName).toUpperCase() : '';
@@ -411,8 +281,7 @@
       }
       if (!containerText) return '';
       const idx = containerText.toLowerCase().indexOf(word.toLowerCase());
-      if (idx < 0) return '';
-      return extractCenteredSentence(containerText, idx, idx + word.length, word, maxLen);
+      return idx < 0 ? '' : extractCenteredSentence(containerText, idx, idx + word.length, word, maxLen);
     } catch {
       return '';
     }
@@ -421,12 +290,15 @@
   const exportsObj = {
     DEFAULT_MAX_SCAN_CHARS,
     DEFAULT_MAX_LEXICAL_UNITS,
+    EMPTY_METRICS,
     analyzeTextMetrics,
     countTextUnits,
     isForeignText,
     detectLanguageHint,
+    resolveTranslateTargetLang,
     getSelectionActionVisibility,
     isEnglishDictionaryCandidate,
+    normalizeContextText,
     extractCenteredSentence,
     extractDomRangeContextSentence
   };

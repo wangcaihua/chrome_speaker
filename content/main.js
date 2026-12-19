@@ -23,76 +23,75 @@
     const cancelTimeout = deps.clearTimeout || clearTimeout;
 
     const { DEFAULT_SETTINGS, EDGE_DEFAULT_VOICES, MSG } = defaults;
-    const textMetrics =
-      deps.textMetrics || win.ChromeReaderTextMetrics || defaults;
+    const llmClient =
+      deps.llmClient ||
+      (win && win.ChromeReaderLlmClient) ||
+      globalScope.ChromeReaderLlmClient ||
+      (typeof require === 'function' ? require('../shared/llm-client.js') : null);
+    const cleanSummaryForTtsFn =
+      (llmClient && llmClient.cleanSummaryForTts) ||
+      defaults.cleanSummaryForTts ||
+      ((raw) => String(raw || '').trim());
+    const textMetrics = deps.textMetrics || win.ChromeReaderTextMetrics || defaults;
     const getSelectionActionVisibility =
-      typeof textMetrics.getSelectionActionVisibility === 'function'
-        ? textMetrics.getSelectionActionVisibility
-        : () => ({
-            isForeign: false,
-            unitLength: 0,
-            showRead: false,
-            showDictionary: false,
-            showTranslate: false,
-            showSummary: false
-          });
-    const detectLanguageHint =
-      typeof textMetrics.detectLanguageHint === 'function'
-        ? textMetrics.detectLanguageHint
-        : (text) => {
-            const cjkCount = (String(text || '').match(/[\u4e00-\u9fff]/g) || []).length;
-            return cjkCount >= Math.max(2, String(text || '').length * 0.15) ? 'zh-CN' : 'en-US';
-          };
-    const parsePartialDictionaryJson =
-      typeof defaults.parsePartialDictionaryJson === 'function'
-        ? defaults.parsePartialDictionaryJson
-        : () => null;
-    const DEFAULT_DICTIONARY_ENGLISH_VOICE =
-      defaults.DEFAULT_DICTIONARY_ENGLISH_VOICE || 'en-US-JennyNeural';
+      textMetrics.getSelectionActionVisibility ||
+      (() => ({ isForeign: false, unitLength: 0, showRead: false, showDictionary: false, showTranslate: false, showSummary: false }));
+    const detectLanguageHint = textMetrics.detectLanguageHint || (() => 'en-US');
+    const countTextUnits = textMetrics.countTextUnits || ((t) => String(t || '').trim().length);
+    const resolveTranslateTargetLang =
+      textMetrics.resolveTranslateTargetLang || ((t) => (detectLanguageHint(t) === 'zh-CN' ? 'en' : 'zh'));
+    const parsePartialDictionaryJson = defaults.parsePartialDictionaryJson || (() => null);
+    const DEFAULT_DICTIONARY_ENGLISH_VOICE = defaults.DEFAULT_DICTIONARY_ENGLISH_VOICE || 'en-US-JennyNeural';
     const resolveDictionaryVoice =
-      typeof defaults.resolveDictionaryVoice === 'function'
-        ? defaults.resolveDictionaryVoice
-        : (voiceName) => {
-            const cur = typeof voiceName === 'string' ? voiceName.trim() : '';
-            return /^en-/i.test(cur) ? cur : DEFAULT_DICTIONARY_ENGLISH_VOICE;
-          };
+      defaults.resolveDictionaryVoice ||
+      ((v) => (/^en-/i.test(String(v || '').trim()) ? String(v).trim() : DEFAULT_DICTIONARY_ENGLISH_VOICE));
     const resolveDictionaryRate =
-      typeof defaults.resolveDictionaryRate === 'function'
-        ? defaults.resolveDictionaryRate
-        : (key, rate) =>
-            key === 'word'
-              ? 1.0
-              : Math.min(1.15, Math.max(0.85, Number(rate) || 1.0));
-    const extractDomRangeContextSentence =
-      typeof textMetrics.extractDomRangeContextSentence === 'function'
-        ? textMetrics.extractDomRangeContextSentence
-        : () => '';
-    const normalizeSelectedText =
-      typeof defaults.normalizeSelectedText === 'function'
-        ? defaults.normalizeSelectedText
-        : (text) =>
-            String(text || '')
-              .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u2028-\u202F\uFEFF\u00AD]+/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim();
+      defaults.resolveDictionaryRate ||
+      ((k, r) => (k === 'word' ? 1.0 : Math.min(1.15, Math.max(0.85, Number(r) || 1.0))));
+    const extractDomRangeContextSentence = textMetrics.extractDomRangeContextSentence || (() => '');
+    const normalizeSelectedText = defaults.normalizeSelectedText || ((t) => String(t || '').trim());
+    const getEdgeBackoffDelay = defaults.getEdgeBackoffDelay || ((_n, base) => base);
+    const resolveWordBoundaryLength =
+      defaults.resolveWordBoundaryLength ||
+      ((text, idx, len) =>
+        len > 0 ? len : ((text.slice(idx).match(/^([\u4e00-\u9fff]{1,2}|[A-Za-z0-9'-]+|\S)/) || [' '])[0].length));
+    const normalizeEngine = defaults.normalizeEngine || ((e) => (e === 'system' ? 'system' : 'edge-direct'));
+    const isEdgeEngine = defaults.isEdgeEngine || ((e) => normalizeEngine(e) === 'edge-direct');
+    const sanitizeForTts = defaults.sanitizeTextForTts || ((t) => String(t || '').replace(/[_\uFF3F]/g, ' '));
     const {
       extractFromSelection,
       extractFromElements,
       extractFromPlainText,
       extractAfterPosition,
-      extractFullPageText,
-      relocateSentenceSegments,
-      buildDomRanges
+      extractFullPageText
     } = extractor;
+    const createRangeBuilder =
+      extractor.createLiveRangeBuilder ||
+      (win && win.ChromeReaderExtractor && win.ChromeReaderExtractor.createLiveRangeBuilder) ||
+      (typeof require === 'function' ? require('./extractor.js').createLiveRangeBuilder : null);
 
-    function isRichDocSite() {
-      return RICH_DOC_HOST_RE.test((win.location && win.location.hostname) || '');
-    }
+    const safeCall = (fn) => {
+      try {
+        return fn();
+      } catch {
+        return undefined;
+      }
+    };
+    const debugLog = (...args) => {
+      if (typeof console !== 'undefined' && typeof console.debug === 'function') console.debug(...args);
+    };
+    const getRangeEndRect = (range) => {
+      if (!range) return null;
+      const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : [];
+      return rects && rects.length > 0
+        ? rects[rects.length - 1]
+        : typeof range.getBoundingClientRect === 'function'
+          ? range.getBoundingClientRect()
+          : null;
+    };
 
-    /**
-     * Returns true only for real, visible form inputs (<input> / <textarea>).
-     * Does NOT treat contentEditable documents (Feishu Docs, Notion) or hidden IME proxy textareas as form inputs.
-     */
+    const isRichDocSite = () => RICH_DOC_HOST_RE.test((win.location && win.location.hostname) || '');
+
     function isVisibleFormInput(el) {
       if (!el || el.nodeType !== 1) return false;
       const tag = (el.tagName || '').toUpperCase();
@@ -100,78 +99,42 @@
       try {
         const rect = el.getBoundingClientRect();
         const style = win.getComputedStyle(el);
-        if (
+        return !(
           rect.width <= 12 ||
           rect.height <= 12 ||
           style.opacity === '0' ||
           style.visibility === 'hidden' ||
           style.pointerEvents === 'none'
-        ) {
-          return false; // Hidden IME/clipboard proxy textarea (e.g. Feishu Docs / CodeMirror)
-        }
+        );
       } catch {
         return false;
       }
-      return true;
     }
 
     function isExcludedSelectionTarget(node) {
       if (!node || isRichDocSite()) return false;
-      let cur = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
-      while (cur && cur.nodeType === 1) {
+      for (let cur = node.nodeType === 1 ? node : node.parentElement || node.parentNode; cur && cur.nodeType === 1; cur = cur.parentElement || cur.parentNode) {
         const tag = (cur.tagName || '').toUpperCase();
-        if (tag === 'PRE' || tag === 'CODE') return true;
-        if (cur.isContentEditable === true) return true;
-        if (typeof cur.contentEditable === 'string') {
-          const ce = cur.contentEditable.toLowerCase();
-          if (ce === 'true' || ce === 'plaintext-only') return true;
-        }
+        if (tag === 'PRE' || tag === 'CODE' || cur.isContentEditable === true) return true;
+        if (typeof cur.contentEditable === 'string' && /^(?:true|plaintext-only)$/i.test(cur.contentEditable)) return true;
         if (typeof cur.getAttribute === 'function') {
           const ceAttr = cur.getAttribute('contenteditable');
-          if (ceAttr !== null && ceAttr !== undefined) {
-            const ce = String(ceAttr).toLowerCase();
-            if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
-          }
+          if (ceAttr != null && /^(?:|true|plaintext-only)$/i.test(String(ceAttr))) return true;
         }
-        if (
-          cur.classList &&
-          typeof cur.classList.contains === 'function' &&
-          (cur.classList.contains('monaco-editor') || cur.classList.contains('CodeMirror'))
-        ) {
-          return true;
-        }
-        if (
-          typeof cur.className === 'string' &&
-          /\b(?:monaco-editor|CodeMirror)\b/.test(cur.className)
-        ) {
-          return true;
-        }
-        cur = cur.parentElement || cur.parentNode;
+        if (cur.classList?.contains?.('monaco-editor') || cur.classList?.contains?.('CodeMirror')) return true;
+        if (typeof cur.className === 'string' && /\b(?:monaco-editor|CodeMirror)\b/.test(cur.className)) return true;
       }
       return false;
     }
 
-    function getElementText(el) {
-      if (!el) return '';
-      return el.textContent != null ? el.textContent : el.innerText || '';
-    }
+    const getElementText = (el) => (!el ? '' : el.textContent != null ? el.textContent : el.innerText || '');
 
-    /**
-     * Detect custom selected blocks in rich editors (e.g. Feishu Docs, Notion) when native Selection is collapsed.
-     */
     function findCustomSelectedElements() {
-      const selectors = [
-        '.block-selected',
-        '.is-selected[data-block-id]',
-        '.is-selected[data-record-id]',
-        '[data-selected="true"]',
-        '.docx-block-selected'
-      ].join(',');
+      const selectors = '.block-selected,.is-selected[data-block-id],.is-selected[data-record-id],[data-selected="true"],.docx-block-selected';
       try {
         const found = Array.from(doc.querySelectorAll(selectors)).filter(
           (el) => el && el.isConnected && getElementText(el).trim().length > 0
         );
-        // Filter out nested children if parent is already in list
         return found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
       } catch {
         return [];
@@ -187,9 +150,7 @@
         for (const el of overlayRects) {
           const r = el.getBoundingClientRect();
           if (r && r.width > 4 && r.height > 4 && r.bottom > 0 && r.top < win.innerHeight) {
-            if (!best || r.bottom > best.bottom || (r.bottom === best.bottom && r.right > best.right)) {
-              best = r;
-            }
+            if (!best || r.bottom > best.bottom || (r.bottom === best.bottom && r.right > best.right)) best = r;
           }
         }
         return best;
@@ -198,36 +159,23 @@
       }
     }
 
-    /**
-     * Find visual selection overlay rects (e.g. Feishu custom selection highlight layers) for positioning the floating button.
-     * Restricted to known rich document editors to avoid unnecessary DOM scans on normal pages.
-     */
     function findCustomSelectionInfo() {
       if (!isRichDocSite()) return null;
-
       const selectedEls = findCustomSelectedElements();
       if (selectedEls.length > 0) {
-        const last = selectedEls[selectedEls.length - 1];
-        const rect = last.getBoundingClientRect();
-        if (rect && (rect.width > 0 || rect.height > 0)) {
-          return { rect, elements: selectedEls };
-        }
+        const rect = selectedEls[selectedEls.length - 1].getBoundingClientRect();
+        if (rect && (rect.width > 0 || rect.height > 0)) return { rect, elements: selectedEls };
       }
       const best = findCustomSelectionOverlayRect();
       return best ? { rect: best, elements: [] } : null;
     }
 
-    function findCustomSelectionRect() {
-      const info = findCustomSelectionInfo();
-      return info ? info.rect : null;
-    }
+    const findCustomSelectionRect = () => findCustomSelectionInfo()?.rect || null;
 
     function isClipboardPermissionError(err) {
       if (!err) return false;
-      const name = String(err.name || '');
       const msg = String(err.message || '');
-      if (/not focused|focus/i.test(msg)) return false;
-      return name === 'NotAllowedError' || /permission|denied/i.test(msg);
+      return !/not focused|focus/i.test(msg) && (String(err.name || '') === 'NotAllowedError' || /permission|denied/i.test(msg));
     }
 
     async function tryCopySelectedTextFallback(statusOut = null) {
@@ -238,39 +186,24 @@
           beforeText = (await clipboard.readText()) || '';
         } catch (err) {
           if (isClipboardPermissionError(err)) {
-            if (statusOut && typeof statusOut === 'object') {
-              statusOut.permissionDenied = true;
-            }
+            if (statusOut && typeof statusOut === 'object') statusOut.permissionDenied = true;
             return '';
           }
-          beforeText = '';
         }
       }
 
       let copyHandled = false;
-      let execOk = false;
       const onCopy = (e) => {
         if (e.defaultPrevented) copyHandled = true;
       };
       doc.addEventListener('copy', onCopy, false);
-      try {
-        // Trigger the editor's own copy handler (works inside user gesture like Control+S / click)
-        execOk = doc.execCommand('copy');
-      } catch {
-        execOk = false;
-      } finally {
-        doc.removeEventListener('copy', onCopy, false);
-      }
-
-      if (!copyHandled && !execOk) {
-        return '';
-      }
+      const execOk = Boolean(safeCall(() => doc.execCommand('copy')));
+      doc.removeEventListener('copy', onCopy, false);
+      if (!copyHandled && !execOk) return '';
 
       let afterText = '';
       try {
-        if (clipboard && typeof clipboard.readText === 'function') {
-          afterText = (await clipboard.readText()) || '';
-        }
+        if (clipboard && typeof clipboard.readText === 'function') afterText = (await clipboard.readText()) || '';
       } catch (err) {
         if (isClipboardPermissionError(err) && statusOut && typeof statusOut === 'object') {
           statusOut.permissionDenied = true;
@@ -278,20 +211,10 @@
         return '';
       }
 
-      // Privacy guard: if clipboard did not change from previous content (or is empty), never read old clipboard
-      if (!afterText || !afterText.trim() || (beforeText && afterText === beforeText)) {
-        return '';
-      }
-
-      // Best-effort restore of user's original clipboard content
+      if (!afterText || !afterText.trim() || (beforeText && afterText === beforeText)) return '';
       if (beforeText && clipboard && typeof clipboard.writeText === 'function') {
-        try {
-          Promise.resolve(clipboard.writeText(beforeText)).catch(() => {});
-        } catch {
-          // Ignore clipboard write errors
-        }
+        safeCall(() => Promise.resolve(clipboard.writeText(beforeText)).catch(() => {}));
       }
-
       return afterText;
     }
 
@@ -311,6 +234,14 @@
     let currentSummaryTitle = '';
     let customPageTextExtractor = null;
 
+    function getCanonicalPageKey() {
+      const loc = win && win.location;
+      if (!loc) return '';
+      return `${loc.origin || ''}${loc.pathname || ''}${loc.search || ''}`;
+    }
+
+    let lastKnownPageKey = getCanonicalPageKey();
+
     function registerPageTextExtractor(fn) {
       if (typeof fn !== 'function') return () => {};
       customPageTextExtractor = fn;
@@ -323,17 +254,73 @@
 
     function saveSummarySnapshot() {
       if (state.mode === 'summary' && Array.isArray(state.sentences) && state.sentences.length > 0) {
+        const pageKey = getCanonicalPageKey();
+        lastKnownPageKey = pageKey;
         lastSummarySnapshot = {
           title: currentSummaryTitle || 'AI 重点摘要',
           sentences: state.sentences.map((s) => ({ ...s })),
           currentIndex: Math.max(0, Math.min(state.currentIndex, state.sentences.length - 1)),
-          finished: Boolean(state.finished)
+          finished: Boolean(state.finished),
+          ttsLang: state.ttsLang || null,
+          pageKey
         };
       }
     }
 
+    function getValidSummarySnapshot() {
+      if (
+        !lastSummarySnapshot ||
+        !Array.isArray(lastSummarySnapshot.sentences) ||
+        lastSummarySnapshot.sentences.length === 0
+      ) {
+        return null;
+      }
+      const curKey = getCanonicalPageKey();
+      if (lastSummarySnapshot.pageKey && curKey && lastSummarySnapshot.pageKey !== curKey) {
+        lastSummarySnapshot = null;
+        return null;
+      }
+      return lastSummarySnapshot;
+    }
+
+    const disconnectPortSafely = (port) => port && safeCall(() => port.disconnect());
+
+    function createSummaryState(sentences, { status = 'playing', finished = false, currentIndex = 0, ttsLang = null } = {}) {
+      return {
+        status,
+        mode: 'summary',
+        finished,
+        sentences,
+        segments: [],
+        skippedStats: null,
+        initialSelectionCount: sentences.length,
+        noMoreFollowing: true,
+        currentIndex,
+        utteranceId: null,
+        ttsLang
+      };
+    }
+
+    function ensureVoicesLoaded() {
+      refreshUIVoices();
+      if (!voicesLoaded) {
+        voicesLoaded = true;
+        loadVoices();
+      }
+    }
+
+    function syncPlaybackUI(isPlaying = state.status === 'playing') {
+      ui.updatePlaybackState({
+        isPlaying,
+        currentIndex: state.currentIndex,
+        total: state.sentences.length,
+        skippedStats: state.skippedStats
+      });
+    }
+
     function restoreLastSummary() {
-      if (!lastSummarySnapshot || !lastSummarySnapshot.sentences || lastSummarySnapshot.sentences.length === 0) {
+      const snap = getValidSummarySnapshot();
+      if (!snap) {
         ui.showToast('当前页暂无可恢复的摘要或译文', 2500);
         return false;
       }
@@ -343,26 +330,16 @@
       safeSendMessage({ type: MSG.STOP_SPEAK });
       highlighter.clear();
       ui.hideSelectionButton();
-      refreshUIVoices();
-      if (!voicesLoaded) {
-        voicesLoaded = true;
-        loadVoices();
-      }
-      const snap = lastSummarySnapshot;
+      ensureVoicesLoaded();
       const wasFinished = Boolean(snap.finished);
       currentSummaryTitle = snap.title;
-      state = {
+      const cloned = snap.sentences.map((s) => ({ ...s }));
+      state = createSummaryState(cloned, {
         status: wasFinished ? 'paused' : 'playing',
-        mode: 'summary',
         finished: wasFinished,
-        sentences: snap.sentences.map((s) => ({ ...s })),
-        segments: [],
-        skippedStats: null,
-        initialSelectionCount: snap.sentences.length,
-        noMoreFollowing: true,
-        currentIndex: Math.max(0, Math.min(snap.currentIndex, snap.sentences.length - 1)),
-        utteranceId: null
-      };
+        currentIndex: Math.max(0, Math.min(snap.currentIndex, cloned.length - 1)),
+        ttsLang: snap.ttsLang || null
+      });
       fallbackNoticeShown = false;
       ui.syncSettings(settings);
       ui.showPlayer();
@@ -374,12 +351,7 @@
         });
       }
       if (wasFinished) {
-        ui.updatePlaybackState({
-          isPlaying: false,
-          currentIndex: state.currentIndex,
-          total: state.sentences.length,
-          skippedStats: state.skippedStats
-        });
+        syncPlaybackUI(false);
       } else {
         speakCurrentSentence({ forceScroll: false });
       }
@@ -392,26 +364,18 @@
       const finish = finishActiveLlmPort;
       finishActiveLlmPort = null;
       if (activeLlmPort) {
-        try {
-          activeLlmPort.disconnect();
-        } catch {
-          // ignore
-        }
+        disconnectPortSafely(activeLlmPort);
         activeLlmPort = null;
       }
-      if (typeof finish === 'function') {
-        finish();
-      }
+      if (typeof finish === 'function') finish();
     }
 
     const edgePlayer = new EdgeAudioPlayer();
-    const liveSegmentsCache = new WeakMap();
-    const relocateFailedAtCache = new WeakMap();
 
     // Playback state
     let state = {
-      status: 'idle', // 'idle' | 'playing' | 'paused'
-      mode: 'read', // 'read' | 'summary'
+      status: 'idle',
+      mode: 'read',
       finished: false,
       sentences: [],
       segments: [],
@@ -421,6 +385,15 @@
       currentIndex: 0,
       utteranceId: null
     };
+
+    const liveRangeBuilder = createRangeBuilder({
+      getSegments: () => state.segments,
+      getSentences: () => state.sentences,
+      extractor,
+      cooldownMs: relocateCooldownMs,
+      now,
+      getNearY: () => (win.innerHeight || 0) / 2
+    });
 
     let utteranceCounter = 0;
     let summaryRequestSeq = 0;
@@ -434,9 +407,7 @@
     let lastTriggerAt = 0;
     let isStarting = false;
 
-    function getDictionaryVoice() {
-      return resolveDictionaryVoice(settings && settings.edgeVoiceName);
-    }
+    const getDictionaryVoice = () => resolveDictionaryVoice(settings && settings.edgeVoiceName);
 
     function clearDictStreamRenderTimer() {
       if (dictStreamRenderTimer) {
@@ -445,25 +416,25 @@
       }
     }
 
+    function clearDictSpeakingUI() {
+      isDictAudioActive = false;
+      dictUtteranceId = null;
+      ui.setDictionarySpeakingKey?.('');
+    }
+
+    const updateDictCard = (payload) => ui.updateDictionaryCard?.(payload);
+
     function closeActiveDictPort() {
       clearDictStreamRenderTimer();
       if (activeDictPort) {
-        try {
-          activeDictPort.disconnect();
-        } catch {
-          // ignore
-        }
+        disconnectPortSafely(activeDictPort);
         activeDictPort = null;
       }
     }
 
     function resetDictionaryAudioState() {
-      isDictAudioActive = false;
-      dictUtteranceId = null;
       dictSpeakSeq += 1;
-      if (typeof ui.setDictionarySpeakingKey === 'function') {
-        ui.setDictionarySpeakingKey('');
-      }
+      clearDictSpeakingUI();
     }
 
     function prefetchDictionaryWord(text) {
@@ -476,25 +447,19 @@
       ) {
         return;
       }
-      try {
+      safeCall(() =>
         edgePlayer.prefetch(cleanText, {
           voice: getDictionaryVoice(),
           rate: 1.0,
           pitch: settings.pitch || 1.0,
           volume: settings.volume !== undefined ? settings.volume : 1.0
-        });
-      } catch {
-        // ignore prefetch failure; user click will still fetch on demand
-      }
+        })
+      );
     }
 
     function speakDictionaryViaSystemTts(cleanText, dictRate, mySeq) {
       if (mySeq !== dictSpeakSeq) return;
-      try {
-        edgePlayer.stop();
-      } catch {
-        // ignore
-      }
+      safeCall(() => edgePlayer.stop());
       const utteranceId = `cr-dict-${now()}-${++utteranceCounter}`;
       dictUtteranceId = utteranceId;
       safeSendMessage(
@@ -511,17 +476,8 @@
         (resp) => {
           if (mySeq !== dictSpeakSeq || dictUtteranceId !== utteranceId) return;
           if (resp && resp.ok === false) {
-            dictUtteranceId = null;
-            isDictAudioActive = false;
-            if (typeof ui.setDictionarySpeakingKey === 'function') {
-              ui.setDictionarySpeakingKey('');
-            }
-            if (typeof console !== 'undefined' && typeof console.debug === 'function') {
-              console.debug(
-                '[ChromeReader] Dictionary system TTS failed:',
-                resp.error || 'unknown'
-              );
-            }
+            clearDictSpeakingUI();
+            debugLog('[ChromeReader] Dictionary system TTS failed:', resp.error || 'unknown');
             ui.showToast('发音失败，请检查网络或切换语音引擎');
           }
         }
@@ -531,35 +487,27 @@
     function speakDictionaryText(text, key = 'word') {
       const cleanText = normalizeSelectedText(text);
       if (!cleanText) return;
-      if (state.status === 'playing') {
-        togglePause();
-      }
+      if (state.status === 'playing') togglePause();
       const mySeq = ++dictSpeakSeq;
       dictUtteranceId = null;
       isDictAudioActive = true;
-      if (typeof ui.setDictionarySpeakingKey === 'function') {
-        ui.setDictionarySpeakingKey(key);
-      }
+      ui.setDictionarySpeakingKey?.(key);
       const dictRate = resolveDictionaryRate(key, settings && settings.rate);
 
-      const useEdge = isEdgeEngine(settings.ttsEngine) && now() >= directEdgeOfflineUntil;
-      if (!useEdge) {
+      if (!(isEdgeEngine(settings.ttsEngine) && now() >= directEdgeOfflineUntil)) {
         speakDictionaryViaSystemTts(cleanText, dictRate, mySeq);
         return;
       }
 
       edgePlayer.unlock(settings.volume);
-      const voice = getDictionaryVoice();
       let fellBackToSystem = false;
       const handleEdgeDictError = (err) => {
         if (mySeq !== dictSpeakSeq || fellBackToSystem) return;
         fellBackToSystem = true;
-        if (typeof console !== 'undefined' && typeof console.debug === 'function') {
-          console.debug(
-            '[ChromeReader] Dictionary Edge TTS failed, falling back to system TTS:',
-            (err && (err.code || err.message)) || 'unknown'
-          );
-        }
+        debugLog(
+          '[ChromeReader] Dictionary Edge TTS failed, falling back to system TTS:',
+          (err && (err.code || err.message)) || 'unknown'
+        );
         speakDictionaryViaSystemTts(cleanText, dictRate, mySeq);
       };
 
@@ -567,18 +515,14 @@
         edgePlayer.speak(
           cleanText,
           {
-            voice,
+            voice: getDictionaryVoice(),
             rate: dictRate,
             pitch: settings.pitch || 1.0,
             volume: settings.volume !== undefined ? settings.volume : 1.0
           },
           {
             onEnd: () => {
-              if (mySeq !== dictSpeakSeq) return;
-              isDictAudioActive = false;
-              if (typeof ui.setDictionarySpeakingKey === 'function') {
-                ui.setDictionarySpeakingKey('');
-              }
+              if (mySeq === dictSpeakSeq) clearDictSpeakingUI();
             },
             onError: handleEdgeDictError
           }
@@ -591,38 +535,23 @@
       closeActiveDictPort();
       if (dictNonStreamInFlight) {
         dictNonStreamInFlight = false;
-        if (MSG.CANCEL_LLM) {
-          safeSendMessage({ type: MSG.CANCEL_LLM, task: 'dictionary' });
-        }
+        if (MSG.CANCEL_LLM) safeSendMessage({ type: MSG.CANCEL_LLM, task: 'dictionary' });
       }
       if (isDictAudioActive) {
         const hadSysDict = Boolean(dictUtteranceId);
         dictSpeakSeq += 1;
-        dictUtteranceId = null;
-        isDictAudioActive = false;
-        try {
-          edgePlayer.stop();
-        } catch {
-          // ignore
-        }
-        if (hadSysDict) {
-          safeSendMessage({ type: MSG.STOP_SPEAK, keepSummaryLlm: true });
-        }
-      }
-      if (typeof ui.setDictionarySpeakingKey === 'function') {
-        ui.setDictionarySpeakingKey('');
+        clearDictSpeakingUI();
+        safeCall(() => edgePlayer.stop());
+        if (hadSysDict) safeSendMessage({ type: MSG.STOP_SPEAK, keepSummaryLlm: true });
+      } else {
+        ui.setDictionarySpeakingKey?.('');
       }
     }
 
-    function extractSelectionContextSentence(sel, selectedWord) {
-      if (!sel || sel.rangeCount === 0 || !selectedWord) return '';
-      try {
-        const range = sel.getRangeAt(sel.rangeCount - 1);
-        return extractDomRangeContextSentence(range, selectedWord, 280);
-      } catch {
-        return '';
-      }
-    }
+    const extractSelectionContextSentence = (sel, selectedWord) =>
+      !sel || sel.rangeCount === 0 || !selectedWord
+        ? ''
+        : safeCall(() => extractDomRangeContextSentence(sel.getRangeAt(sel.rangeCount - 1), selectedWord, 280)) || '';
 
     function startDictionaryLookup({
       word = '',
@@ -638,26 +567,13 @@
         const sel = win.getSelection && win.getSelection();
         if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
           targetWord = normalizeSelectedText(sel.toString());
-          if (!targetContext) {
-            targetContext = extractSelectionContextSentence(sel, targetWord);
-          }
-          if (!targetRect) {
-            const range = sel.getRangeAt(sel.rangeCount - 1);
-            const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : [];
-            targetRect =
-              rects && rects.length > 0
-                ? rects[rects.length - 1]
-                : typeof range.getBoundingClientRect === 'function'
-                  ? range.getBoundingClientRect()
-                  : null;
-          }
+          if (!targetContext) targetContext = extractSelectionContextSentence(sel, targetWord);
+          if (!targetRect) targetRect = getRangeEndRect(sel.getRangeAt(sel.rangeCount - 1));
         }
       }
 
       if (!targetWord) {
-        if (!silentIfEmpty) {
-          ui.showToast('请先选中要查询的英文单词或短语');
-        }
+        if (!silentIfEmpty) ui.showToast('请先选中要查询的英文单词或短语');
         return false;
       }
 
@@ -665,27 +581,11 @@
       closeActiveDictPort();
       dictNonStreamInFlight = false;
       ui.hideSelectionButton();
-      if (typeof ui.showDictionaryCard === 'function') {
-        ui.showDictionaryCard({
-          word: targetWord,
-          anchorRect: targetRect,
-          statusText: '正在查词...'
-        });
-      }
-
-      // Parallel Request 1: Silently prefetch Edge TTS audio for the word (do NOT auto-play until clicked)
+      ui.showDictionaryCard?.({ word: targetWord, anchorRect: targetRect, statusText: '正在查词...' });
       prefetchDictionaryWord(targetWord);
 
-      // Parallel Request 2: Streaming LLM dictionary lookup
-      const canStream =
-        chromeApi && chromeApi.runtime && typeof chromeApi.runtime.connect === 'function';
-      if (canStream) {
-        let port = null;
-        try {
-          port = chromeApi.runtime.connect({ name: 'cr-llm-stream' });
-        } catch {
-          port = null;
-        }
+      if (chromeApi?.runtime && typeof chromeApi.runtime.connect === 'function') {
+        const port = safeCall(() => chromeApi.runtime.connect({ name: 'cr-llm-stream' })) || null;
         if (port) {
           activeDictPort = port;
           let rawAccumulated = '';
@@ -697,17 +597,20 @@
             if (settled || reqSeq !== dictRequestSeq) return;
             lastRenderAt = now();
             const parsed = parsePartialDictionaryJson(rawAccumulated, { isFinal: false });
-            if (parsed && typeof ui.updateDictionaryCard === 'function') {
-              ui.updateDictionaryCard({ data: parsed, isStreaming: true });
-            }
+            if (parsed) updateDictCard({ data: parsed, isStreaming: true });
+          };
+
+          const settleDictPort = () => {
+            settled = true;
+            clearDictStreamRenderTimer();
+            if (activeDictPort === port) activeDictPort = null;
+            disconnectPortSafely(port);
           };
 
           port.onMessage.addListener((msg) => {
             if (!msg || reqSeq !== dictRequestSeq) return;
             if (msg.type === 'thinking') {
-              if (!rawAccumulated && typeof ui.updateDictionaryCard === 'function') {
-                ui.updateDictionaryCard({ data: null, isStreaming: true, statusText: 'AI 思考中...' });
-              }
+              if (!rawAccumulated) updateDictCard({ data: null, isStreaming: true, statusText: 'AI 思考中...' });
               return;
             }
             if (msg.type === 'delta' && msg.delta) {
@@ -725,44 +628,19 @@
               return;
             }
             if (msg.type === 'done') {
-              settled = true;
-              clearDictStreamRenderTimer();
-              if (activeDictPort === port) activeDictPort = null;
-              try {
-                port.disconnect();
-              } catch {
-                // ignore
-              }
+              settleDictPort();
               const finalData =
-                msg.dictionary ||
-                parsePartialDictionaryJson(msg.raw || rawAccumulated, { isFinal: true });
-              if (typeof ui.updateDictionaryCard === 'function') {
-                if (finalData) {
-                  ui.updateDictionaryCard({ data: finalData, isStreaming: false });
-                } else {
-                  ui.updateDictionaryCard({
-                    error: '模型未返回有效的词典结果，请重试',
-                    isStreaming: false
-                  });
-                }
-              }
+                msg.dictionary || parsePartialDictionaryJson(msg.raw || rawAccumulated, { isFinal: true });
+              updateDictCard(
+                finalData
+                  ? { data: finalData, isStreaming: false }
+                  : { error: '模型未返回有效的词典结果，请重试', isStreaming: false }
+              );
               return;
             }
             if (msg.type === 'error') {
-              settled = true;
-              clearDictStreamRenderTimer();
-              if (activeDictPort === port) activeDictPort = null;
-              try {
-                port.disconnect();
-              } catch {
-                // ignore
-              }
-              if (typeof ui.updateDictionaryCard === 'function') {
-                ui.updateDictionaryCard({
-                  error: msg.error || '查词失败，请检查模型配置或网络',
-                  isStreaming: false
-                });
-              }
+              settleDictPort();
+              updateDictCard({ error: msg.error || '查词失败，请检查模型配置或网络', isStreaming: false });
             }
           });
 
@@ -771,24 +649,15 @@
             if (activeDictPort === port) activeDictPort = null;
             if (settled || reqSeq !== dictRequestSeq) return;
             const fallbackData = parsePartialDictionaryJson(rawAccumulated, { isFinal: true });
-            if (typeof ui.updateDictionaryCard === 'function') {
-              if (fallbackData) {
-                ui.updateDictionaryCard({ data: fallbackData, isStreaming: false });
-              } else {
-                ui.updateDictionaryCard({
-                  error: '查词连接已中断，请重试',
-                  isStreaming: false
-                });
-              }
-            }
+            updateDictCard(
+              fallbackData
+                ? { data: fallbackData, isStreaming: false }
+                : { error: '查词连接已中断，请重试', isStreaming: false }
+            );
           });
 
           try {
-            port.postMessage({
-              task: 'dictionary',
-              text: targetWord,
-              context: targetContext
-            });
+            port.postMessage({ task: 'dictionary', text: targetWord, context: targetContext });
             return true;
           } catch {
             closeActiveDictPort();
@@ -799,136 +668,87 @@
       // Non-streaming fallback via sendMessage
       dictNonStreamInFlight = true;
       safeSendMessage(
-        {
-          type: MSG.LOOKUP_DICTIONARY,
-          text: targetWord,
-          context: targetContext
-        },
+        { type: MSG.LOOKUP_DICTIONARY, text: targetWord, context: targetContext },
         (resp) => {
           if (reqSeq !== dictRequestSeq) return;
           dictNonStreamInFlight = false;
-          if (resp && resp.ok && resp.dictionary) {
-            if (typeof ui.updateDictionaryCard === 'function') {
-              ui.updateDictionaryCard({ data: resp.dictionary, isStreaming: false });
-            }
-          } else if (typeof ui.updateDictionaryCard === 'function') {
-            ui.updateDictionaryCard({
-              error: (resp && resp.error) || '查词失败，请检查模型配置或网络',
-              isStreaming: false
-            });
-          }
+          updateDictCard(
+            resp && resp.ok && resp.dictionary
+              ? { data: resp.dictionary, isStreaming: false }
+              : { error: (resp && resp.error) || '查词失败，请检查模型配置或网络', isStreaming: false }
+          );
         }
       );
       return true;
     }
 
+    const withUnlock = (fn) => (...args) => {
+      edgePlayer.unlock(settings.volume);
+      return fn(...args);
+    };
+
     const ui = new ReaderUI({
-      onReadSelection: () => {
-        edgePlayer.unlock(settings.volume);
-        startReadingCurrentSelection({ allowClipboardFallback: true });
-      },
-      onDictionarySelection: () => {
-        edgePlayer.unlock(settings.volume);
-        startDictionaryLookup({ silentIfEmpty: false });
-      },
-      onDictionarySpeakWord: (w) => {
-        speakDictionaryText(w, 'word');
-      },
-      onDictionarySpeakExample: (sentence, key) => {
-        speakDictionaryText(sentence, key);
-      },
-      onDictionaryClose: () => {
-        cancelDictionaryLookup();
-      },
-      onSummarizeSelection: () => {
-        edgePlayer.unlock(settings.volume);
-        startSummaryReading({ scope: 'selection', task: 'summary', allowClipboardFallback: true });
-      },
-      onTranslateSelection: () => {
-        edgePlayer.unlock(settings.volume);
-        startSummaryReading({ scope: 'selection', task: 'translate', allowClipboardFallback: true });
-      },
-      onSummaryReplay: () => {
-        edgePlayer.unlock(settings.volume);
-        replayFromIndex(0);
-      },
-      onSummaryPlayFrom: (idx) => {
-        edgePlayer.unlock(settings.volume);
+      onReadSelection: withUnlock(() => startReadingCurrentSelection({ allowClipboardFallback: true })),
+      onDictionarySelection: withUnlock(() => startDictionaryLookup({ silentIfEmpty: false })),
+      onDictionarySpeakWord: (w) => speakDictionaryText(w, 'word'),
+      onDictionarySpeakExample: (sentence, key) => speakDictionaryText(sentence, key),
+      onDictionaryClose: () => cancelDictionaryLookup(),
+      onSummarizeSelection: withUnlock(() =>
+        startSummaryReading({ scope: 'selection', task: 'summary', allowClipboardFallback: true })
+      ),
+      onTranslateSelection: withUnlock(() =>
+        startSummaryReading({ scope: 'selection', task: 'translate', allowClipboardFallback: true })
+      ),
+      onSummaryReplay: withUnlock(() => replayFromIndex(0)),
+      onSummaryPlayFrom: withUnlock((idx) => {
         if (typeof idx !== 'number' || idx < 0) {
           ui.showToast('请先在摘要正文中点击或选中要开始朗读的位置');
           return;
         }
         replayFromIndex(idx);
-      },
-      onJumpToIndex: (idx) => {
-        edgePlayer.unlock(settings.volume);
-        replayFromIndex(idx);
-      },
-      onTogglePause: () => {
-        edgePlayer.unlock(settings.volume);
-        togglePause();
-      },
-      onPrev: () => {
-        edgePlayer.unlock(settings.volume);
-        jumpSentence(-1);
-      },
-      onNext: () => {
-        edgePlayer.unlock(settings.volume);
-        jumpSentence(1);
-      },
+      }),
+      onJumpToIndex: withUnlock((idx) => replayFromIndex(idx)),
+      onTogglePause: withUnlock(() => togglePause()),
+      onPrev: withUnlock(() => jumpSentence(-1)),
+      onNext: withUnlock(() => jumpSentence(1)),
       onStop: () => stopReading(),
       onCenterNow: () => highlighter.resumeCenteringAndScrollNow(),
-      onVoiceChange: (voiceValue) => {
-        edgePlayer.unlock(settings.volume);
-        if (isEdgeEngine(settings.ttsEngine)) {
-          applySettingsPatch({ edgeVoiceName: voiceValue }, { persist: false });
-        } else {
-          applySettingsPatch({ voiceName: voiceValue }, { persist: false });
-        }
-      },
-      onRateChange: (rateValue) => {
-        edgePlayer.unlock(settings.volume);
-        applySettingsPatch({ rate: rateValue }, { persist: false });
-      },
+      onVoiceChange: withUnlock((voiceValue) => {
+        state.ttsLang = null;
+        applySettingsPatch(
+          isEdgeEngine(settings.ttsEngine) ? { edgeVoiceName: voiceValue } : { voiceName: voiceValue },
+          { persist: false }
+        );
+      }),
+      onRateChange: withUnlock((rateValue) => applySettingsPatch({ rate: rateValue }, { persist: false })),
       onSettingChange: (patch) => updateSettings(patch)
     });
+
+    function formatTransportError(err, fallbackMsg) {
+      const rawMsg = (err && err.message) || '';
+      return /Extension context invalidated/i.test(rawMsg)
+        ? '扩展已更新或重载，请刷新当前页面后重试'
+        : rawMsg || fallbackMsg;
+    }
 
     function safeSendMessage(payload, cb) {
       try {
         chromeApi.runtime.sendMessage(payload, (resp) => {
           const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
           if (lastErr) {
-            const rawMsg = (lastErr && lastErr.message) || '';
-            const friendlyMsg = /Extension context invalidated/i.test(rawMsg)
-              ? '扩展已更新或重载，请刷新当前页面后重试'
-              : rawMsg || '扩展后台连接已断开，请重试或刷新页面';
-            cb && cb({ ok: false, transportError: true, error: friendlyMsg });
+            cb && cb({ ok: false, transportError: true, error: formatTransportError(lastErr, '扩展后台连接已断开，请重试或刷新页面') });
             return;
           }
           cb && cb(resp);
         });
       } catch (err) {
-        const rawMsg = (err && err.message) || '';
-        const friendlyMsg = /Extension context invalidated/i.test(rawMsg)
-          ? '扩展已更新或重载，请刷新当前页面后重试'
-          : rawMsg || '扩展后台连接异常，请刷新页面后重试';
-        cb && cb({ ok: false, transportError: true, error: friendlyMsg });
+        cb && cb({ ok: false, transportError: true, error: formatTransportError(err, '扩展后台连接异常，请刷新页面后重试') });
       }
     }
 
     const highlighter = new ReaderHighlighter((isUserPaused) => {
       ui.setUserScrollPaused(isUserPaused);
     });
-
-    const normalizeEngine =
-      typeof defaults.normalizeEngine === 'function'
-        ? defaults.normalizeEngine
-        : (engine) => (engine === 'system' ? 'system' : 'edge-direct');
-
-    const isEdgeEngine =
-      typeof defaults.isEdgeEngine === 'function'
-        ? defaults.isEdgeEngine
-        : (engine) => normalizeEngine(engine) === 'edge-direct';
 
     function refreshUIVoices() {
       if (isEdgeEngine(settings.ttsEngine)) {
@@ -983,9 +803,12 @@
       if (!patch || typeof patch !== 'object') return;
       if (persist) {
         try {
-          chromeApi.storage.sync.set(patch);
-        } catch {
-          // Ignore when extension context is invalidated on old tabs
+          const setRes = chromeApi.storage.sync.set(patch);
+          if (setRes && typeof setRes.catch === 'function') {
+            setRes.catch((err) => debugLog('[ChromeReader] storage.sync.set failed:', err));
+          }
+        } catch (err) {
+          debugLog('[ChromeReader] storage.sync.set threw:', err);
         }
       }
 
@@ -1043,12 +866,7 @@
             state.sentences.length > state.initialSelectionCount
           ) {
             state.sentences = state.sentences.slice(0, state.initialSelectionCount);
-            ui.updatePlaybackState({
-              isPlaying: state.status === 'playing',
-              currentIndex: state.currentIndex,
-              total: state.sentences.length,
-              skippedStats: state.skippedStats
-            });
+            syncPlaybackUI();
           }
           ui.showToast('已关闭连读：读完当前内容后停止');
         }
@@ -1184,11 +1002,7 @@
 
         if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
         fallbackNoticeShown = false;
-        refreshUIVoices();
-        if (!voicesLoaded) {
-          voicesLoaded = true;
-          loadVoices();
-        }
+        ensureVoicesLoaded();
 
         ui.syncSettings(settings);
         ui.showPlayer();
@@ -1208,8 +1022,7 @@
         let cursor = 0;
         lines.forEach((rawLine, paraIdx) => {
           const text = rawLine.trim();
-          const lineSentences = splitter.splitBlocksToSentences([{ text, globalStart: cursor }]);
-          for (const s of lineSentences) {
+          for (const s of splitter.splitBlocksToSentences([{ text, globalStart: cursor }])) {
             result.push({ ...s, paraIndex: paraIdx });
           }
           cursor += text.length + 1;
@@ -1225,6 +1038,617 @@
       });
     }
 
+    const cleanStreamSnippet = (raw) => cleanSummaryForTtsFn(String(raw || ''));
+
+    function splitTextForTranslateRelay(text, maxChunkChars = 2400) {
+      const trimmed = String(text || '').trim();
+      if (trimmed.length <= maxChunkChars) return [trimmed];
+      const paras = trimmed.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+      const result = [];
+      let buf = '';
+      const flushBuf = () => {
+        if (buf) {
+          result.push(buf);
+          buf = '';
+        }
+      };
+      for (const para of paras) {
+        if (buf && buf.length + 1 + para.length > maxChunkChars) flushBuf();
+        if (para.length > maxChunkChars) {
+          flushBuf();
+          let rest = para;
+          while (rest.length > maxChunkChars) {
+            let cut = rest.lastIndexOf(' ', maxChunkChars);
+            if (cut < Math.floor(maxChunkChars * 0.5)) cut = maxChunkChars;
+            result.push(rest.slice(0, cut).trim());
+            rest = rest.slice(cut).trim();
+          }
+          if (rest) buf = rest;
+        } else {
+          buf = buf ? `${buf}\n${para}` : para;
+        }
+      }
+      flushBuf();
+      return result.length > 0 ? result : [trimmed];
+    }
+
+    const normSummarySentence = (text) => String(text || '').replace(/\s+/g, '');
+    const hasBalancedMarkdown = (text) =>
+      (text.match(/```/g) || []).length % 2 === 0 &&
+      (text.match(/`/g) || []).length % 2 === 0 &&
+      (text.match(/\*\*/g) || []).length % 2 === 0;
+
+    function findClosestSummaryMatchIdx(ready, targetNorm, expectedIdx) {
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < ready.length; i += 1) {
+        if (normSummarySentence(ready[i].text) === targetNorm) {
+          const dist = Math.abs(i - expectedIdx);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+      }
+      return bestIdx;
+    }
+
+    function alignNewlyReadySentences(ready, baseEmittedNorms) {
+      if (ready.length === 0) return [];
+      if (
+        ready.length >= baseEmittedNorms.length &&
+        baseEmittedNorms.every((norm, i) => normSummarySentence(ready[i].text) === norm)
+      ) {
+        return ready.length > baseEmittedNorms.length ? ready.slice(baseEmittedNorms.length) : [];
+      }
+      let anchorIdx = -1;
+      const searchStart = baseEmittedNorms.length - 1;
+      const searchMin = Math.max(0, baseEmittedNorms.length - 6);
+      for (let eIdx = searchStart; eIdx >= searchMin; eIdx -= 1) {
+        const matchIdx = findClosestSummaryMatchIdx(ready, baseEmittedNorms[eIdx], eIdx);
+        if (matchIdx !== -1) {
+          anchorIdx = Math.min(ready.length - 1, matchIdx + (searchStart - eIdx));
+          break;
+        }
+      }
+      return ready
+        .slice(anchorIdx !== -1 ? anchorIdx + 1 : baseEmittedNorms.length)
+        .filter((s) => Boolean(normSummarySentence(s.text)));
+    }
+
+    function findSafeStreamCommitBoundary(tailRaw, lastEmittedNorm, expectedTailCount) {
+      const stopRe = /[。！？；!?\n][”’」』）)\]]*/g;
+      const candidates = [];
+      for (let m; (m = stopRe.exec(tailRaw)) !== null; ) {
+        const endPos = m.index + m[0].length;
+        if (endPos > 0 && endPos < tailRaw.length) candidates.push(endPos);
+      }
+      for (let ci = candidates.length - 1; ci >= 0; ci -= 1) {
+        const pos = candidates[ci];
+        const prefix = tailRaw.slice(0, pos);
+        if (!hasBalancedMarkdown(prefix)) continue;
+        const prefixCleaned = cleanStreamSnippet(prefix);
+        if (!prefixCleaned) continue;
+        const prefixSentences = splitSummaryToSentences(prefixCleaned);
+        if (
+          prefixSentences.length === expectedTailCount &&
+          normSummarySentence(prefixSentences[prefixSentences.length - 1].text) === lastEmittedNorm
+        ) {
+          return pos;
+        }
+      }
+      return -1;
+    }
+
+    function prefetchNextEdgeSentences(edgeOpts) {
+      for (let offset = 1; offset <= 2; offset += 1) {
+        const next = state.sentences[state.currentIndex + offset];
+        const nextText = next ? sanitizeForTts(next.text) : '';
+        if (nextText.trim()) edgePlayer.prefetch(nextText, edgeOpts);
+      }
+    }
+
+    function prefetchUpcomingStreamSentences() {
+      const activeEngine = resolveActiveEngine();
+      if (activeEngine !== 'edge-direct' || state.status !== 'playing') return;
+      prefetchNextEdgeSentences({
+        engine: activeEngine,
+        voice: resolveEffectiveEdgeVoice(),
+        rate: settings.rate,
+        pitch: settings.pitch,
+        volume: settings.volume
+      });
+    }
+
+    function finalizePageSummarySource({ extractedPage, pageTitle, reqSeq, actionNoun, silentIfEmpty }) {
+      let sourceText = '';
+      let resolvedTitle = pageTitle;
+      if (!extractedPage || (!extractedPage.text && !extractedPage.emptyReason)) {
+        extractedPage =
+          typeof extractFullPageText === 'function' ? extractFullPageText(settings) : null;
+      }
+      if (extractedPage && extractedPage.text) {
+        sourceText = extractedPage.text;
+        if (extractedPage.title) resolvedTitle = extractedPage.title;
+      } else if (extractedPage && extractedPage.emptyReason) {
+        if (!silentIfEmpty) ui.showToast(extractedPage.emptyReason, 4000);
+        return null;
+      } else if (doc && doc.body) {
+        sourceText = (doc.body.innerText || doc.body.textContent || '').trim();
+      }
+      if (!sourceText) {
+        if (!silentIfEmpty) ui.showToast(`未检测到可供${actionNoun}的正文内容`);
+        return null;
+      }
+      return { sourceText, pageTitle: resolvedTitle, reqSeq };
+    }
+
+    function resolveSelectionSummarySource({
+      extracted,
+      selection,
+      clipboardPermissionDenied,
+      isTranslate,
+      actionNoun,
+      silentIfEmpty
+    }) {
+      let sourceText = '';
+      if (extracted && extracted.sentences && extracted.sentences.length > 0) {
+        sourceText = extracted.sentences.map((s) => s.text).join('\n');
+      } else if (selection && !selection.isCollapsed) {
+        sourceText = normalizeSelectedText(selection.toString());
+      }
+      if (!sourceText) {
+        if (!silentIfEmpty) {
+          ui.showToast(
+            clipboardPermissionDenied
+              ? '当前页面需要剪贴板权限读取自定义选区，请在插件弹窗开启「剪贴板兼容」'
+              : `请先选中需要${actionNoun}的文本`,
+            clipboardPermissionDenied ? 4000 : undefined
+          );
+        }
+        return null;
+      }
+      if (isTranslate && countTextUnits(sourceText) <= 5) {
+        if (!silentIfEmpty) {
+          ui.showToast('选中文本需超过 5 字/词才启用翻译（短词请使用查词典）', 3000);
+        }
+        return null;
+      }
+      return { sourceText, pageTitle: '', reqSeq: 0 };
+    }
+
+    function getAsyncPageTextExtractor() {
+      if (typeof customPageTextExtractor === 'function') return customPageTextExtractor;
+      if (win && typeof win.__CR_EXTRACT_PAGE_TEXT_ASYNC__ === 'function') {
+        return win.__CR_EXTRACT_PAGE_TEXT_ASYNC__;
+      }
+      return null;
+    }
+
+    function openOrAppendSummarySentences({ newlyReady, modelName, streamCtx }) {
+      const { isTranslate, translateTargetLang, scopeLabel } = streamCtx;
+      if (!streamCtx.cardOpened) {
+        streamCtx.cardOpened = true;
+        state = createSummaryState(newlyReady.slice(), {
+          ttsLang: isTranslate && translateTargetLang === 'en' ? 'en' : null
+        });
+        fallbackNoticeShown = false;
+        const titleText = modelName ? `AI ${scopeLabel} · ${modelName}` : `AI ${scopeLabel} · 生成中...`;
+        currentSummaryTitle = titleText;
+        ui.showSummaryContent?.({ title: titleText, sentences: newlyReady, activeIndex: 0 });
+        saveSummarySnapshot();
+        speakCurrentSentence({ forceScroll: false });
+        return;
+      }
+
+      const prevLen = state.sentences.length;
+      state.sentences.push(...newlyReady);
+      state.initialSelectionCount = state.sentences.length;
+      ui.appendSummarySentences?.(newlyReady, prevLen);
+      syncPlaybackUI();
+      if (awaitingStreamMore) {
+        awaitingStreamMore = false;
+        if (state.status === 'playing') speakCurrentSentence({ forceScroll: false });
+      } else {
+        prefetchUpcomingStreamSentences();
+      }
+    }
+
+    function handleStreamInterrupted({ cardOpened, scopeLabel, toastMessage, toastDuration = 4000, clearPreview }) {
+      if (!cardOpened) {
+        awaitingStreamMore = false;
+        state.status = 'idle';
+        ui.hideSummaryCard?.();
+        ui.hidePlayer();
+      } else {
+        if (typeof clearPreview === 'function') clearPreview();
+        else ui.updateSummaryStreamingPreview?.('');
+        currentSummaryTitle = `AI ${scopeLabel} · 已中断`;
+        ui.updateSummaryTitle?.(currentSummaryTitle);
+        if (awaitingStreamMore) {
+          awaitingStreamMore = false;
+          finishReading();
+        }
+      }
+      if (toastMessage) ui.showToast(toastMessage, toastDuration);
+    }
+
+    function runSummaryStreamChunk({ chunkText, chunkIdx, isLastChunk, streamCtx }) {
+      const { reqSeq, isTranslate, scope, translateTargetLang, pageTitle, scopeLabel } = streamCtx;
+      return new Promise((resolve) => {
+        let settled = false;
+        let streamFlushTimer = null;
+        const clearStreamFlushTimer = () => {
+          if (streamFlushTimer !== null) {
+            cancelTimeout(streamFlushTimer);
+            streamFlushTimer = null;
+          }
+        };
+        const finishPort = () => {
+          if (settled) return;
+          settled = true;
+          clearStreamFlushTimer();
+          if (finishActiveLlmPort === finishPort) finishActiveLlmPort = null;
+          resolve();
+        };
+
+        let port;
+        try {
+          port = chromeApi.runtime.connect({ name: 'cr-llm-stream' });
+        } catch (err) {
+          streamCtx.streamAbortedOrErrored = true;
+          streamCtx.streamConnectError = err || new Error('Port connect failed');
+          finishPort();
+          return;
+        }
+
+        activeLlmPort = port;
+        finishActiveLlmPort = finishPort;
+        let rawStreamText = '';
+        let committedRawOffset = 0;
+        let committedEmittedCount = 0;
+        let tailParaOffset = streamCtx.paraOffset;
+        let emittedCount = 0;
+        const emittedNorms = [];
+        let chunkMaxPara = streamCtx.paraOffset - 1;
+        let lastStreamingPreviewText = '';
+        let lastStreamFlushAt = -Infinity;
+
+        const setStreamingPreview = (text, { force = false } = {}) => {
+          const next = text || '';
+          if (!force && next === lastStreamingPreviewText) return;
+          lastStreamingPreviewText = next;
+          if (typeof ui.updateSummaryStreamingPreview === 'function') {
+            ui.updateSummaryStreamingPreview(next);
+          }
+        };
+
+        const flushReadySentences = (isFinal, modelName = '') => {
+          if (reqSeq !== summaryRequestSeq) return;
+          const tailRaw = rawStreamText.slice(committedRawOffset);
+          const cleaned = cleanStreamSnippet(tailRaw);
+          if (!cleaned) {
+            if (isFinal) setStreamingPreview('');
+            return;
+          }
+          const allSentences = splitSummaryToSentences(cleaned).map((s) => ({
+            ...s,
+            paraIndex: (typeof s.paraIndex === 'number' ? s.paraIndex : 0) + tailParaOffset
+          }));
+          if (allSentences.length === 0) return;
+
+          const endsWithStrongStop = /[。！？；!?\n]$/.test(cleaned);
+          const ready = isFinal || endsWithStrongStop ? allSentences : allSentences.slice(0, -1);
+          const pendingSentence =
+            !isFinal && !endsWithStrongStop ? allSentences[allSentences.length - 1] : null;
+
+          const baseEmittedNorms = emittedNorms.slice(committedEmittedCount);
+          const newlyReady = alignNewlyReadySentences(ready, baseEmittedNorms);
+
+          if (newlyReady.length > 0) {
+            for (const s of newlyReady) {
+              if (s.paraIndex > chunkMaxPara) chunkMaxPara = s.paraIndex;
+              emittedNorms.push(normSummarySentence(s.text));
+            }
+            emittedCount += newlyReady.length;
+            openOrAppendSummarySentences({ newlyReady, modelName, streamCtx });
+
+            if (!isFinal) {
+              if (endsWithStrongStop && hasBalancedMarkdown(tailRaw)) {
+                committedRawOffset = rawStreamText.length;
+                committedEmittedCount = emittedNorms.length;
+                tailParaOffset = chunkMaxPara + (/\n$/.test(rawStreamText) ? 1 : 0);
+              } else {
+                const safePos = findSafeStreamCommitBoundary(
+                  tailRaw,
+                  emittedNorms[emittedNorms.length - 1],
+                  emittedNorms.length - committedEmittedCount
+                );
+                if (safePos > 0) {
+                  committedRawOffset += safePos;
+                  committedEmittedCount = emittedNorms.length;
+                  tailParaOffset = chunkMaxPara + (/\n$/.test(tailRaw.slice(0, safePos)) ? 1 : 0);
+                }
+              }
+            }
+          } else if (!streamCtx.cardOpened && pendingSentence) {
+            if (typeof ui.showSummaryContent === 'function' && !streamCtx.previewCardShown) {
+              streamCtx.previewCardShown = true;
+              ui.showSummaryContent({
+                title: `AI ${scopeLabel} · 生成中...`,
+                sentences: [],
+                activeIndex: 0
+              });
+            }
+          }
+
+          setStreamingPreview(pendingSentence ? pendingSentence.text : '');
+          lastStreamFlushAt = now();
+        };
+
+        const scheduleStreamFlush = () => {
+          if (streamFlushTimer !== null) return;
+          const elapsed = now() - lastStreamFlushAt;
+          if (elapsed >= 50) {
+            flushReadySentences(false);
+            return;
+          }
+          const waitMs = Math.max(1, 50 - elapsed);
+          streamFlushTimer = scheduleTimeout(() => {
+            streamFlushTimer = null;
+            if (settled || reqSeq !== summaryRequestSeq) return;
+            flushReadySentences(false);
+          }, waitMs);
+        };
+
+        port.onMessage.addListener((msg) => {
+          if (!msg || reqSeq !== summaryRequestSeq) return;
+          if (msg.type === 'thinking') {
+            if (!streamCtx.cardOpened && !streamCtx.previewCardShown && typeof ui.showSummaryLoading === 'function') {
+              ui.showSummaryLoading(`AI 正在深度思考${scopeLabel}...`);
+            }
+          } else if (msg.type === 'delta' && typeof msg.delta === 'string') {
+            rawStreamText += msg.delta;
+            if (/[。！？.!?\n]/.test(msg.delta)) {
+              if (now() - lastStreamFlushAt >= 16) {
+                clearStreamFlushTimer();
+                flushReadySentences(false);
+              } else {
+                scheduleStreamFlush();
+              }
+            } else {
+              scheduleStreamFlush();
+            }
+          } else if (msg.type === 'done') {
+            clearStreamFlushTimer();
+            if (activeLlmPort === port) activeLlmPort = null;
+            disconnectPortSafely(port);
+            if (msg.model) streamCtx.lastModel = msg.model;
+            if (msg.truncated) streamCtx.anyTruncated = true;
+            const finalText = msg.translation || msg.summary || rawStreamText;
+            if (finalText) {
+              if (committedRawOffset > 0 && finalText.startsWith(rawStreamText.slice(0, committedRawOffset))) {
+                rawStreamText = finalText;
+              } else {
+                rawStreamText = finalText;
+                committedRawOffset = 0;
+                committedEmittedCount = 0;
+                tailParaOffset = streamCtx.paraOffset;
+              }
+            }
+            flushReadySentences(true, isLastChunk ? streamCtx.lastModel : '');
+            setStreamingPreview('', { force: true });
+            if (emittedCount > 0) {
+              streamCtx.paraOffset = Math.max(streamCtx.paraOffset, chunkMaxPara + 1);
+            }
+            finishPort();
+          } else if (msg.type === 'error') {
+            clearStreamFlushTimer();
+            streamCtx.streamAbortedOrErrored = true;
+            isLlmStreaming = false;
+            if (activeLlmPort === port) activeLlmPort = null;
+            disconnectPortSafely(port);
+            handleStreamInterrupted({
+              cardOpened: streamCtx.cardOpened,
+              scopeLabel,
+              toastMessage:
+                msg.error || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
+              toastDuration: 4000,
+              clearPreview: () => setStreamingPreview('', { force: true })
+            });
+            finishPort();
+          }
+        });
+
+        port.onDisconnect.addListener(() => {
+          clearStreamFlushTimer();
+          if (activeLlmPort === port) activeLlmPort = null;
+          if (!settled && reqSeq === summaryRequestSeq) {
+            streamCtx.streamAbortedOrErrored = true;
+            isLlmStreaming = false;
+            handleStreamInterrupted({
+              cardOpened: streamCtx.cardOpened,
+              scopeLabel,
+              toastMessage: streamCtx.cardOpened
+                ? '扩展后台连接已断开，内容可能不完整'
+                : '扩展后台连接已断开，请刷新页面后重试',
+              toastDuration: 3600,
+              clearPreview: () => setStreamingPreview('', { force: true })
+            });
+          }
+          finishPort();
+        });
+
+        try {
+          port.postMessage({
+            task: isTranslate ? 'translate' : 'summary',
+            text: chunkText,
+            title: chunkIdx === 0 ? pageTitle : '',
+            scope,
+            targetLang: isTranslate ? translateTargetLang : undefined
+          });
+        } catch (err) {
+          streamCtx.streamAbortedOrErrored = true;
+          streamCtx.streamConnectError = err || new Error('Port postMessage failed');
+          disconnectActiveLlmPort();
+          finishPort();
+        }
+      });
+    }
+
+    async function runSummaryStreamingFlow({
+      sourceText,
+      pageTitle,
+      scope,
+      isTranslate,
+      translateTargetLang,
+      scopeLabel,
+      reqSeq
+    }) {
+      const chunks =
+        isTranslate && sourceText.length > 2600
+          ? splitTextForTranslateRelay(sourceText, 2400)
+          : [sourceText];
+
+      const streamCtx = {
+        reqSeq,
+        isTranslate,
+        scope,
+        translateTargetLang,
+        pageTitle,
+        scopeLabel,
+        cardOpened: false,
+        previewCardShown: false,
+        paraOffset: 0,
+        lastModel: '',
+        anyTruncated: false,
+        streamAbortedOrErrored: false,
+        streamConnectError: null
+      };
+
+      isLlmStreaming = true;
+      awaitingStreamMore = false;
+
+      for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
+        if (reqSeq !== summaryRequestSeq || streamCtx.streamAbortedOrErrored) break;
+        await runSummaryStreamChunk({
+          chunkText: chunks[chunkIdx],
+          chunkIdx,
+          isLastChunk: chunkIdx === chunks.length - 1,
+          streamCtx
+        });
+      }
+
+      if (reqSeq !== summaryRequestSeq) return { fallback: false };
+      isLlmStreaming = false;
+
+      if (streamCtx.streamAbortedOrErrored) {
+        if (streamCtx.streamConnectError) {
+          const rawMsg = (streamCtx.streamConnectError && streamCtx.streamConnectError.message) || '';
+          const isContextInvalidated = /Extension context invalidated/i.test(rawMsg);
+          if (!streamCtx.cardOpened && !isContextInvalidated) {
+            return { fallback: true };
+          }
+          handleStreamInterrupted({
+            cardOpened: streamCtx.cardOpened,
+            scopeLabel,
+            toastMessage: isContextInvalidated
+              ? '扩展已更新或重载，请刷新当前页面后重试'
+              : '扩展后台连接异常，请刷新页面后重试',
+            toastDuration: 4000
+          });
+        }
+        return { fallback: false };
+      }
+
+      if (!streamCtx.cardOpened) {
+        abortSummaryUiWithToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
+        return { fallback: false };
+      }
+
+      const modelSuffix = streamCtx.lastModel ? ` · ${streamCtx.lastModel}` : '';
+      currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
+      if (typeof ui.updateSummaryTitle === 'function') {
+        ui.updateSummaryTitle(currentSummaryTitle);
+      }
+      saveSummarySnapshot();
+      if (streamCtx.anyTruncated) {
+        ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
+      }
+      if (awaitingStreamMore) {
+        awaitingStreamMore = false;
+        finishReading();
+      }
+      return { fallback: false };
+    }
+
+    function abortSummaryUiWithToast(toastMessage, duration = 4000) {
+      state.status = 'idle';
+      if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+      ui.hidePlayer();
+      ui.showToast(toastMessage, duration);
+    }
+
+    async function runSummarySingleMessageFallback({
+      sourceText,
+      pageTitle,
+      scope,
+      isTranslate,
+      translateTargetLang,
+      scopeLabel,
+      reqSeq
+    }) {
+      const resp = await new Promise((resolve) => {
+        safeSendMessage(
+          {
+            type: isTranslate ? MSG.TRANSLATE_TEXT : MSG.SUMMARIZE_TEXT,
+            text: sourceText,
+            title: pageTitle,
+            scope,
+            targetLang: isTranslate ? translateTargetLang : undefined
+          },
+          (r) => resolve(r)
+        );
+      });
+
+      if (reqSeq !== summaryRequestSeq) return;
+
+      const outputText = resp && (resp.translation || resp.summary);
+      if (!resp || !resp.ok || !outputText) {
+        abortSummaryUiWithToast(
+          (resp && resp.error) || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
+          4000
+        );
+        return;
+      }
+
+      const summarySentences = splitSummaryToSentences(outputText);
+      if (summarySentences.length === 0) {
+        abortSummaryUiWithToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
+        return;
+      }
+
+      state = createSummaryState(summarySentences, {
+        ttsLang: isTranslate && translateTargetLang === 'en' ? 'en' : null
+      });
+
+      fallbackNoticeShown = false;
+      const modelSuffix = resp.model ? ` · ${resp.model}` : '';
+      currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
+      if (typeof ui.showSummaryContent === 'function') {
+        ui.showSummaryContent({
+          title: currentSummaryTitle,
+          sentences: summarySentences,
+          activeIndex: 0
+        });
+      }
+      saveSummarySnapshot();
+      if (resp.truncated) {
+        ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
+      }
+      speakCurrentSentence({ forceScroll: false });
+    }
+
     async function startSummaryReading({
       scope = 'selection',
       task = 'summary',
@@ -1237,20 +1661,17 @@
       const isTranslate = task === 'translate';
       const actionNoun = isTranslate ? '翻译' : '提炼重点';
       let sourceText = '';
-      let pageTitle = scope === 'page' ? (doc && doc.title) || '' : '';
+      let translateTargetLang = '';
+      let pageTitle = '';
       let reqSeq = 0;
       let scopeLabel = '';
 
       try {
+        let prepared = null;
         if (scope === 'page') {
           reqSeq = ++summaryRequestSeq;
           let extractedPage = null;
-          const asyncExtractor =
-            typeof customPageTextExtractor === 'function'
-              ? customPageTextExtractor
-              : win && typeof win.__CR_EXTRACT_PAGE_TEXT_ASYNC__ === 'function'
-                ? win.__CR_EXTRACT_PAGE_TEXT_ASYNC__
-                : null;
+          const asyncExtractor = getAsyncPageTextExtractor();
           if (asyncExtractor) {
             try {
               extractedPage = await asyncExtractor(settings);
@@ -1264,47 +1685,31 @@
             }
             if (reqSeq !== summaryRequestSeq) return;
           }
-          if (!extractedPage || (!extractedPage.text && !extractedPage.emptyReason)) {
-            extractedPage =
-              typeof extractFullPageText === 'function' ? extractFullPageText(settings) : null;
-          }
-          if (extractedPage && extractedPage.text) {
-            sourceText = extractedPage.text;
-            if (extractedPage.title) pageTitle = extractedPage.title;
-          } else if (extractedPage && extractedPage.emptyReason) {
-            if (!silentIfEmpty) ui.showToast(extractedPage.emptyReason, 4000);
-            return;
-          } else if (doc && doc.body) {
-            sourceText = (doc.body.innerText || doc.body.textContent || '').trim();
-          }
-          if (!sourceText) {
-            if (!silentIfEmpty) ui.showToast(`未检测到可供${actionNoun}的正文内容`);
-            return;
-          }
+          prepared = finalizePageSummarySource({
+            extractedPage,
+            pageTitle: (doc && doc.title) || '',
+            reqSeq,
+            actionNoun,
+            silentIfEmpty
+          });
         } else {
-          const { extracted, selection, clipboardPermissionDenied } =
-            await extractSelectionWithFallback({
-              allowClipboardFallback,
-              clearNativeSelection: false
-            });
-          if (extracted && extracted.sentences && extracted.sentences.length > 0) {
-            sourceText = extracted.sentences.map((s) => s.text).join('\n');
-          } else if (selection && !selection.isCollapsed) {
-            sourceText = normalizeSelectedText(selection.toString());
-          }
-          if (!sourceText) {
-            if (!silentIfEmpty) {
-              ui.showToast(
-                clipboardPermissionDenied
-                  ? '当前页面需要剪贴板权限读取自定义选区，请在插件弹窗开启「剪贴板兼容」'
-                  : `请先选中需要${actionNoun}的文本`,
-                clipboardPermissionDenied ? 4000 : undefined
-              );
-            }
-            return;
-          }
+          const selResult = await extractSelectionWithFallback({
+            allowClipboardFallback,
+            clearNativeSelection: false
+          });
+          prepared = resolveSelectionSummarySource({
+            ...selResult,
+            isTranslate,
+            actionNoun,
+            silentIfEmpty
+          });
         }
+        if (!prepared) return;
+        sourceText = prepared.sourceText;
+        pageTitle = prepared.pageTitle;
+        reqSeq = prepared.reqSeq;
 
+        translateTargetLang = isTranslate ? resolveTranslateTargetLang(sourceText) : '';
         if (!reqSeq) reqSeq = ++summaryRequestSeq;
         disconnectActiveLlmPort();
         edgePlayer.stop();
@@ -1320,11 +1725,7 @@
         state.currentIndex = 0;
         state.finished = false;
 
-        refreshUIVoices();
-        if (!voicesLoaded) {
-          voicesLoaded = true;
-          loadVoices();
-        }
+        ensureVoicesLoaded();
 
         scopeLabel = isTranslate
           ? scope === 'page'
@@ -1350,488 +1751,23 @@
         isStarting = false;
       }
 
-      // Progressive SSE streaming path via MV3 Port when runtime.connect is available
-      if (chromeApi.runtime && typeof chromeApi.runtime.connect === 'function') {
-        const cleanStreamSnippet = (raw) =>
-          String(raw || '')
-            .replace(/```[\s\S]*?```/g, ' ')
-            .replace(/```[\s\S]*$/g, ' ')
-            .replace(/`([^`]+)`/g, '$1')
-            .replace(/^#{1,6}\s+/gm, '')
-            .replace(/\*\*([^*]+)\*\*/g, '$1')
-            .replace(/__([^_]+)__/g, '$1')
-            .replace(/^\s*[-*•]\s+/gm, '')
-            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
-            .replace(/https?:\/\/\S+/gi, ' ')
-            .replace(/[ \t]+/g, ' ')
-            .replace(/\n{2,}/g, '\n')
-            .trim();
-
-        const splitTextForTranslateRelay = (text, maxChunkChars = 2400) => {
-          const trimmed = String(text || '').trim();
-          if (trimmed.length <= maxChunkChars) return [trimmed];
-          const paras = trimmed.split(/\n+/).map((p) => p.trim()).filter(Boolean);
-          const result = [];
-          let buf = '';
-          for (const para of paras) {
-            if (buf && buf.length + 1 + para.length > maxChunkChars) {
-              result.push(buf);
-              buf = '';
-            }
-            if (para.length > maxChunkChars) {
-              if (buf) {
-                result.push(buf);
-                buf = '';
-              }
-              let rest = para;
-              while (rest.length > maxChunkChars) {
-                let cut = rest.lastIndexOf(' ', maxChunkChars);
-                if (cut < Math.floor(maxChunkChars * 0.5)) cut = maxChunkChars;
-                result.push(rest.slice(0, cut).trim());
-                rest = rest.slice(cut).trim();
-              }
-              if (rest) buf = rest;
-            } else {
-              buf = buf ? `${buf}\n${para}` : para;
-            }
-          }
-          if (buf) result.push(buf);
-          return result.length > 0 ? result : [trimmed];
-        };
-
-        const prefetchUpcomingStreamSentences = () => {
-          const activeEngine = resolveActiveEngine();
-          if (activeEngine !== 'edge-direct' || state.status !== 'playing') return;
-          const edgeOpts = {
-            engine: activeEngine,
-            voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
-            rate: settings.rate,
-            pitch: settings.pitch,
-            volume: settings.volume
-          };
-          const next1 = state.sentences[state.currentIndex + 1];
-          const next2 = state.sentences[state.currentIndex + 2];
-          const next1Text = next1 ? sanitizeForTts(next1.text) : '';
-          const next2Text = next2 ? sanitizeForTts(next2.text) : '';
-          if (next1Text.trim()) edgePlayer.prefetch(next1Text, edgeOpts);
-          if (next2Text.trim()) edgePlayer.prefetch(next2Text, edgeOpts);
-        };
-
-        const chunks =
-          isTranslate && sourceText.length > 2600
-            ? splitTextForTranslateRelay(sourceText, 2400)
-            : [sourceText];
-
-        let cardOpened = false;
-        let previewCardShown = false;
-        let paraOffset = 0;
-        let lastModel = '';
-        let anyTruncated = false;
-        let streamAbortedOrErrored = false;
-        let streamConnectError = null;
-        let shouldFallbackToSingleMessage = false;
-
-        isLlmStreaming = true;
-        awaitingStreamMore = false;
-
-        for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
-          if (reqSeq !== summaryRequestSeq || streamAbortedOrErrored) break;
-          const chunkText = chunks[chunkIdx];
-          const isLastChunk = chunkIdx === chunks.length - 1;
-
-          await new Promise((resolve) => {
-            let settled = false;
-            const finishPort = () => {
-              if (settled) return;
-              settled = true;
-              if (finishActiveLlmPort === finishPort) finishActiveLlmPort = null;
-              resolve();
-            };
-
-            let port;
-            try {
-              port = chromeApi.runtime.connect({ name: 'cr-llm-stream' });
-            } catch (err) {
-              streamAbortedOrErrored = true;
-              streamConnectError = err || new Error('Port connect failed');
-              finishPort();
-              return;
-            }
-
-            activeLlmPort = port;
-            finishActiveLlmPort = finishPort;
-            let rawStreamText = '';
-            let emittedCount = 0;
-            const emittedNorms = [];
-            const emittedNormSet = new Set();
-            let chunkMaxPara = paraOffset - 1;
-
-            const normSentence = (text) => String(text || '').replace(/\s+/g, '');
-
-            const flushReadySentences = (isFinal, modelName = '') => {
-              if (reqSeq !== summaryRequestSeq) return;
-              const cleaned = cleanStreamSnippet(rawStreamText);
-              if (!cleaned) return;
-              const allSentences = splitSummaryToSentences(cleaned).map((s) => ({
-                ...s,
-                paraIndex: (typeof s.paraIndex === 'number' ? s.paraIndex : 0) + paraOffset
-              }));
-              if (allSentences.length === 0) return;
-
-              const endsWithStrongStop = /[。！？；!?\n]$/.test(cleaned);
-              const ready = isFinal || endsWithStrongStop ? allSentences : allSentences.slice(0, -1);
-              const pendingSentence =
-                !isFinal && !endsWithStrongStop ? allSentences[allSentences.length - 1] : null;
-
-              let newlyReady = [];
-              if (ready.length > 0) {
-                let prefixMatches = ready.length >= emittedNorms.length;
-                if (prefixMatches) {
-                  for (let i = 0; i < emittedNorms.length; i += 1) {
-                    if (normSentence(ready[i].text) !== emittedNorms[i]) {
-                      prefixMatches = false;
-                      break;
-                    }
-                  }
-                }
-                if (prefixMatches) {
-                  if (ready.length > emittedNorms.length) {
-                    newlyReady = ready.slice(emittedNorms.length);
-                  }
-                } else {
-                  const lastNorm = emittedNorms[emittedNorms.length - 1];
-                  let anchorIdx = -1;
-                  for (let i = ready.length - 1; i >= 0; i -= 1) {
-                    const curNorm = normSentence(ready[i].text);
-                    if (curNorm === lastNorm) {
-                      anchorIdx = i;
-                      break;
-                    }
-                  }
-                  if (anchorIdx === -1) {
-                    for (let i = ready.length - 1; i >= 0; i -= 1) {
-                      if (emittedNormSet.has(normSentence(ready[i].text))) {
-                        anchorIdx = i;
-                        break;
-                      }
-                    }
-                  }
-                  newlyReady = ready
-                    .slice(anchorIdx + 1)
-                    .filter((s) => {
-                      const k = normSentence(s.text);
-                      return k && !emittedNormSet.has(k);
-                    });
-                }
-              }
-
-              if (newlyReady.length > 0) {
-                for (const s of newlyReady) {
-                  if (s.paraIndex > chunkMaxPara) chunkMaxPara = s.paraIndex;
-                  const k = normSentence(s.text);
-                  emittedNorms.push(k);
-                  emittedNormSet.add(k);
-                }
-                emittedCount += newlyReady.length;
-                if (!cardOpened) {
-                  cardOpened = true;
-                  state = {
-                    status: 'playing',
-                    mode: 'summary',
-                    finished: false,
-                    sentences: newlyReady.slice(),
-                    segments: [],
-                    skippedStats: null,
-                    initialSelectionCount: newlyReady.length,
-                    noMoreFollowing: true,
-                    currentIndex: 0,
-                    utteranceId: null
-                  };
-                  fallbackNoticeShown = false;
-                  const titleText = modelName
-                    ? `AI ${scopeLabel} · ${modelName}`
-                    : `AI ${scopeLabel} · 生成中...`;
-                  currentSummaryTitle = titleText;
-                  if (typeof ui.showSummaryContent === 'function') {
-                    ui.showSummaryContent({
-                      title: titleText,
-                      sentences: newlyReady,
-                      activeIndex: 0
-                    });
-                  }
-                  saveSummarySnapshot();
-                  speakCurrentSentence({ forceScroll: false });
-                } else {
-                  const prevLen = state.sentences.length;
-                  state.sentences.push(...newlyReady);
-                  state.initialSelectionCount = state.sentences.length;
-                  if (typeof ui.appendSummarySentences === 'function') {
-                    ui.appendSummarySentences(newlyReady, prevLen);
-                  }
-                  ui.updatePlaybackState({
-                    isPlaying: state.status === 'playing',
-                    currentIndex: state.currentIndex,
-                    total: state.sentences.length,
-                    skippedStats: state.skippedStats
-                  });
-                  if (awaitingStreamMore) {
-                    awaitingStreamMore = false;
-                    if (state.status === 'playing') {
-                      speakCurrentSentence({ forceScroll: false });
-                    }
-                  } else {
-                    prefetchUpcomingStreamSentences();
-                  }
-                }
-              } else if (!cardOpened && pendingSentence) {
-                if (typeof ui.showSummaryContent === 'function' && !previewCardShown) {
-                  previewCardShown = true;
-                  ui.showSummaryContent({
-                    title: `AI ${scopeLabel} · 生成中...`,
-                    sentences: [],
-                    activeIndex: 0
-                  });
-                }
-              }
-
-              if (typeof ui.updateSummaryStreamingPreview === 'function') {
-                ui.updateSummaryStreamingPreview(pendingSentence ? pendingSentence.text : '');
-              }
-            };
-
-            port.onMessage.addListener((msg) => {
-              if (!msg || reqSeq !== summaryRequestSeq) return;
-              if (msg.type === 'thinking') {
-                if (!cardOpened && !previewCardShown && typeof ui.showSummaryLoading === 'function') {
-                  ui.showSummaryLoading(`AI 正在深度思考${scopeLabel}...`);
-                }
-              } else if (msg.type === 'delta' && typeof msg.delta === 'string') {
-                rawStreamText += msg.delta;
-                flushReadySentences(false);
-              } else if (msg.type === 'done') {
-                if (activeLlmPort === port) activeLlmPort = null;
-                try {
-                  port.disconnect();
-                } catch {
-                  // ignore
-                }
-                if (msg.model) lastModel = msg.model;
-                if (msg.truncated) anyTruncated = true;
-                const finalText = msg.translation || msg.summary || rawStreamText;
-                if (finalText) rawStreamText = finalText;
-                flushReadySentences(true, isLastChunk ? lastModel : '');
-                if (typeof ui.updateSummaryStreamingPreview === 'function') {
-                  ui.updateSummaryStreamingPreview('');
-                }
-                if (emittedCount > 0) {
-                  paraOffset = Math.max(paraOffset, chunkMaxPara + 1);
-                }
-                finishPort();
-              } else if (msg.type === 'error') {
-                streamAbortedOrErrored = true;
-                isLlmStreaming = false;
-                if (activeLlmPort === port) activeLlmPort = null;
-                try {
-                  port.disconnect();
-                } catch {
-                  // ignore
-                }
-                if (!cardOpened) {
-                  awaitingStreamMore = false;
-                  state.status = 'idle';
-                  if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-                  ui.hidePlayer();
-                } else {
-                  if (typeof ui.updateSummaryStreamingPreview === 'function') {
-                    ui.updateSummaryStreamingPreview('');
-                  }
-                  currentSummaryTitle = `AI ${scopeLabel} · 已中断`;
-                  if (typeof ui.updateSummaryTitle === 'function') {
-                    ui.updateSummaryTitle(currentSummaryTitle);
-                  }
-                  if (awaitingStreamMore) {
-                    awaitingStreamMore = false;
-                    finishReading();
-                  }
-                }
-                ui.showToast(
-                  msg.error || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
-                  4000
-                );
-                finishPort();
-              }
-            });
-
-            port.onDisconnect.addListener(() => {
-              if (activeLlmPort === port) activeLlmPort = null;
-              if (!settled && reqSeq === summaryRequestSeq) {
-                streamAbortedOrErrored = true;
-                isLlmStreaming = false;
-                if (!cardOpened) {
-                  state.status = 'idle';
-                  if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-                  ui.hidePlayer();
-                  ui.showToast('扩展后台连接已断开，请刷新页面后重试', 3600);
-                } else {
-                  if (typeof ui.updateSummaryStreamingPreview === 'function') {
-                    ui.updateSummaryStreamingPreview('');
-                  }
-                  currentSummaryTitle = `AI ${scopeLabel} · 已中断`;
-                  if (typeof ui.updateSummaryTitle === 'function') {
-                    ui.updateSummaryTitle(currentSummaryTitle);
-                  }
-                  if (awaitingStreamMore) {
-                    awaitingStreamMore = false;
-                    finishReading();
-                  }
-                  ui.showToast('扩展后台连接已断开，内容可能不完整', 3600);
-                }
-              }
-              finishPort();
-            });
-
-            try {
-              port.postMessage({
-                task: isTranslate ? 'translate' : 'summary',
-                text: chunkText,
-                title: chunkIdx === 0 ? pageTitle : '',
-                scope
-              });
-            } catch (err) {
-              streamAbortedOrErrored = true;
-              streamConnectError = err || new Error('Port postMessage failed');
-              disconnectActiveLlmPort();
-              finishPort();
-            }
-          });
-        }
-
-        if (reqSeq !== summaryRequestSeq) return;
-        isLlmStreaming = false;
-        if (streamAbortedOrErrored) {
-          if (streamConnectError) {
-            const rawMsg = (streamConnectError && streamConnectError.message) || '';
-            const isContextInvalidated = /Extension context invalidated/i.test(rawMsg);
-            if (!cardOpened && !isContextInvalidated) {
-              shouldFallbackToSingleMessage = true;
-            } else {
-              if (!cardOpened) {
-                awaitingStreamMore = false;
-                state.status = 'idle';
-                if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-                ui.hidePlayer();
-              } else {
-                if (typeof ui.updateSummaryStreamingPreview === 'function') {
-                  ui.updateSummaryStreamingPreview('');
-                }
-                currentSummaryTitle = `AI ${scopeLabel} · 已中断`;
-                if (typeof ui.updateSummaryTitle === 'function') {
-                  ui.updateSummaryTitle(currentSummaryTitle);
-                }
-                if (awaitingStreamMore) {
-                  awaitingStreamMore = false;
-                  finishReading();
-                }
-              }
-              const friendlyMsg = isContextInvalidated
-                ? '扩展已更新或重载，请刷新当前页面后重试'
-                : '扩展后台连接异常，请刷新页面后重试';
-              ui.showToast(friendlyMsg, 4000);
-              return;
-            }
-          } else {
-            return;
-          }
-        }
-
-        if (!shouldFallbackToSingleMessage) {
-          if (!cardOpened) {
-            state.status = 'idle';
-            if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-            ui.hidePlayer();
-            ui.showToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
-            return;
-          }
-          const modelSuffix = lastModel ? ` · ${lastModel}` : '';
-          currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
-          if (typeof ui.updateSummaryTitle === 'function') {
-            ui.updateSummaryTitle(currentSummaryTitle);
-          }
-          saveSummarySnapshot();
-          if (anyTruncated) {
-            ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
-          }
-          if (awaitingStreamMore) {
-            awaitingStreamMore = false;
-            finishReading();
-          }
-          return;
-        }
-      }
-
-      const resp = await new Promise((resolve) => {
-        safeSendMessage(
-          {
-            type: isTranslate ? MSG.TRANSLATE_TEXT : MSG.SUMMARIZE_TEXT,
-            text: sourceText,
-            title: pageTitle,
-            scope
-          },
-          (r) => resolve(r)
-        );
-      });
-
-      if (reqSeq !== summaryRequestSeq) return;
-
-      const outputText = resp && (resp.translation || resp.summary);
-      if (!resp || !resp.ok || !outputText) {
-        state.status = 'idle';
-        if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-        ui.hidePlayer();
-        ui.showToast(
-          (resp && resp.error) || (isTranslate ? 'AI 译读失败，请检查模型配置' : 'AI 说重点失败，请检查模型配置'),
-          4000
-        );
-        return;
-      }
-
-      const summarySentences = splitSummaryToSentences(outputText);
-      if (summarySentences.length === 0) {
-        state.status = 'idle';
-        if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
-        ui.hidePlayer();
-        ui.showToast(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效重点内容', 3200);
-        return;
-      }
-
-      state = {
-        status: 'playing',
-        mode: 'summary',
-        finished: false,
-        sentences: summarySentences,
-        segments: [],
-        skippedStats: null,
-        initialSelectionCount: summarySentences.length,
-        noMoreFollowing: true,
-        currentIndex: 0,
-        utteranceId: null
+      const flowParams = {
+        sourceText,
+        pageTitle,
+        scope,
+        isTranslate,
+        translateTargetLang,
+        scopeLabel,
+        reqSeq
       };
 
-      fallbackNoticeShown = false;
-      const modelSuffix = resp.model ? ` · ${resp.model}` : '';
-      currentSummaryTitle = `AI ${scopeLabel}${modelSuffix}`;
-      if (typeof ui.showSummaryContent === 'function') {
-        ui.showSummaryContent({
-          title: currentSummaryTitle,
-          sentences: summarySentences,
-          activeIndex: 0
-        });
+      // Progressive SSE streaming path via MV3 Port when runtime.connect is available
+      if (chromeApi.runtime && typeof chromeApi.runtime.connect === 'function') {
+        const { fallback } = await runSummaryStreamingFlow(flowParams);
+        if (!fallback) return;
       }
-      saveSummarySnapshot();
-      if (resp.truncated) {
-        ui.showToast('内容较长已达 Max Tokens 上限，可在弹窗高级参数调大长度', 4200);
-      }
-      speakCurrentSentence({ forceScroll: false });
+
+      await runSummarySingleMessageFallback(flowParams);
     }
 
     function startTranslateReading(opts = {}) {
@@ -1839,51 +1775,13 @@
     }
 
     function getLiveRangesForSentence(sentence, startOffset, endOffset, sentenceIndex) {
-      let ranges = buildDomRanges(state.segments, startOffset, endOffset);
-      if (ranges.length > 0) return ranges;
-
-      // Fallback: editor (e.g. Feishu Docs / React virtual list) may have re-rendered & detached TextNodes
-      const cached = liveSegmentsCache.get(sentence);
-      if (cached && cached.some((s) => s.node && s.node.isConnected)) {
-        return buildDomRanges(cached, startOffset, endOffset);
-      }
-
-      const ts = now();
-      const lastFailedAt = relocateFailedAtCache.get(sentence);
-      if (typeof lastFailedAt === 'number' && ts - lastFailedAt < relocateCooldownMs) {
-        return [];
-      }
-
-      const idx =
-        typeof sentenceIndex === 'number' ? sentenceIndex : state.sentences.indexOf(sentence);
-      const prevText = idx > 0 && state.sentences[idx - 1] ? state.sentences[idx - 1].text : '';
-      const nextText =
-        idx >= 0 && idx + 1 < state.sentences.length && state.sentences[idx + 1]
-          ? state.sentences[idx + 1].text
-          : '';
-      const nearY = (win.innerHeight || 0) / 2;
-
-      const relocated = relocateSentenceSegments(sentence, { prevText, nextText, nearY });
-      if (relocated && relocated.length > 0) {
-        liveSegmentsCache.set(sentence, relocated);
-        relocateFailedAtCache.delete(sentence);
-        return buildDomRanges(relocated, startOffset, endOffset);
-      }
-
-      liveSegmentsCache.delete(sentence);
-      relocateFailedAtCache.set(sentence, ts);
-      return [];
+      return liveRangeBuilder(startOffset, endOffset, sentence, sentenceIndex);
     }
 
     function highlightWordAt(sentence, charIndex, length) {
       if (!sentence || charIndex < 0) return;
       const wordStart = sentence.globalStart + charIndex;
-      let wordLen = length;
-      if (!wordLen || wordLen <= 0) {
-        const rest = sentence.text.slice(charIndex);
-        const match = rest.match(/^([\u4e00-\u9fff]{1,2}|[A-Za-z0-9'-]+|\S)/);
-        wordLen = match ? match[0].length : 1;
-      }
+      const wordLen = resolveWordBoundaryLength(sentence.text, charIndex, length);
       const wordEnd = Math.min(sentence.globalEnd, wordStart + wordLen);
       const wordRanges = getLiveRangesForSentence(sentence, wordStart, wordEnd, state.currentIndex);
       if (wordRanges.length > 0) {
@@ -1891,22 +1789,29 @@
       }
     }
 
-    function sanitizeForTts(text) {
-      if (typeof defaults.sanitizeTextForTts === 'function') {
-        return defaults.sanitizeTextForTts(text);
+    function resolveEffectiveEdgeVoice() {
+      if (state.mode === 'summary' && state.ttsLang === 'en') {
+        return resolveDictionaryVoice(settings.edgeVoiceName);
       }
-      return String(text || '').replace(/[_\uFF3F]/g, ' ');
+      return settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural';
     }
 
     function speakViaSystemTts(sentence, utteranceId) {
       edgePlayer.stop();
       const speakText = sanitizeForTts(sentence.text);
+      const forceEnSystem = state.mode === 'summary' && state.ttsLang === 'en';
+      const effectiveVoiceName = forceEnSystem ? '' : settings.voiceName || '';
+      const effectiveLang = effectiveVoiceName
+        ? ''
+        : forceEnSystem
+          ? 'en-US'
+          : detectLangHint(speakText);
       safeSendMessage({
         type: MSG.SPEAK_CHUNK,
         utteranceId,
         text: speakText,
-        voiceName: settings.voiceName || '',
-        lang: settings.voiceName ? '' : detectLangHint(speakText),
+        voiceName: effectiveVoiceName,
+        lang: effectiveLang,
         rate: settings.rate,
         pitch: settings.pitch,
         volume: settings.volume
@@ -1927,8 +1832,8 @@
       let lastRanges = null;
       for (let idx = lastIdx; idx >= minAnchorIdx; idx -= 1) {
         const candidate = state.sentences[idx];
-        if (force) {
-          relocateFailedAtCache.delete(candidate);
+        if (force && typeof liveRangeBuilder.resetCooldown === 'function') {
+          liveRangeBuilder.resetCooldown(candidate);
         }
         const ranges = getLiveRangesForSentence(
           candidate,
@@ -2001,12 +1906,7 @@
         }
       }
 
-      ui.updatePlaybackState({
-        isPlaying: state.status === 'playing',
-        currentIndex: state.currentIndex,
-        total: state.sentences.length,
-        skippedStats: state.skippedStats
-      });
+      syncPlaybackUI();
       return true;
     }
 
@@ -2037,7 +1937,7 @@
 
         const edgeOpts = {
           engine,
-          voice: settings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural',
+          voice: resolveEffectiveEdgeVoice(),
           rate: settings.rate,
           pitch: settings.pitch,
           volume: settings.volume
@@ -2064,9 +1964,8 @@
 
             if (!(err && err.offline === false)) {
               directEdgeConsecutiveFailures += 1;
-              const backoffMult =
-                directEdgeConsecutiveFailures <= 1 ? 1 : directEdgeConsecutiveFailures === 2 ? 4 : 20;
-              directEdgeOfflineUntil = now() + edgeOfflineCooldownMs * backoffMult;
+              directEdgeOfflineUntil =
+                now() + getEdgeBackoffDelay(directEdgeConsecutiveFailures, edgeOfflineCooldownMs);
             }
 
             if (typeof console !== 'undefined' && typeof console.debug === 'function') {
@@ -2089,12 +1988,7 @@
           }
         });
 
-        const next1 = state.sentences[state.currentIndex + 1];
-        const next2 = state.sentences[state.currentIndex + 2];
-        const next1Text = next1 ? sanitizeForTts(next1.text) : '';
-        const next2Text = next2 ? sanitizeForTts(next2.text) : '';
-        if (next1Text.trim()) edgePlayer.prefetch(next1Text, edgeOpts);
-        if (next2Text.trim()) edgePlayer.prefetch(next2Text, edgeOpts);
+        prefetchNextEdgeSentences(edgeOpts);
       };
 
       if (MSG.CLAIM_SESSION) {
@@ -2141,13 +2035,9 @@
       state.status = 'playing';
 
       if (state.mode === 'summary') {
-        if (typeof ui.updateSummaryActiveSentence === 'function') {
-          ui.updateSummaryActiveSentence(state.currentIndex);
-        }
+        ui.updateSummaryActiveSentence?.(state.currentIndex);
       } else {
-        if (typeof highlighter.startWatchingUserScroll === 'function') {
-          highlighter.startWatchingUserScroll();
-        }
+        highlighter.startWatchingUserScroll?.();
         const sentenceRanges = getLiveRangesForSentence(
           sentence,
           sentence.globalStart,
@@ -2155,29 +2045,15 @@
           state.currentIndex
         );
         highlighter.highlightSentence(sentenceRanges, { scroll: true, forceScroll });
-
-        // Proactively append following body text when approaching the end so prefetching is seamless.
-        // Force a fresh DOM check on the last sentence so virtualized/lazy-rendered docs (e.g. Feishu) can mount new blocks.
         if (settings.continueReading && state.currentIndex >= state.sentences.length - 2) {
-          tryAppendFollowingContent({
-            force: state.currentIndex >= state.sentences.length - 1
-          });
+          tryAppendFollowingContent({ force: state.currentIndex >= state.sentences.length - 1 });
         }
       }
 
-      ui.updatePlaybackState({
-        isPlaying: true,
-        currentIndex: state.currentIndex,
-        total: state.sentences.length,
-        skippedStats: state.skippedStats
-      });
-
+      syncPlaybackUI(true);
       const activeEngine = resolveActiveEngine();
-      if (activeEngine === 'edge-direct') {
-        speakWithEdgeEngine(activeEngine, sentence, utteranceId);
-      } else {
-        speakViaSystemTts(sentence, utteranceId);
-      }
+      if (activeEngine === 'edge-direct') speakWithEdgeEngine(activeEngine, sentence, utteranceId);
+      else speakViaSystemTts(sentence, utteranceId);
     }
 
     function togglePause() {
@@ -2188,12 +2064,7 @@
         awaitingStreamMore = false;
         edgePlayer.stop();
         safeSendMessage({ type: MSG.STOP_SPEAK });
-        ui.updatePlaybackState({
-          isPlaying: false,
-          currentIndex: state.currentIndex,
-          total: state.sentences.length,
-          skippedStats: state.skippedStats
-        });
+        syncPlaybackUI(false);
       } else if (state.status === 'paused') {
         if (state.finished) {
           state.finished = false;
@@ -2205,9 +2076,8 @@
 
     function replayFromIndex(targetIndex) {
       if (state.status === 'loading' || state.sentences.length === 0) return;
-      const clamped = Math.max(0, Math.min(state.sentences.length - 1, targetIndex));
       state.finished = false;
-      state.currentIndex = clamped;
+      state.currentIndex = Math.max(0, Math.min(state.sentences.length - 1, targetIndex));
       edgePlayer.stop();
       safeSendMessage({ type: MSG.STOP_SPEAK });
       speakCurrentSentence({ forceScroll: state.mode !== 'summary' });
@@ -2224,62 +2094,57 @@
       ) {
         tryAppendFollowingContent({ force: true });
       }
-      const nextIdx = Math.max(0, Math.min(state.sentences.length - 1, state.currentIndex + delta));
-      state.currentIndex = nextIdx;
+      state.currentIndex = Math.max(0, Math.min(state.sentences.length - 1, state.currentIndex + delta));
       if (state.status === 'playing') {
         speakCurrentSentence({ forceScroll: true });
       } else {
         if (state.mode === 'summary') {
-          if (typeof ui.updateSummaryActiveSentence === 'function') {
-            ui.updateSummaryActiveSentence(state.currentIndex);
-          }
+          ui.updateSummaryActiveSentence?.(state.currentIndex);
         } else {
-          const sentence = state.sentences[state.currentIndex];
-          const ranges = getLiveRangesForSentence(
-            sentence,
-            sentence.globalStart,
-            sentence.globalEnd,
-            state.currentIndex
+          const s = state.sentences[state.currentIndex];
+          highlighter.highlightSentence(
+            getLiveRangesForSentence(s, s.globalStart, s.globalEnd, state.currentIndex),
+            { scroll: true, forceScroll: true }
           );
-          highlighter.highlightSentence(ranges, { scroll: true, forceScroll: true });
         }
-        ui.updatePlaybackState({
-          isPlaying: false,
-          currentIndex: state.currentIndex,
-          total: state.sentences.length,
-          skippedStats: state.skippedStats
-        });
+        syncPlaybackUI(false);
       }
+    }
+
+    function stopAndSuspendEdgePlayer() {
+      edgePlayer.stop();
+      edgePlayer.clearPrefetchCache?.();
+      edgePlayer.suspend?.();
+      highlighter.clear();
     }
 
     function resetPlaybackState() {
       summaryRequestSeq += 1;
       disconnectActiveLlmPort();
-      state.status = 'idle';
-      state.mode = 'read';
-      state.finished = false;
-      state.utteranceId = null;
-      state.sentences = [];
-      state.segments = [];
-      state.skippedStats = null;
-      state.initialSelectionCount = 0;
-      state.currentIndex = 0;
-      state.noMoreFollowing = false;
-      edgePlayer.stop();
-      if (typeof edgePlayer.clearPrefetchCache === 'function') {
-        edgePlayer.clearPrefetchCache();
-      }
-      if (typeof edgePlayer.suspend === 'function') {
-        edgePlayer.suspend();
-      }
-      highlighter.clear();
-      if (typeof ui.hideSummaryCard === 'function') ui.hideSummaryCard();
+      Object.assign(state, {
+        status: 'idle',
+        mode: 'read',
+        finished: false,
+        utteranceId: null,
+        sentences: [],
+        segments: [],
+        skippedStats: null,
+        initialSelectionCount: 0,
+        currentIndex: 0,
+        noMoreFollowing: false
+      });
+      stopAndSuspendEdgePlayer();
+      ui.hideSummaryCard?.();
       ui.hidePlayer();
     }
 
-    function stopReading() {
+    function stopReading({ clearSnapshot = false } = {}) {
       resetDictionaryAudioState();
-      saveSummarySnapshot();
+      if (clearSnapshot) {
+        lastSummarySnapshot = null;
+      } else {
+        saveSummarySnapshot();
+      }
       const wasLoading = state.status === 'loading';
       resetPlaybackState();
       if (wasLoading && MSG.CANCEL_LLM) {
@@ -2296,23 +2161,11 @@
         state.currentIndex = Math.min(state.currentIndex, state.sentences.length - 1);
       }
       saveSummarySnapshot();
-      edgePlayer.stop();
-      if (typeof edgePlayer.clearPrefetchCache === 'function') {
-        edgePlayer.clearPrefetchCache();
-      }
-      if (typeof edgePlayer.suspend === 'function') {
-        edgePlayer.suspend();
-      }
-      highlighter.clear();
+      stopAndSuspendEdgePlayer();
       if (state.mode === 'summary' && typeof ui.updateSummaryActiveSentence === 'function') {
         ui.updateSummaryActiveSentence(-1);
       }
-      ui.updatePlaybackState({
-        isPlaying: false,
-        currentIndex: state.currentIndex,
-        total: state.sentences.length,
-        skippedStats: state.skippedStats
-      });
+      syncPlaybackUI(false);
       ui.showToast('朗读完成');
     }
 
@@ -2323,24 +2176,13 @@
           msg.eventType === 'interrupted' ||
           msg.eventType === 'cancelled'
         ) {
-          dictUtteranceId = null;
-          isDictAudioActive = false;
-          if (typeof ui.setDictionarySpeakingKey === 'function') {
-            ui.setDictionarySpeakingKey('');
-          }
+          clearDictSpeakingUI();
           return;
         }
         if (msg.eventType === 'error') {
-          dictUtteranceId = null;
-          isDictAudioActive = false;
-          if (typeof ui.setDictionarySpeakingKey === 'function') {
-            ui.setDictionarySpeakingKey('');
-          }
+          clearDictSpeakingUI();
           if (typeof console !== 'undefined' && typeof console.debug === 'function') {
-            console.debug(
-              '[ChromeReader] Dictionary system TTS error:',
-              msg.errorMessage || 'unknown'
-            );
+            console.debug('[ChromeReader] Dictionary system TTS error:', msg.errorMessage || 'unknown');
           }
           ui.showToast('发音失败，请检查网络或切换语音引擎');
           return;
@@ -2352,16 +2194,10 @@
 
       if (msg.eventType === 'interrupted' || msg.eventType === 'cancelled') {
         if (msg.utteranceId != null && msg.utteranceId !== state.utteranceId) return;
-        // Interrupted by another tab or external stop
         edgePlayer.stop();
         state.status = 'paused';
         state.utteranceId = null;
-        ui.updatePlaybackState({
-          isPlaying: false,
-          currentIndex: state.currentIndex,
-          total: state.sentences.length,
-          skippedStats: state.skippedStats
-        });
+        syncPlaybackUI(false);
         return;
       }
 
@@ -2392,40 +2228,36 @@
     let lastReportedSelectionState = false;
 
     function hasValidSelection() {
-      // 1. Native DOM selection
       const sel = typeof win.getSelection === 'function' ? win.getSelection() : null;
-      if (sel && !sel.isCollapsed && (typeof sel.rangeCount !== 'number' || sel.rangeCount > 0)) {
-        if (normalizeSelectedText(sel.toString()).length > 0) {
+      if (
+        sel &&
+        !sel.isCollapsed &&
+        (typeof sel.rangeCount !== 'number' || sel.rangeCount > 0) &&
+        normalizeSelectedText(sel.toString()).length > 0
+      ) {
+        return true;
+      }
+
+      const activeEl = doc && doc.activeElement;
+      if (isVisibleFormInput(activeEl)) {
+        const { selectionStart: start, selectionEnd: end } = activeEl;
+        if (
+          typeof start === 'number' &&
+          typeof end === 'number' &&
+          end > start &&
+          normalizeSelectedText(String(activeEl.value || '').slice(start, end)).length > 0
+        ) {
           return true;
         }
       }
 
-      // 2. Visible form input selection (<input> / <textarea>)
-      const activeEl = doc && doc.activeElement;
-      if (isVisibleFormInput(activeEl)) {
-        const start = activeEl.selectionStart;
-        const end = activeEl.selectionEnd;
-        if (typeof start === 'number' && typeof end === 'number' && end > start) {
-          const inputSel = String(activeEl.value || '').slice(start, end);
-          if (normalizeSelectedText(inputSel).length > 0) {
-            return true;
-          }
-        }
-      }
-
-      // 3. Rich doc editor custom selection (e.g. Feishu Docs / Notion)
       if (isRichDocSite()) {
         const customEls = findCustomSelectedElements();
         if (customEls.length > 0) {
-          const customText = customEls.map((el) => getElementText(el)).join(' ');
-          if (normalizeSelectedText(customText).length > 0) {
-            return true;
-          }
-        } else if (findCustomSelectionOverlayRect()) {
-          return true;
+          return normalizeSelectedText(customEls.map((el) => getElementText(el)).join(' ')).length > 0;
         }
+        return Boolean(findCustomSelectionOverlayRect());
       }
-
       return false;
     }
 
@@ -2435,8 +2267,9 @@
         selectionMenuSyncTimer = null;
       }
       const hasSelection = hasValidSelection();
-      const shouldForce = force || (forceIfSelected && hasSelection);
-      if (!shouldForce && hasSelection === lastReportedSelectionState) return hasSelection;
+      if (!(force || (forceIfSelected && hasSelection)) && hasSelection === lastReportedSelectionState) {
+        return hasSelection;
+      }
       lastReportedSelectionState = hasSelection;
       safeSendMessage({ type: MSG.UPDATE_SELECTION_STATE, hasSelection });
       return hasSelection;
@@ -2451,12 +2284,7 @@
     }
 
     function checkSelectionButton() {
-      if (!settings.showSelectionButton) {
-        ui.hideSelectionButton();
-        return;
-      }
-      // Don't show button inside real visible <input> or <textarea>
-      if (isVisibleFormInput(doc.activeElement)) {
+      if (!settings.showSelectionButton || isVisibleFormInput(doc.activeElement)) {
         ui.hideSelectionButton();
         return;
       }
@@ -2474,8 +2302,7 @@
           ui.hideSelectionButton();
           return;
         }
-        const rects = range.getClientRects();
-        const lastRect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
+        const lastRect = getRangeEndRect(range);
         if (lastRect && (lastRect.width > 0 || lastRect.height > 0)) {
           const vis = getSelectionActionVisibility(rawSelText);
           ui.showSelectionButton(lastRect.right + 8, lastRect.bottom + 8, {
@@ -2489,23 +2316,21 @@
         }
       }
 
-      // Fallback for custom-selection editors (Feishu Docs, Notion, etc.)
       const customInfo = findCustomSelectionInfo();
       if (customInfo) {
         const { rect: customRect, elements: customEls } = customInfo;
-        const customText = normalizeSelectedText(
-          customEls.map((el) => getElementText(el)).join(' ')
-        );
+        const customText = normalizeSelectedText(customEls.map((el) => getElementText(el)).join(' '));
         if (customEls.length > 0 && !customText) {
           ui.hideSelectionButton();
           return;
         }
         const vis = getSelectionActionVisibility(customText);
+        const allOn = customEls.length === 0;
         ui.showSelectionButton(customRect.right + 8, customRect.bottom + 8, {
-          showRead: customEls.length === 0 ? true : vis.showRead,
-          showSummary: customEls.length === 0 ? true : vis.showSummary,
-          showTranslate: customEls.length === 0 ? true : vis.showTranslate,
-          showDictionary: customEls.length === 0 ? false : vis.showDictionary,
+          showRead: allOn ? true : vis.showRead,
+          showSummary: allOn ? true : vis.showSummary,
+          showTranslate: allOn ? true : vis.showTranslate,
+          showDictionary: allOn ? false : vis.showDictionary,
           anchorTop: customRect.top
         });
         return;
@@ -2514,101 +2339,86 @@
       ui.hideSelectionButton();
     }
 
-    // Use capture phase on window so rich editors (like Feishu Docs) calling stopPropagation() cannot block us
-    win.addEventListener(
+    const listenerAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+    const boundDomListeners = [];
+    let disposed = false;
+
+    function addManagedListener(target, type, handler, options) {
+      if (!target || typeof target.addEventListener !== 'function') return;
+      const baseOpts =
+        options === true ? { capture: true } : options && typeof options === 'object' ? { ...options } : {};
+      const opts = { ...baseOpts };
+      if (listenerAbortController) {
+        Object.defineProperty(opts, 'signal', {
+          value: listenerAbortController.signal,
+          enumerable: false,
+          configurable: true
+        });
+      }
+      target.addEventListener(type, handler, opts);
+      boundDomListeners.push({ target, type, handler, capture: Boolean(baseOpts.capture) });
+    }
+
+    const scheduleSelectionButtonCheck = (delayMs) => {
+      if (!settings.showSelectionButton) return;
+      if (selectionTimer) cancelTimeout(selectionTimer);
+      selectionTimer = scheduleTimeout(checkSelectionButton, delayMs);
+    };
+
+    addManagedListener(
+      win,
       'mouseup',
       (e) => {
         if (e.target && e.target.id === 'chrome-reader-host') return;
         syncSelectionContextMenu();
-        if (!settings.showSelectionButton) return;
-        if (selectionTimer) cancelTimeout(selectionTimer);
-        selectionTimer = scheduleTimeout(checkSelectionButton, 80);
+        scheduleSelectionButtonCheck(80);
       },
       true
     );
-
-    doc.addEventListener('selectionchange', () => {
+    addManagedListener(doc, 'selectionchange', () => {
       scheduleSelectionMenuSync(160);
-      if (!settings.showSelectionButton) return;
-      if (selectionTimer) cancelTimeout(selectionTimer);
-      selectionTimer = scheduleTimeout(checkSelectionButton, 180);
+      scheduleSelectionButtonCheck(180);
     });
-
-    win.addEventListener(
-      'contextmenu',
-      () => {
-        syncSelectionContextMenu({ forceIfSelected: true });
-      },
-      true
-    );
-
-    win.addEventListener(
-      'keyup',
-      () => {
-        scheduleSelectionMenuSync(160);
-      },
-      true
-    );
-
-    win.addEventListener(
-      'focus',
-      () => {
-        scheduleSelectionMenuSync(160);
-      },
-      true
-    );
-
-    win.addEventListener(
+    addManagedListener(win, 'contextmenu', () => syncSelectionContextMenu({ forceIfSelected: true }), true);
+    addManagedListener(win, 'keyup', () => scheduleSelectionMenuSync(160), true);
+    addManagedListener(win, 'focus', () => scheduleSelectionMenuSync(160), true);
+    addManagedListener(
+      win,
       'mousedown',
       (e) => {
         if (e.target && e.target.id === 'chrome-reader-host') return;
-        if (e && e.button === 2) {
-          syncSelectionContextMenu();
-        }
+        if (e && e.button === 2) syncSelectionContextMenu();
         ui.hideSelectionButton();
       },
       true
     );
-
-    win.addEventListener(
-      'scroll',
-      () => {
-        ui.hideSelectionButton();
-      },
-      { capture: true, passive: true }
-    );
-
-    win.addEventListener(
+    addManagedListener(win, 'scroll', () => ui.hideSelectionButton(), { capture: true, passive: true });
+    addManagedListener(
+      win,
       'keydown',
       (e) => {
         if (e.key !== 'Escape') return;
-        if (typeof ui.isPopoverOpen === 'function' && ui.isPopoverOpen()) {
-          if (typeof ui.closePopover === 'function') ui.closePopover();
+        if (ui.isPopoverOpen?.()) {
+          ui.closePopover?.();
           return;
         }
-        if (typeof ui.isDictionaryOpen === 'function' && ui.isDictionaryOpen()) {
-          if (typeof e.preventDefault === 'function') e.preventDefault();
-          if (typeof e.stopPropagation === 'function') e.stopPropagation();
-          if (typeof ui.hideDictionaryCard === 'function') {
-            ui.hideDictionaryCard({ notify: true });
-          }
+        if (ui.isDictionaryOpen?.()) {
+          e.preventDefault?.();
+          e.stopPropagation?.();
+          ui.hideDictionaryCard?.({ notify: true });
           return;
         }
         if (state.status === 'idle' || state.finished) return;
         const activeEl = doc && doc.activeElement;
         const inReaderHost = Boolean(
-          activeEl &&
-            (activeEl.id === 'chrome-reader-host' ||
-              (typeof activeEl.closest === 'function' && activeEl.closest('#chrome-reader-host')))
+          activeEl && (activeEl.id === 'chrome-reader-host' || activeEl.closest?.('#chrome-reader-host'))
         );
-        if (state.status === 'playing' || state.status === 'loading' || inReaderHost) {
-          stopReading();
-        }
+        if (state.status === 'playing' || state.status === 'loading' || inReaderHost) stopReading();
       },
       true
     );
 
-    win.addEventListener('pagehide', () => {
+    function pauseForPageHide() {
       if (selectionTimer) {
         cancelTimeout(selectionTimer);
         selectionTimer = null;
@@ -2622,142 +2432,139 @@
         lastReportedSelectionState = false;
         safeSendMessage({ type: MSG.UPDATE_SELECTION_STATE, hasSelection: false });
       }
-      if (state.status !== 'idle') {
-        stopReading();
-      }
-      if (typeof edgePlayer.dispose === 'function') {
-        edgePlayer.dispose();
-      }
-      if (typeof ui.dispose === 'function') {
-        ui.dispose();
-      }
-    });
+      if (state.status !== 'idle') stopReading();
+      edgePlayer.dispose?.();
+    }
 
-    win.addEventListener('pageshow', (e) => {
-      if (e && e.persisted) {
-        loadSettings();
-      }
+    addManagedListener(win, 'pagehide', (e) => (e && e.persisted ? pauseForPageHide() : dispose()));
+
+    function handleRouteChange() {
+      const nextKey = getCanonicalPageKey();
+      if (nextKey === lastKnownPageKey) return;
+      lastKnownPageKey = nextKey;
+      lastSummarySnapshot = null;
+      cancelDictionaryLookup();
+      if (state.status !== 'idle') stopReading({ clearSnapshot: true });
+    }
+
+    addManagedListener(win, 'popstate', handleRouteChange);
+    addManagedListener(win, 'pageshow', (e) => {
+      if (e && e.persisted) loadSettings();
     });
 
     // Listen to messages from background / popup
-    chromeApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    const runInActiveFrame = (message, fn) => {
+      const isFocusedFrame = doc.hasFocus();
+      const isTopFrame = win === win.top;
+      const allowClipboardFallback = isFocusedFrame || (Boolean(message.fromPopup) && isTopFrame);
+      if (isFocusedFrame || isTopFrame) {
+        fn({ allowClipboardFallback, isFocusedFrame });
+      }
+    };
+
+    const onRuntimeMessage = (message, _sender, sendResponse) => {
       if (!message || !message.type) return false;
-      if (message.type === MSG.START_READ_SELECTION) {
-        // When all_frames is true, only let the focused frame (or top frame) handle & show empty toast
-        const isFocusedFrame = doc.hasFocus();
-        const isTopFrame = win === win.top;
-        const allowClipboardFallback = isFocusedFrame || (Boolean(message.fromPopup) && isTopFrame);
-        if (isFocusedFrame || isTopFrame) {
-          startReadingCurrentSelection({
-            allowClipboardFallback,
-            silentIfEmpty: !allowClipboardFallback
-          });
-        }
+      const { type } = message;
+      if (type === MSG.START_READ_SELECTION) {
+        runInActiveFrame(message, ({ allowClipboardFallback }) =>
+          startReadingCurrentSelection({ allowClipboardFallback, silentIfEmpty: !allowClipboardFallback })
+        );
         sendResponse({ ok: true });
         return false;
       }
-      if (message.type === MSG.START_SUMMARY_SELECTION) {
-        const isFocusedFrame = doc.hasFocus();
-        const isTopFrame = win === win.top;
-        const allowClipboardFallback = isFocusedFrame || (Boolean(message.fromPopup) && isTopFrame);
-        if (isFocusedFrame || isTopFrame) {
-          startSummaryReading({
-            scope: 'selection',
-            allowClipboardFallback,
-            silentIfEmpty: !allowClipboardFallback
-          });
-        }
+      if (type === MSG.START_SUMMARY_SELECTION || type === MSG.START_TRANSLATE_SELECTION) {
+        const task = type === MSG.START_TRANSLATE_SELECTION ? 'translate' : 'summary';
+        runInActiveFrame(message, ({ allowClipboardFallback }) =>
+          startSummaryReading({ scope: 'selection', task, allowClipboardFallback, silentIfEmpty: !allowClipboardFallback })
+        );
         sendResponse({ ok: true });
         return false;
       }
-      if (message.type === MSG.START_SUMMARY_PAGE) {
+      if (type === MSG.START_SUMMARY_PAGE || type === MSG.START_TRANSLATE_PAGE) {
         if (win === win.top) {
-          startSummaryReading({ scope: 'page', task: 'summary', silentIfEmpty: false });
-        }
-        sendResponse({ ok: true });
-        return false;
-      }
-      if (message.type === MSG.START_TRANSLATE_SELECTION) {
-        const isFocusedFrame = doc.hasFocus();
-        const isTopFrame = win === win.top;
-        const allowClipboardFallback = isFocusedFrame || (Boolean(message.fromPopup) && isTopFrame);
-        if (isFocusedFrame || isTopFrame) {
           startSummaryReading({
-            scope: 'selection',
-            task: 'translate',
-            allowClipboardFallback,
-            silentIfEmpty: !allowClipboardFallback
+            scope: 'page',
+            task: type === MSG.START_TRANSLATE_PAGE ? 'translate' : 'summary',
+            silentIfEmpty: false
           });
         }
         sendResponse({ ok: true });
         return false;
       }
-      if (message.type === MSG.START_TRANSLATE_PAGE) {
-        if (win === win.top) {
-          startSummaryReading({ scope: 'page', task: 'translate', silentIfEmpty: false });
-        }
+      if (type === MSG.START_DICTIONARY_SELECTION) {
+        runInActiveFrame(message, ({ isFocusedFrame }) =>
+          startDictionaryLookup({ silentIfEmpty: !isFocusedFrame })
+        );
         sendResponse({ ok: true });
         return false;
       }
-      if (message.type === MSG.START_DICTIONARY_SELECTION) {
-        const isFocusedFrame = doc.hasFocus();
-        const isTopFrame = win === win.top;
-        if (isFocusedFrame || isTopFrame) {
-          startDictionaryLookup({ silentIfEmpty: !isFocusedFrame });
-        }
-        sendResponse({ ok: true });
-        return false;
-      }
-      if (message.type === MSG.TOGGLE_PAUSE) {
+      if (type === MSG.TOGGLE_PAUSE) {
         togglePause();
         sendResponse({ ok: true });
         return false;
       }
-      if (message.type === MSG.GET_PLAYBACK_STATUS) {
+      if (type === MSG.GET_PLAYBACK_STATUS) {
         if (win === win.top || state.status !== 'idle') {
+          const validSnap = getValidSummarySnapshot();
           sendResponse({
             ok: true,
             status: state.status,
             mode: state.mode,
             currentIndex: state.currentIndex,
             total: state.sentences.length,
-            hasLastSummary: Boolean(lastSummarySnapshot && lastSummarySnapshot.sentences.length > 0),
-            lastSummaryTitle: lastSummarySnapshot ? lastSummarySnapshot.title : ''
+            hasLastSummary: Boolean(validSnap),
+            lastSummaryTitle: validSnap ? validSnap.title : ''
           });
         }
         return false;
       }
-      if (message.type === MSG.RESTORE_LAST_SUMMARY) {
-        if (win === win.top) {
-          sendResponse({ ok: restoreLastSummary() });
-        }
+      if (type === MSG.RESTORE_LAST_SUMMARY) {
+        if (win === win.top) sendResponse({ ok: restoreLastSummary() });
         return false;
       }
-      if (message.type === MSG.REMOTE_CONTROL) {
+      if (type === MSG.REMOTE_CONTROL) {
         if (message.action === 'togglePause') {
           togglePause();
         } else if (message.action === 'stop') {
           stopReading();
+          cancelDictionaryLookup();
+          if (typeof ui.hideDictionaryCard === 'function') ui.hideDictionaryCard({ notify: false });
         }
         sendResponse({ ok: true, status: state.status });
         return false;
       }
-      if (message.type === MSG.TTS_EVENT) {
+      if (type === MSG.TTS_EVENT) {
         handleTtsEvent(message);
-        return false;
       }
       return false;
-    });
+    };
+    chromeApi.runtime.onMessage.addListener(onRuntimeMessage);
 
     // Sync settings updated from popup or another tab using the unified handler
-    chromeApi.storage.onChanged.addListener((changes, areaName) => {
+    const onStorageChanged = (changes, areaName) => {
       if (areaName !== 'sync') return;
       const patch = {};
       for (const [k, v] of Object.entries(changes)) {
         patch[k] = v.newValue === undefined ? DEFAULT_SETTINGS[k] : v.newValue;
       }
       applySettingsPatch(patch, { persist: false });
-    });
+    };
+    chromeApi.storage.onChanged.addListener(onStorageChanged);
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      pauseForPageHide();
+      disconnectActiveLlmPort();
+      ui.dispose?.();
+      safeCall(() => listenerAbortController?.abort());
+      while (boundDomListeners.length > 0) {
+        const { target, type, handler, capture } = boundDomListeners.pop();
+        safeCall(() => target?.removeEventListener?.(type, handler, capture));
+      }
+      safeCall(() => chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage));
+      safeCall(() => chromeApi?.storage?.onChanged?.removeListener?.(onStorageChanged));
+    }
 
     loadSettings();
 
@@ -2791,7 +2598,8 @@
       handleTtsEvent,
       checkSelectionButton,
       hasValidSelection,
-      syncSelectionContextMenu
+      syncSelectionContextMenu,
+      dispose
     };
   }
 

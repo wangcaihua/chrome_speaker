@@ -2,154 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const defaults = require('../shared/defaults.js');
+const { createDomEnvironment } = require('./helpers/dom-mock.js');
 
-function createClassList() {
-  const set = new Set();
-  return {
-    add(...cls) {
-      for (const c of cls) set.add(c);
-    },
-    remove(...cls) {
-      for (const c of cls) set.delete(c);
-    },
-    toggle(c, force) {
-      if (force === undefined) {
-        if (set.has(c)) {
-          set.delete(c);
-          return false;
-        }
-        set.add(c);
-        return true;
-      }
-      if (force) set.add(c);
-      else set.delete(c);
-      return Boolean(force);
-    },
-    contains(c) {
-      return set.has(c);
-    }
-  };
-}
-
+const { MockElement } = createDomEnvironment({ omitLayoutMethods: true });
 function createMockNode(tagName, id = '') {
-  const listeners = {};
-  const children = [];
-  const attrs = {};
-  let _innerHTML = '';
-  const node = {
-    tagName: String(tagName || 'div').toUpperCase(),
-    id,
-    type: '',
-    title: '',
-    value: '',
-    checked: false,
-    selectedIndex: -1,
-    parentNode: null,
-    style: {},
-    classList: createClassList(),
-    _className: '',
-    get className() {
-      return this._className;
-    },
-    set className(v) {
-      this._className = String(v);
-      for (const part of this._className.split(/\s+/).filter(Boolean)) {
-        this.classList.add(part);
-      }
-    },
-    textContent: '',
-    children,
-    get firstChild() {
-      return children[0] || null;
-    },
-    get options() {
-      return children.filter((c) => c.tagName === 'OPTION');
-    },
-    get innerHTML() {
-      return _innerHTML;
-    },
-    set innerHTML(html) {
-      _innerHTML = String(html);
-      children.length = 0;
-      if (!html) return;
-      // Parse elements with id="..." so shadow.querySelector('#...') works cleanly
-      const idRe = /<([a-z0-9-]+)([^>]*)\bid="([^"]+)"([^>]*)>/gi;
-      let match;
-      while ((match = idRe.exec(_innerHTML))) {
-        const child = createMockNode(match[1], match[3]);
-        child.parentNode = node;
-        children.push(child);
-      }
-    },
-    setAttribute(k, v) {
-      attrs[k] = String(v);
-    },
-    getAttribute(k) {
-      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
-    },
-    appendChild(child) {
-      child.parentNode = node;
-      children.push(child);
-      return child;
-    },
-    removeChild(child) {
-      const idx = children.indexOf(child);
-      if (idx >= 0) {
-        children.splice(idx, 1);
-        child.parentNode = null;
-      }
-      return child;
-    },
-    remove() {
-      node._removed = true;
-    },
-    addEventListener(type, fn) {
-      if (!listeners[type]) listeners[type] = [];
-      listeners[type].push(fn);
-    },
-    dispatch(type, event = {}) {
-      const ev = {
-        preventDefault() {
-          ev.defaultPrevented = true;
-        },
-        stopPropagation() {
-          ev.propagationStopped = true;
-        },
-        target: node,
-        ...event
-      };
-      for (const fn of listeners[type] || []) {
-        fn(ev);
-      }
-      return ev;
-    },
-    attachShadow() {
-      const shadowChildren = [];
-      const shadow = {
-        children: shadowChildren,
-        appendChild(child) {
-          shadowChildren.push(child);
-          return child;
-        },
-        querySelector(sel) {
-          if (!sel.startsWith('#')) return null;
-          const targetId = sel.slice(1);
-          const stack = [...shadowChildren];
-          while (stack.length > 0) {
-            const cur = stack.shift();
-            if (cur.id === targetId) return cur;
-            if (cur.children && cur.children.length > 0) {
-              stack.push(...cur.children);
-            }
-          }
-          return null;
-        }
-      };
-      node.shadowRoot = shadow;
-      return shadow;
-    }
-  };
-  return node;
+  return new MockElement(tagName, { id });
 }
 
 function setupDomEnv({ existingHost = null } = {}) {
@@ -2062,6 +1919,163 @@ test('Packet P3-A [P3-6]: showSelectionButton hides selection button instead of 
 
     ui.dispose();
   } finally {
+    env.cleanup();
+  }
+});
+
+test('P2-16: layout preferences use chrome.storage.local instead of host localStorage, and skipSpecs are DOM-built without innerHTML interpolation', () => {
+  const env = setupDomEnv();
+  const prevChrome = global.chrome;
+  try {
+    let localStorageReads = 0;
+    let localStorageWrites = 0;
+    global.window.localStorage = {
+      getItem: () => {
+        localStorageReads += 1;
+        return null;
+      },
+      setItem: () => {
+        localStorageWrites += 1;
+      }
+    };
+
+    const extStore = {};
+    global.chrome = {
+      storage: {
+        local: {
+          get: (key, cb) => {
+            const out = {};
+            if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(extStore, key)) {
+              out[key] = extStore[key];
+            }
+            cb && cb(out);
+          },
+          set: (obj) => {
+            Object.assign(extStore, obj);
+            return Promise.resolve();
+          }
+        }
+      }
+    };
+
+    // Inject malicious-looking HTML in SKIP_OPTION_SPECS label to verify no innerHTML interpolation
+    const prevDefaults = global.window.ChromeReaderDefaults;
+    global.window.ChromeReaderDefaults = {
+      ...prevDefaults,
+      SKIP_OPTION_SPECS: [
+        { key: 'skipCode', elId: 'opt-code', label: '跳过<img src=x onerror=1>代码', defaultValue: true }
+      ]
+    };
+
+    const ReaderUI = loadReaderUI();
+    const ui1 = new ReaderUI({});
+    ui1.showPlayer();
+
+    // Verify skipSpecs were NOT interpolated into player.innerHTML
+    assert.equal(
+      ui1.els.player.innerHTML.includes('<img src=x onerror=1>'),
+      false,
+      'skipSpecs label must NOT be interpolated into player.innerHTML'
+    );
+    assert.equal(
+      ui1.els.player.innerHTML.includes('cr-opt-code'),
+      false,
+      'skipSpecs input id must NOT be interpolated into player.innerHTML'
+    );
+    assert.ok(ui1.els.optCode, 'skipCode checkbox must still be created via DOM API');
+
+    // Save layout preference -> must write to chrome.storage.local, NOT host window.localStorage
+    ui1._saveLayoutPref({ leftRatio: 0.2, topRatio: 0.4, bodyHeight: 240 });
+    assert.equal(localStorageReads, 0, 'Must NOT read host window.localStorage when chrome.storage.local exists');
+    assert.equal(localStorageWrites, 0, 'Must NOT write host window.localStorage when chrome.storage.local exists');
+    assert.deepEqual(extStore.cr_ui_layout_v1, { leftRatio: 0.2, topRatio: 0.4, bodyHeight: 240 });
+
+    // New instance restores layout from chrome.storage.local without touching host localStorage
+    const ui2 = new ReaderUI({});
+    ui2.showPlayer();
+    assert.equal(localStorageReads, 0);
+    assert.equal(ui2.els.player.style.left, `${Math.round(0.2 * (global.window.innerWidth || 1280))}px`);
+
+    ui1.dispose();
+    ui2.dispose();
+  } finally {
+    global.chrome = prevChrome;
+    env.cleanup();
+  }
+});
+
+test('R2 P2-5: async layout preference load merges pre-load dirty patch without losing fields and skips apply during active drag/resize', () => {
+  const env = setupDomEnv();
+  const prevChrome = global.chrome;
+  try {
+    let pendingGetCb = null;
+    const setCalls = [];
+    const extStore = { cr_ui_layout_v1: { leftRatio: 0.1, topRatio: 0.2, bodyHeight: 280 } };
+
+    global.chrome = {
+      storage: {
+        local: {
+          get: (_key, cb) => {
+            pendingGetCb = cb;
+          },
+          set: (obj) => {
+            setCalls.push(obj);
+            Object.assign(extStore, obj);
+            return Promise.resolve();
+          }
+        }
+      }
+    };
+
+    const ReaderUI = loadReaderUI();
+
+    // Case A: User saves position patch BEFORE async get returns -> merges with stored bodyHeight & does not snap back
+    const ui1 = new ReaderUI({});
+    ui1.showPlayer();
+    assert.equal(typeof pendingGetCb, 'function');
+
+    ui1.els.player.style.left = '640px';
+    ui1.els.player.style.top = '400px';
+    ui1._saveLayoutPref({ leftRatio: 0.5, topRatio: 0.5 });
+
+    // Now async get callback resolves with stored preference containing bodyHeight: 280
+    pendingGetCb({ cr_ui_layout_v1: { leftRatio: 0.1, topRatio: 0.2, bodyHeight: 280 } });
+
+    assert.deepEqual(
+      extStore.cr_ui_layout_v1,
+      { leftRatio: 0.5, topRatio: 0.5, bodyHeight: 280 },
+      'Merged layout pref must preserve stored bodyHeight and keep newer dirty patch fields'
+    );
+    assert.equal(
+      ui1.els.player.style.left,
+      '640px',
+      'Async restore must not pull player back to stale stored left after user saved new position'
+    );
+    assert.equal(
+      ui1.els.player.style.top,
+      '400px',
+      'Async restore must not pull player back to stale stored top after user saved new position'
+    );
+    ui1.dispose();
+
+    // Case B: Async get callback returns while user is actively dragging -> skips _applyLayoutPref
+    pendingGetCb = null;
+    const ui2 = new ReaderUI({});
+    ui2.showPlayer();
+    ui2.els.player.style.left = '500px';
+    ui2.els.player.style.top = '300px';
+    ui2._activeDragCleanup = () => {};
+    pendingGetCb({ cr_ui_layout_v1: { leftRatio: 0.1, topRatio: 0.2, bodyHeight: 260 } });
+    assert.equal(
+      ui2.els.player.style.left,
+      '500px',
+      'Must skip _applyLayoutPref while _activeDragCleanup is active'
+    );
+    assert.equal(ui2._layoutPrefCache.bodyHeight, 260);
+    ui2._activeDragCleanup = null;
+    ui2.dispose();
+  } finally {
+    global.chrome = prevChrome;
     env.cleanup();
   }
 });

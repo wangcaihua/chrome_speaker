@@ -1,96 +1,48 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import esbuild from 'esbuild';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { loadSrcModule } from './helpers/load-src.mjs';
+import { installDomGlobals, withGlobals } from './helpers/dom-mock.mjs';
+import {
+  createNoopHighlighters,
+  createObsidianMock,
+  createRealCm6View
+} from './helpers/obsidian-mocks.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const { EditorState } = require('@codemirror/state');
 
-// Bundle controller, cm6-highlighter, popup-panel, and settings-helpers together
-// with a lightweight obsidian shim to test real cross-module integration.
-const obsidianShimPlugin = {
-  name: 'obsidian-shim',
-  setup(build) {
-    build.onResolve({ filter: /^obsidian$/ }, () => ({
-      path: 'obsidian',
-      namespace: 'obsidian-shim'
-    }));
-    build.onLoad({ filter: /.*/, namespace: 'obsidian-shim' }, () => ({
-      contents: `
-        class MarkdownView {}
-        class Notice { constructor(msg) { this.msg = msg; } }
-        class Plugin {}
-        class PluginSettingTab {}
-        class Setting {}
-        module.exports = { MarkdownView, Notice, Plugin, PluginSettingTab, Setting };
-      `,
-      loader: 'js'
-    }));
-  }
-};
+const { obsidianStub: obsidianShim } = createObsidianMock();
 
-async function loadTsBundle(entryRel) {
-  const built = await esbuild.build({
-    entryPoints: [path.resolve(__dirname, entryRel)],
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'node',
-    external: ['@codemirror/state', '@codemirror/view', 'ws'],
-    plugins: [obsidianShimPlugin]
-  });
-  const mod = { exports: {} };
-  const fn = new Function('exports', 'require', 'module', built.outputFiles[0].text);
-  fn(mod.exports, require, mod);
-  return mod.exports;
+function loadTsBundle(entryRel) {
+  return loadSrcModule(entryRel, { mocks: { obsidian: obsidianShim } });
 }
 
-const { ObsidianReaderController } = await loadTsBundle('../src/controller.ts');
-const { CM6Highlighter, readerHighlightField } = await loadTsBundle('../src/cm6-highlighter.ts');
-const { createDefaultSettings, sanitizeSettings, createSerialSaver } = await loadTsBundle(
+const { ObsidianReaderController } = loadTsBundle('../src/controller.ts');
+const { CM6Highlighter, readerHighlightField } = loadTsBundle('../src/cm6-highlighter.ts');
+const { createDefaultSettings, sanitizeSettings, createSerialSaver } = loadTsBundle(
   '../src/settings-helpers.ts'
 );
-const { registerSharedGlobals, unregisterSharedGlobals, ChromeReaderDefaults } = await loadTsBundle(
+const { registerSharedGlobals, unregisterSharedGlobals, ChromeReaderDefaults } = loadTsBundle(
   '../src/shared-bridge.ts'
 );
 
-function createMockCm6View(docText, selFrom = 0, selTo = 0) {
-  let state = EditorState.create({
-    doc: docText,
-    selection: { anchor: selFrom, head: selTo },
-    extensions: [readerHighlightField]
+const createMockCm6View = (docText, selFrom = 0, selTo = 0) =>
+  createRealCm6View(EditorState, readerHighlightField, docText, {
+    selFrom,
+    selTo,
+    filterEffects: true
   });
-  const dispatches = [];
+
+function createNoopEdgePlayer(overrides = {}) {
   return {
-    dom: { isConnected: true },
-    get state() {
-      return state;
-    },
-    dispatch(trSpec) {
-      dispatches.push(trSpec);
-      // Apply effects (both single StateEffect and StateEffect[] as in real CM6)
-      const rawEffects = Array.isArray(trSpec.effects)
-        ? trSpec.effects
-        : trSpec.effects
-          ? [trSpec.effects]
-          : [];
-      const effects = rawEffects.filter((e) => e && e.is);
-      state = state.update({ effects }).state;
-    },
-    getDecorations() {
-      const decos = state.field(readerHighlightField);
-      const out = [];
-      const iter = decos.iter();
-      while (iter.value) {
-        out.push({ from: iter.from, to: iter.to, className: iter.value.spec.class });
-        iter.next();
-      }
-      return out;
-    },
-    dispatches
+    setVolume() {},
+    stop() {},
+    prefetch() {},
+    clearPrefetchCache() {},
+    suspend() {},
+    dispose() {},
+    ...overrides
   };
 }
 
@@ -138,26 +90,7 @@ function createStubUI() {
 }
 
 test('E2E-1: Markdown extraction -> Controller -> Edge offline circuit-breaker -> System fallback -> real CM6 dual-layer highlight', () => {
-  // Ensure minimal browser globals for CM6Highlighter theme & scroll listeners
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
-  globalThis.document = {
-    documentElement: {
-      attrs: {},
-      setAttribute(k, v) {
-        this.attrs[k] = v;
-      },
-      removeAttribute(k) {
-        delete this.attrs[k];
-      }
-    },
-    body: { classList: { contains: () => true } }
-  };
-  globalThis.window = {
-    addEventListener() {},
-    removeEventListener() {}
-  };
-
+  const env = installDomGlobals({ dark: true });
   try {
     const md = [
       '---',
@@ -172,28 +105,17 @@ test('E2E-1: Markdown extraction -> Controller -> Edge offline circuit-breaker -
       file: { path: 'notes/e2e.md' },
       editor: { cm: cmView, getValue: () => md, getSelection: () => md }
     };
-    const app = {
-      workspace: {
-        getActiveViewOfType: () => mdView
-      }
-    };
+    const app = { workspace: { getActiveViewOfType: () => mdView } };
 
     const ui = createStubUI();
     const cm6Highlighter = new CM6Highlighter();
     const systemSpoken = [];
 
-    const edgePlayer = {
-      setVolume() {},
-      stop() {},
-      prefetch() {},
-      clearPrefetchCache() {},
-      suspend() {},
-      dispose() {},
+    const edgePlayer = createNoopEdgePlayer({
       speak(_text, _opts, callbacks) {
-        // Simulate offline Edge error to trigger circuit-breaker fallback
         callbacks.onError({ offline: true, message: 'WS_CONNECT_ERROR' });
       }
-    };
+    });
 
     const systemPlayer = {
       getVoices: () => [{ voiceName: 'Tingting', label: 'Tingting (zh-CN)', lang: 'zh-CN' }],
@@ -201,11 +123,8 @@ test('E2E-1: Markdown extraction -> Controller -> Edge offline circuit-breaker -
       stop() {},
       speak(text, _opts, callbacks) {
         systemSpoken.push(text);
-        // Trigger word boundary on "核心算法"
         const wordIdx = text.indexOf('核心算法');
-        if (wordIdx >= 0) {
-          callbacks.onWord(wordIdx, 4);
-        }
+        if (wordIdx >= 0) callbacks.onWord(wordIdx, 4);
       }
     };
 
@@ -221,24 +140,16 @@ test('E2E-1: Markdown extraction -> Controller -> Edge offline circuit-breaker -
         edgePlayer,
         systemPlayer,
         cm6Highlighter,
-        previewHighlighter: {
-          applyTheme() {},
-          setAutoCenter() {},
-          startWatchingUserScroll() {},
-          stopWatchingUserScroll() {},
-          clear() {}
-        },
+        previewHighlighter: createNoopHighlighters().previewHighlighter,
         ui
       }
     });
 
     controller.startReadFromSelection(true);
 
-    // Edge failed offline -> automatically fell back to systemPlayer
     assert.equal(systemSpoken.length, 1);
     assert.equal(systemSpoken[0], '第一句包含 核心算法 的描述。');
 
-    // Real CM6 DecorationSet should contain both sentence and word marks mapped to original MD
     const decos = cmView.getDecorations();
     const sentDeco = decos.find((d) => d.className === 'cr-cm-sentence');
     const wordDeco = decos.find((d) => d.className === 'cr-cm-word');
@@ -248,8 +159,7 @@ test('E2E-1: Markdown extraction -> Controller -> Edge offline circuit-breaker -
 
     controller.dispose();
   } finally {
-    globalThis.document = prevDoc;
-    globalThis.window = prevWin;
+    env.restore();
   }
 });
 
@@ -318,30 +228,9 @@ test('E2E-2: Real SSE ReadableStream -> ChromeReaderLlmClient -> Controller.star
       onSaveSettings: async () => {},
       deps: {
         edgeDirectClient: { getVoices: () => [], probeConnection: async () => ({ ok: true }) },
-        edgePlayer: {
-          setVolume() {},
-          stop() {},
-          prefetch() {},
-          clearPrefetchCache() {},
-          suspend() {},
-          dispose() {}
-        },
+        edgePlayer: createNoopEdgePlayer(),
         systemPlayer,
-        cm6Highlighter: {
-          applyTheme() {},
-          setAutoCenter() {},
-          startWatchingUserScroll() {},
-          stopWatchingUserScroll() {},
-          clear() {},
-          dispose() {}
-        },
-        previewHighlighter: {
-          applyTheme() {},
-          setAutoCenter() {},
-          startWatchingUserScroll() {},
-          stopWatchingUserScroll() {},
-          clear() {}
-        },
+        ...createNoopHighlighters(),
         ui
       }
     });
@@ -384,32 +273,13 @@ test('E2E-3: Serialized settings persistence + sanitization + controller cache i
     },
     deps: {
       edgeDirectClient: { getVoices: () => [], probeConnection: async () => ({ ok: true }) },
-      edgePlayer: {
-        setVolume() {},
-        stop() {},
-        prefetch() {},
+      edgePlayer: createNoopEdgePlayer({
         clearPrefetchCache() {
           clearPrefetchCount += 1;
-        },
-        suspend() {},
-        dispose() {}
-      },
+        }
+      }),
       systemPlayer: { getVoices: () => [], onVoicesChanged: () => () => {}, stop() {} },
-      cm6Highlighter: {
-        applyTheme() {},
-        setAutoCenter() {},
-        startWatchingUserScroll() {},
-        stopWatchingUserScroll() {},
-        clear() {},
-        dispose() {}
-      },
-      previewHighlighter: {
-        applyTheme() {},
-        setAutoCenter() {},
-        startWatchingUserScroll() {},
-        stopWatchingUserScroll() {},
-        clear() {}
-      },
+      ...createNoopHighlighters(),
       ui: createStubUI()
     }
   });
@@ -426,29 +296,8 @@ test('E2E-3: Serialized settings persistence + sanitization + controller cache i
 });
 
 test('E2E-4: CM6 full playback completion -> finished status & decoration clear -> togglePause replay from sentence 0', () => {
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
-  const winListeners = new Map();
-  globalThis.document = {
-    documentElement: {
-      attrs: {},
-      setAttribute(k, v) {
-        this.attrs[k] = v;
-      },
-      removeAttribute(k) {
-        delete this.attrs[k];
-      }
-    },
-    body: { classList: { contains: () => true } }
-  };
-  globalThis.window = {
-    addEventListener(ev, fn) {
-      winListeners.set(ev, fn);
-    },
-    removeEventListener(ev, fn) {
-      if (winListeners.get(ev) === fn) winListeners.delete(ev);
-    }
-  };
+  const env = installDomGlobals({ dark: true });
+  const winListeners = env.winListeners;
 
   try {
     const md = '第一句测试。第二句结尾。';
@@ -471,26 +320,14 @@ test('E2E-4: CM6 full playback completion -> finished status & decoration clear 
       onStatusChange: (st) => statusHistory.push({ ...st }),
       deps: {
         edgeDirectClient: { getVoices: () => [], probeConnection: async () => ({ ok: true }) },
-        edgePlayer: {
-          setVolume() {},
-          stop() {},
-          prefetch() {},
-          clearPrefetchCache() {},
-          suspend() {},
-          dispose() {},
+        edgePlayer: createNoopEdgePlayer({
           speak(text, _opts, cbs) {
             speakCalls.push({ text, cbs });
           }
-        },
+        }),
         systemPlayer: { getVoices: () => [], onVoicesChanged: () => () => {}, stop() {} },
         cm6Highlighter,
-        previewHighlighter: {
-          applyTheme() {},
-          setAutoCenter() {},
-          startWatchingUserScroll() {},
-          stopWatchingUserScroll() {},
-          clear() {}
-        },
+        previewHighlighter: createNoopHighlighters().previewHighlighter,
         ui
       }
     });
@@ -498,7 +335,7 @@ test('E2E-4: CM6 full playback completion -> finished status & decoration clear 
     controller.startReadFromSelection(true);
     assert.equal(speakCalls.length, 1);
     assert.equal(cmView.getDecorations().length, 1);
-    assert.equal(winListeners.has('wheel'), true, 'scroll watcher should be active during playback');
+    assert.equal(winListeners.get('wheel')?.size, 1, 'scroll watcher should be active during playback');
 
     // Finish both sentences
     speakCalls[0].cbs.onEnd();
@@ -507,7 +344,7 @@ test('E2E-4: CM6 full playback completion -> finished status & decoration clear 
 
     // After finish: decorations cleared, wheel listener removed, finished=true emitted
     assert.equal(cmView.getDecorations().length, 0, 'CM6 decorations should be cleared on finish');
-    assert.equal(winListeners.has('wheel'), false, 'wheel listener must be removed on finish');
+    assert.equal(winListeners.get('wheel')?.size ?? 0, 0, 'wheel listener must be removed on finish');
     const lastStatus = statusHistory[statusHistory.length - 1];
     assert.equal(lastStatus.active, true);
     assert.equal(lastStatus.isPlaying, false);
@@ -518,220 +355,17 @@ test('E2E-4: CM6 full playback completion -> finished status & decoration clear 
     assert.equal(speakCalls.length, 3);
     assert.equal(speakCalls[2].text, '第一句测试。');
     assert.equal(cmView.getDecorations().length, 1, 'CM6 highlight must be restored on replay');
-    assert.equal(winListeners.has('wheel'), true, 'wheel listener must be re-attached on replay');
+    assert.equal(winListeners.get('wheel')?.size, 1, 'wheel listener must be re-attached on replay');
 
     controller.dispose();
   } finally {
-    globalThis.document = prevDoc;
-    globalThis.window = prevWin;
+    env.restore();
   }
 });
 
-function createFakeDomForReaderUI() {
-  class FakeClassList {
-    constructor() {
-      this._set = new Set();
-    }
-    add(...names) {
-      for (const n of names) this._set.add(n);
-    }
-    remove(...names) {
-      for (const n of names) this._set.delete(n);
-    }
-    toggle(name, force) {
-      if (force === undefined) {
-        if (this._set.has(name)) {
-          this._set.delete(name);
-          return false;
-        }
-        this._set.add(name);
-        return true;
-      }
-      if (force) this._set.add(name);
-      else this._set.delete(name);
-      return Boolean(force);
-    }
-    contains(name) {
-      return this._set.has(name);
-    }
-  }
-
-  class FakeElement {
-    constructor(tagName) {
-      this.tagName = String(tagName || 'DIV').toUpperCase();
-      this.id = '';
-      this._className = '';
-      this.classList = new FakeClassList();
-      this.style = {};
-      this.attributes = {};
-      this.children = [];
-      this.parentNode = null;
-      this.parentElement = null;
-      this.listeners = {};
-      this._textContent = '';
-      this._innerHTML = '';
-      this.disabled = false;
-      this.title = '';
-      this.type = '';
-      this.value = '';
-      this.checked = false;
-      this.shadowRoot = null;
-      this.isConnected = true;
-    }
-    get className() {
-      return this._className;
-    }
-    set className(val) {
-      this._className = String(val || '');
-      this.classList._set = new Set(this._className.split(/\s+/).filter(Boolean));
-    }
-    get firstChild() {
-      return this.children[0] || null;
-    }
-    get options() {
-      return this.children.filter((c) => c.tagName === 'OPTION');
-    }
-    get textContent() {
-      if (this.children.length > 0) {
-        return this._textContent + this.children.map((c) => c.textContent).join('');
-      }
-      return this._textContent;
-    }
-    set textContent(val) {
-      this._textContent = String(val ?? '');
-      this.children = [];
-    }
-    get innerHTML() {
-      return this._innerHTML;
-    }
-    set innerHTML(html) {
-      this._innerHTML = String(html || '');
-      this.children = [];
-      const idMatches = [...this._innerHTML.matchAll(/<([a-z0-9-]+)[^>]*\bid="([^"]+)"/gi)];
-      for (const m of idMatches) {
-        const child = new FakeElement(m[1]);
-        child.id = m[2];
-        this.appendChild(child);
-      }
-    }
-    appendChild(child) {
-      child.parentNode = this;
-      child.parentElement = this;
-      this.children.push(child);
-      return child;
-    }
-    removeChild(child) {
-      const idx = this.children.indexOf(child);
-      if (idx >= 0) {
-        this.children.splice(idx, 1);
-        child.parentNode = null;
-        child.parentElement = null;
-      }
-      return child;
-    }
-    remove() {
-      if (this.parentNode) this.parentNode.removeChild(this);
-    }
-    setAttribute(k, v) {
-      this.attributes[k] = String(v);
-    }
-    getAttribute(k) {
-      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
-    }
-    removeAttribute(k) {
-      delete this.attributes[k];
-    }
-    addEventListener(evt, fn) {
-      if (!this.listeners[evt]) this.listeners[evt] = [];
-      this.listeners[evt].push(fn);
-    }
-    removeEventListener(evt, fn) {
-      if (!this.listeners[evt]) return;
-      this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
-    }
-    click() {
-      const ev = {
-        target: this,
-        preventDefault() {},
-        stopPropagation() {},
-        composedPath: () => [this]
-      };
-      for (const fn of this.listeners.click || []) fn(ev);
-    }
-    getBoundingClientRect() {
-      return { left: 20, top: 20, right: 320, bottom: 220, width: 300, height: 200 };
-    }
-    attachShadow() {
-      const shadow = new FakeElement('SHADOW-ROOT');
-      this.shadowRoot = shadow;
-      return shadow;
-    }
-    querySelector(sel) {
-      return this.querySelectorAll(sel)[0] || null;
-    }
-    querySelectorAll(sel) {
-      const out = [];
-      const match = (el) => {
-        if (sel.startsWith('#')) return el.id === sel.slice(1);
-        if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
-        if (sel.startsWith('[') && sel.endsWith(']')) {
-          const inner = sel.slice(1, -1);
-          if (inner.includes('=')) {
-            const [k, rawVal] = inner.split('=');
-            const v = rawVal.replace(/^["']|["']$/g, '');
-            return el.getAttribute(k) === v;
-          }
-          return el.getAttribute(inner) !== null;
-        }
-        return false;
-      };
-      const walk = (node) => {
-        for (const c of node.children || []) {
-          if (match(c)) out.push(c);
-          walk(c);
-        }
-      };
-      walk(this);
-      return out;
-    }
-  }
-
-  const body = new FakeElement('body');
-  const documentElement = new FakeElement('html');
-  const doc = {
-    body,
-    documentElement,
-    activeElement: null,
-    listeners: {},
-    createElement: (tag) => new FakeElement(tag),
-    getElementById: (id) => body.querySelector(`#${id}`),
-    hasFocus: () => true,
-    addEventListener(evt, fn) {
-      if (!this.listeners[evt]) this.listeners[evt] = [];
-      this.listeners[evt].push(fn);
-    },
-    removeEventListener(evt, fn) {
-      if (!this.listeners[evt]) return;
-      this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
-    }
-  };
-  return { document: doc, body };
-}
-
 test('E2E-5: CM6 selection -> getSelectionActionVisibility -> real SSE dictionary lookup -> ReaderUI card -> silent prefetch -> word/example TTS click -> dispose cleanup', async () => {
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
+  const env = installDomGlobals();
   const prevFetch = globalThis.fetch;
-
-  const { document: fakeDoc } = createFakeDomForReaderUI();
-  globalThis.document = fakeDoc;
-  globalThis.window = {
-    innerWidth: 1280,
-    innerHeight: 800,
-    getSelection: () => ({ isCollapsed: true, rangeCount: 0, toString: () => '' }),
-    addEventListener() {},
-    removeEventListener() {}
-  };
   registerSharedGlobals();
 
   const dictPayload = {
@@ -958,7 +592,198 @@ test('E2E-5: CM6 selection -> getSelectionActionVisibility -> real SSE dictionar
   } finally {
     unregisterSharedGlobals();
     globalThis.fetch = prevFetch;
-    globalThis.document = prevDoc;
-    globalThis.window = prevWin;
+    env.restore();
+  }
+});
+
+test('E2E-7 (R2 P1-12): Full lifecycle ObsidianReaderPlugin.onload -> ReaderPopupPanel -> Controller -> ReaderUI', async () => {
+  const env = installDomGlobals({ dark: true });
+  const prevNav = globalThis.navigator;
+  const dom = { doc: env.document, win: env.window };
+  const mock = createObsidianMock({ delegateDomEvents: true });
+
+  let cm6UpdateListenerCb = null;
+  const cmViewMock = {
+    EditorView: {
+      decorations: { from: () => ({}) },
+      scrollIntoView: () => ({}),
+      updateListener: {
+        of(cb) {
+          cm6UpdateListenerCb = cb;
+          return { _updateListener: cb };
+        }
+      }
+    },
+    Decoration: {
+      none: { map: () => ({}) },
+      mark: () => ({})
+    }
+  };
+
+  const { default: ObsidianReaderPlugin } = loadSrcModule('../src/main.ts', {
+    mocks: { obsidian: mock.obsidianStub, '@codemirror/view': cmViewMock },
+    fresh: true
+  });
+
+  const cmView = createMockCm6View('第一句完整测试。第二句完整测试。', 0, 0);
+  const makeLifecycleView = (mode, cm, previewEl = null) =>
+    new mock.FakeMarkdownView({
+      mode,
+      file: { path: 'e2e-lifecycle.md' },
+      cm,
+      fullText: '第一句完整测试。第二句完整测试。',
+      previewMode: { containerEl: previewEl },
+      containerEl: { ownerDocument: dom.doc },
+      actionDoc: dom.doc
+    });
+  const mdView = makeLifecycleView('source', cmView);
+  const workspaceHandlers = new Map();
+  let activeView = mdView;
+  const app = {
+    workspace: {
+      onLayoutReady(cb) {
+        cb();
+      },
+      on(name, cb) {
+        if (!workspaceHandlers.has(name)) workspaceHandlers.set(name, []);
+        workspaceHandlers.get(name).push(cb);
+        return { name, cb };
+      },
+      iterateAllLeaves(fn) {
+        fn({ view: mdView });
+      },
+      getActiveViewOfType() {
+        return activeView;
+      }
+    }
+  };
+
+  const origError = console.error;
+  console.error = () => {};
+
+  try {
+    const plugin = new ObsidianReaderPlugin(app);
+    await plugin.onload();
+    const domEvents = plugin._domEvents;
+    const statusBarEl = plugin._statusBarEl;
+    const findCmd = (id) => plugin._commands.find((c) => c.id === id);
+
+    // Verify header button attached and clickable -> opens ReaderPopupPanel
+    assert.equal(mdView._actions.length, 1, 'Header action button must be attached on layout ready');
+    mdView._actions[0]._onClick({ stopPropagation() {} });
+    assert.ok(dom.doc.body.querySelector('#obsidian-reader-popup-host'), 'Header button must open ReaderPopupPanel');
+
+    // Trigger active-leaf-change, layout-change, css-change
+    for (const h of workspaceHandlers.get('active-leaf-change') || []) h();
+    for (const h of workspaceHandlers.get('layout-change') || []) h();
+    for (const h of workspaceHandlers.get('css-change') || []) h();
+
+    // open-config-panel command toggles panel closed when header button exists, and works when activeView is null
+    findCmd('open-config-panel').callback();
+    activeView = null;
+    findCmd('open-config-panel').callback();
+    activeView = mdView;
+
+    // Escape closes popupPanel first
+    const keyupHandler = domEvents.find((e) => e.target === dom.doc && e.event === 'keyup').cb;
+    keyupHandler({ key: 'Escape' });
+
+    // Clicking ribbon icon starts reading -> statusBarEl shows active reading state
+    Object.assign(plugin.controller.edgePlayer, createNoopEdgePlayer({ speak: () => {} }));
+
+    plugin._ribbonCb();
+    assert.equal(plugin.controller.isRunning(), true, 'Ribbon click must start reading');
+    assert.equal(statusBarEl.style.display, 'inline-flex');
+    assert.ok(statusBarEl.text.includes('朗读中'), `Expected status bar reading text, got: ${statusBarEl.text}`);
+
+    // CM6 updateListener forwards docChanged updates to controller
+    assert.equal(typeof cm6UpdateListenerCb, 'function');
+    cm6UpdateListenerCb({
+      docChanged: true,
+      view: cmView,
+      changes: {
+        iterChangedRanges: (fn) => fn(0, 0, 0, 2),
+        mapPos: (p) => p + 2
+      }
+    });
+
+    // Clicking status bar toggles pause -> statusBarEl shows paused
+    const statusClick = domEvents.find((e) => e.target === statusBarEl && e.event === 'click').cb;
+    statusClick();
+    assert.ok(statusBarEl.text.includes('已暂停'));
+
+    // Clicking ribbon while running toggles pause back to playing
+    plugin._ribbonCb();
+    assert.ok(statusBarEl.text.includes('朗读中'));
+
+    // Escape while running (and popup closed) stops controller
+    keyupHandler({ key: 'Escape' });
+    assert.equal(plugin.controller.isRunning(), false);
+    assert.equal(statusBarEl.style.display, 'none');
+
+    // Mouseup debounce & mousedown ignore overlay / hide selection button
+    const mouseupHandler = domEvents.find((e) => e.target === dom.doc && e.event === 'mouseup').cb;
+    const mousedownHandler = domEvents.find((e) => e.target === dom.doc && e.event === 'mousedown').cb;
+    mouseupHandler({ target: { id: 'chrome-reader-host' } }); // ignored overlay
+    mouseupHandler({ target: { id: 'editor-line' } }); // schedules 120ms timer
+    await new Promise((r) => setTimeout(r, 140));
+    mousedownHandler({ target: { id: 'editor-line' }, button: 0 });
+
+    // Preview context menu "复制" failure triggers Notice('复制失败')
+    const previewEl = dom.doc.createElement('div');
+    const previewChild = dom.doc.createElement('p');
+    previewEl.appendChild(previewChild);
+    activeView = makeLifecycleView('preview', null, previewEl);
+    dom.win.getSelection = () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'selected preview text',
+      getRangeAt: () => ({
+        commonAncestorContainer: previewChild,
+        cloneRange() {
+          return this;
+        }
+      })
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          writeText: () => Promise.reject(new Error('clipboard denied'))
+        }
+      },
+      configurable: true
+    });
+    const ctxHandler = domEvents.find((e) => e.target === dom.doc && e.event === 'contextmenu').cb;
+    ctxHandler({ target: previewChild, preventDefault() {}, stopPropagation() {} });
+    const copyItem = mock.menus[mock.menus.length - 1]?.items.find((i) => i.title === '复制');
+    assert.ok(copyItem, 'Preview selection context menu must include 复制 item');
+    copyItem.onClickFn();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(mock.notices.includes('复制失败'), 'Failed clipboard copy must show Notice("复制失败")');
+
+    // Plugin helper methods: saveSettings, getSystemVoices, probeEdgeConnection, updateSettings error
+    await plugin.saveSettings();
+    assert.ok(Array.isArray(plugin.getSystemVoices()));
+    plugin.controller.edgeDirectClient.probeConnection = async () => ({ ok: true, latencyMs: 12 });
+    const probeRes = await plugin.probeEdgeConnection();
+    assert.equal(probeRes.ok, true);
+
+    plugin._failSave = true;
+    await assert.rejects(() => plugin.updateSettings({ rate: 1.5 }));
+    plugin._failSave = false;
+
+    // Schedule another selectionTimer right before onunload to exercise timer cleanup
+    mouseupHandler({ target: { id: 'editor-line' } });
+    plugin.onunload();
+    assert.equal(mdView._actions[0].isConnected, false, 'onunload must remove header action buttons');
+  } finally {
+    console.error = origError;
+    unregisterSharedGlobals();
+    if (prevNav === undefined) {
+      delete globalThis.navigator;
+    } else {
+      Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+    }
+    env.restore();
   }
 });

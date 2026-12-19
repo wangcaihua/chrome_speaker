@@ -37,7 +37,7 @@ cd chrome_speaker
 
 1. 打开 Chrome 访问 `chrome://extensions/`
 2. 打开右上角 **开发者模式（Developer mode）**
-3. 点击 **加载已解压的扩展程序（Load unpacked）**，选择本项目根目录
+3. 点击 **加载已解压的扩展程序（Load unpacked）**，选择本项目根目录(也就是刚clone下来的chrome_speaker)
 4. （可选）如需在本地 `file://` 页面试用，点击扩展「详细信息」开启 **允许访问文件网址**
 
 ### 3. 开始使用

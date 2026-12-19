@@ -1,8 +1,6 @@
 (function (globalScope) {
   function clearElement(el) {
-    while (el.firstChild) {
-      el.removeChild(el.firstChild);
-    }
+    while (el.firstChild) el.removeChild(el.firstChild);
   }
 
   function initPopup(deps = {}) {
@@ -22,55 +20,51 @@
       MSG,
       LOCAL_STORAGE_KEYS
     } = defaults;
-    const apiKeyStorageKey =
-      (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
-    const apiKeysMapKey =
-      (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEYS_BY_PROVIDER) || 'cr_llm_api_keys';
+    const apiKeyStorageKey = (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEY) || 'cr_llm_api_key';
+    const apiKeysMapKey = (LOCAL_STORAGE_KEYS && LOCAL_STORAGE_KEYS.LLM_API_KEYS_BY_PROVIDER) || 'cr_llm_api_keys';
     const llmMaxTokensLimit = (defaults && defaults.LLM_MAX_TOKENS_LIMIT) || 8192;
 
+    const byId = (id) => doc.getElementById(id);
     const els = {
-      restoreSummaryBtn: doc.getElementById('btn-restore-summary'),
-      openPdfViewerBtn: doc.getElementById('btn-open-pdf-viewer'),
-      openLocalPdfBtn: doc.getElementById('btn-open-local-pdf'),
-      globalPlayerBar: doc.getElementById('global-player-bar'),
-      globalPlayerTitle: doc.getElementById('global-player-title'),
-      globalPauseBtn: doc.getElementById('btn-global-pause'),
-      globalStopBtn: doc.getElementById('btn-global-stop'),
-      globalFocusBtn: doc.getElementById('btn-global-focus'),
-      actionError: doc.getElementById('action-error'),
-      engineSelect: doc.getElementById('engine-select'),
-      edgeStatus: doc.getElementById('edge-status'),
-      edgeTestBtn: doc.getElementById('btn-test-edge'),
-      privacyHint: doc.getElementById('privacy-hint'),
-      voiceSelect: doc.getElementById('voice-select'),
-      previewVoiceBtn: doc.getElementById('btn-preview-voice'),
-      rateRange: doc.getElementById('rate-range'),
-      rateValue: doc.getElementById('rate-value'),
-      volumeRange: doc.getElementById('volume-range'),
-      volumeValue: doc.getElementById('volume-value'),
-      themeGroup: doc.getElementById('theme-group'),
-      llmBaseUrl: doc.getElementById('llm-base-url'),
-      llmApiKey: doc.getElementById('llm-api-key'),
-      llmModel: doc.getElementById('llm-model'),
-      llmPresets: doc.getElementById('llm-presets'),
-      llmTestBtn: doc.getElementById('btn-test-llm'),
-      llmTestStatus: doc.getElementById('llm-test-status'),
-      llmTemp: doc.getElementById('llm-temp'),
-      llmMaxTokens: doc.getElementById('llm-max-tokens'),
-      llmPrompt: doc.getElementById('llm-prompt'),
-      llmTranslatePrompt: doc.getElementById('llm-translate-prompt'),
-      optCenter: doc.getElementById('opt-center'),
-      optContinue: doc.getElementById('opt-continue'),
-      optSelBtn: doc.getElementById('opt-sel-btn'),
-      optClipboardCompat: doc.getElementById('opt-clipboard-compat'),
-      optPdfAutoOpen: doc.getElementById('opt-pdf-auto-open'),
-      uiThemeSelect: doc.getElementById('ui-theme-select')
+      restoreSummaryBtn: byId('btn-restore-summary'),
+      openPdfViewerBtn: byId('btn-open-pdf-viewer'),
+      openLocalPdfBtn: byId('btn-open-local-pdf'),
+      globalPlayerBar: byId('global-player-bar'),
+      globalPlayerTitle: byId('global-player-title'),
+      globalPauseBtn: byId('btn-global-pause'),
+      globalStopBtn: byId('btn-global-stop'),
+      globalFocusBtn: byId('btn-global-focus'),
+      actionError: byId('action-error'),
+      engineSelect: byId('engine-select'),
+      edgeStatus: byId('edge-status'),
+      edgeTestBtn: byId('btn-test-edge'),
+      privacyHint: byId('privacy-hint'),
+      voiceSelect: byId('voice-select'),
+      previewVoiceBtn: byId('btn-preview-voice'),
+      rateRange: byId('rate-range'),
+      rateValue: byId('rate-value'),
+      volumeRange: byId('volume-range'),
+      volumeValue: byId('volume-value'),
+      themeGroup: byId('theme-group'),
+      llmBaseUrl: byId('llm-base-url'),
+      llmApiKey: byId('llm-api-key'),
+      llmModel: byId('llm-model'),
+      llmPresets: byId('llm-presets'),
+      llmTestBtn: byId('btn-test-llm'),
+      llmTestStatus: byId('llm-test-status'),
+      llmTemp: byId('llm-temp'),
+      llmMaxTokens: byId('llm-max-tokens'),
+      llmPrompt: byId('llm-prompt'),
+      llmTranslatePrompt: byId('llm-translate-prompt'),
+      optCenter: byId('opt-center'),
+      optContinue: byId('opt-continue'),
+      optSelBtn: byId('opt-sel-btn'),
+      optClipboardCompat: byId('opt-clipboard-compat'),
+      optPdfAutoOpen: byId('opt-pdf-auto-open'),
+      uiThemeSelect: byId('ui-theme-select')
     };
 
-    const skipCheckboxEls = SKIP_OPTION_SPECS.map((spec) => ({
-      spec,
-      el: doc.getElementById(spec.elId)
-    }));
+    const skipCheckboxEls = SKIP_OPTION_SPECS.map((spec) => ({ spec, el: byId(spec.elId) }));
 
     let currentSettings = { ...DEFAULT_SETTINGS };
     let systemVoices = [];
@@ -91,11 +85,11 @@
 
     function handleStorageError(err) {
       const msg = String((err && err.message) || err || '');
-      if (/quota/i.test(msg)) {
-        showActionError('设置保存失败：内容超出同步存储容量限制（单项上限 8KB），请精简提示词后重试');
-      } else {
-        showActionError('设置保存失败，请重试');
-      }
+      showActionError(
+        /quota/i.test(msg)
+          ? '设置保存失败：内容超出同步存储容量限制（单项上限 8KB），请精简提示词后重试'
+          : '设置保存失败，请重试'
+      );
     }
 
     function savePatch(patch) {
@@ -103,21 +97,13 @@
       try {
         const res = chromeApi.storage.sync.set(patch);
         if (res && typeof res.then === 'function') {
-          return res.then(
-            () => {
-              clearActionError();
-            },
-            (err) => {
-              handleStorageError(err);
-            }
-          );
+          return res.then(clearActionError, handleStorageError);
         }
         clearActionError();
-        return Promise.resolve();
       } catch (err) {
         handleStorageError(err);
-        return Promise.resolve();
       }
+      return Promise.resolve();
     }
 
     function scheduleDebouncedSave(key, fn) {
@@ -130,9 +116,7 @@
       debounceTimers.set(key, { timer, flush: fn });
     }
 
-    function savePatchDebounced(key, patch) {
-      scheduleDebouncedSave(key, () => savePatch(patch));
-    }
+    const savePatchDebounced = (key, patch) => scheduleDebouncedSave(key, () => savePatch(patch));
 
     function cancelDebouncedSave(key) {
       const existing = debounceTimers.get(key);
@@ -142,22 +126,20 @@
       }
     }
 
-    function savePatchImmediate(key, patch) {
+    const savePatchImmediate = (key, patch) => {
       cancelDebouncedSave(key);
       return savePatch(patch);
-    }
+    };
 
     function flushPendingSaves() {
       if (debounceTimers.size === 0) return Promise.resolve();
-      const entries = Array.from(debounceTimers.entries());
+      const entries = Array.from(debounceTimers.values());
       debounceTimers.clear();
       const promises = [];
-      for (const [, entry] of entries) {
+      for (const entry of entries) {
         clearTimeout(entry.timer);
         const res = entry.flush();
-        if (res && typeof res.then === 'function') {
-          promises.push(res);
-        }
+        if (res && typeof res.then === 'function') promises.push(res);
       }
       return Promise.all(promises);
     }
@@ -190,37 +172,34 @@
       typeof defaults.normalizeEngine === 'function'
         ? defaults.normalizeEngine
         : (engine) => (engine === 'system' ? 'system' : 'edge-direct');
-
     const isEdgeEngine =
       typeof defaults.isEdgeEngine === 'function'
         ? defaults.isEdgeEngine
         : (engine) => normalizeEngine(engine) === 'edge-direct';
 
+    function appendOption(selectEl, value, text) {
+      const opt = doc.createElement('option');
+      opt.value = value;
+      opt.textContent = text;
+      selectEl.appendChild(opt);
+    }
+
     function renderVoiceOptions() {
       const isEdge = isEdgeEngine(currentSettings.ttsEngine);
       clearElement(els.voiceSelect);
-
       if (isEdge) {
         for (const v of edgeVoices) {
-          const opt = doc.createElement('option');
-          opt.value = v.voiceName;
-          opt.textContent = v.label || `${v.voiceName} [${v.lang || ''}]`;
-          els.voiceSelect.appendChild(opt);
+          appendOption(els.voiceSelect, v.voiceName, v.label || `${v.voiceName} [${v.lang || ''}]`);
         }
         els.voiceSelect.value = currentSettings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural';
       } else {
-        const defaultOpt = doc.createElement('option');
-        defaultOpt.value = '';
-        defaultOpt.textContent = '系统默认声音（按语言自动匹配）';
-        els.voiceSelect.appendChild(defaultOpt);
-
+        appendOption(els.voiceSelect, '', '系统默认声音（按语言自动匹配）');
         for (const v of systemVoices) {
-          const opt = doc.createElement('option');
-          opt.value = v.voiceName;
-          const lang = v.lang ? ` [${v.lang}]` : '';
-          const badge = v.remote ? ' (云端)' : '';
-          opt.textContent = `${v.voiceName}${lang}${badge}`;
-          els.voiceSelect.appendChild(opt);
+          appendOption(
+            els.voiceSelect,
+            v.voiceName,
+            `${v.voiceName}${v.lang ? ` [${v.lang}]` : ''}${v.remote ? ' (云端)' : ''}`
+          );
         }
         els.voiceSelect.value = currentSettings.voiceName || '';
       }
@@ -229,82 +208,68 @@
     function updatePrivacyHint() {
       if (!els.privacyHint) return;
       if (isEdgeEngine(currentSettings.ttsEngine)) {
-        els.privacyHint.textContent =
-          '选中文本将发送至微软云端语音服务，涉密内容可切换纯离线系统语音';
+        els.privacyHint.textContent = '选中文本将发送至微软云端语音服务，涉密内容可切换纯离线系统语音';
         els.privacyHint.style.display = 'block';
       } else {
         els.privacyHint.style.display = 'none';
       }
     }
 
+    function setEdgeBadge(text, state = '') {
+      els.edgeStatus.textContent = text;
+      els.edgeStatus.className = state ? `status-badge ${state}` : 'status-badge';
+    }
+
     function checkEdgeHealth() {
       if (!isEdgeEngine(currentSettings.ttsEngine)) {
-        els.edgeStatus.textContent = '纯离线模式';
-        els.edgeStatus.className = 'status-badge';
+        setEdgeBadge('纯离线模式');
         if (els.edgeTestBtn) els.edgeTestBtn.style.display = 'none';
         return;
       }
       if (els.edgeTestBtn) els.edgeTestBtn.style.display = '';
       if (nav && nav.onLine === false) {
-        els.edgeStatus.textContent = '● 网络离线（将回退系统语音）';
-        els.edgeStatus.className = 'status-badge offline';
+        setEdgeBadge('● 网络离线（将回退系统语音）', 'offline');
         return;
       }
-      els.edgeStatus.textContent = '检测中...';
-      els.edgeStatus.className = 'status-badge';
-      chromeApi.runtime.sendMessage(
-        { type: MSG.EDGE_HEALTH, engine: 'edge-direct' },
-        (resp) => {
-          if (!isEdgeEngine(currentSettings.ttsEngine)) return;
-          if (!chromeApi.runtime.lastError && resp && resp.ok && resp.dnrReady !== false) {
-            els.edgeStatus.textContent = '● 插件内置直连就绪';
-            els.edgeStatus.className = 'status-badge online';
-          } else {
-            els.edgeStatus.textContent = '● 直连规则异常（将自动回退）';
-            els.edgeStatus.className = 'status-badge offline';
-          }
+      setEdgeBadge('检测中...');
+      chromeApi.runtime.sendMessage({ type: MSG.EDGE_HEALTH, engine: 'edge-direct' }, (resp) => {
+        if (!isEdgeEngine(currentSettings.ttsEngine)) return;
+        if (!chromeApi.runtime.lastError && resp && resp.ok && resp.dnrReady !== false) {
+          setEdgeBadge('● 插件内置直连就绪', 'online');
+        } else {
+          setEdgeBadge('● 直连规则异常（将自动回退）', 'offline');
         }
-      );
+      });
     }
 
     async function probeEdgeConnection() {
       if (!isEdgeEngine(currentSettings.ttsEngine)) return;
-      const edgeDirectApi =
-        deps.edgeDirect || (typeof globalScope !== 'undefined' && globalScope.ChromeReaderEdgeDirect);
+      const edgeDirectApi = deps.edgeDirect || (typeof globalScope !== 'undefined' && globalScope.ChromeReaderEdgeDirect);
       if (!edgeDirectApi || typeof edgeDirectApi.createDirectEdgeClient !== 'function') {
         checkEdgeHealth();
         return;
       }
       if (els.edgeTestBtn) els.edgeTestBtn.disabled = true;
-      els.edgeStatus.textContent = '探测握手...';
-      els.edgeStatus.className = 'status-badge';
+      setEdgeBadge('探测握手...');
       const client = edgeDirectApi.createDirectEdgeClient({ chromeApi });
       try {
         const res = await client.probeConnection({ timeoutMs: 6000 });
         if (!isEdgeEngine(currentSettings.ttsEngine)) return;
         if (res && res.ok) {
           const ms = typeof res.latencyMs === 'number' ? ` (${res.latencyMs}ms)` : '';
-          els.edgeStatus.textContent = `● 直连已连通${ms}`;
-          els.edgeStatus.className = 'status-badge online';
+          setEdgeBadge(`● 直连已连通${ms}`, 'online');
         } else {
-          els.edgeStatus.textContent = '● 握手失败（将回退系统语音）';
-          els.edgeStatus.className = 'status-badge offline';
+          setEdgeBadge('● 握手失败（将回退系统语音）', 'offline');
         }
       } catch {
-        if (!isEdgeEngine(currentSettings.ttsEngine)) return;
-        els.edgeStatus.textContent = '● 握手失败（将回退系统语音）';
-        els.edgeStatus.className = 'status-badge offline';
+        if (isEdgeEngine(currentSettings.ttsEngine)) setEdgeBadge('● 握手失败（将回退系统语音）', 'offline');
       } finally {
         if (typeof client.dispose === 'function') client.dispose();
         if (els.edgeTestBtn) els.edgeTestBtn.disabled = false;
       }
     }
 
-    if (els.edgeTestBtn) {
-      els.edgeTestBtn.addEventListener('click', () => {
-        probeEdgeConnection();
-      });
-    }
+    if (els.edgeTestBtn) els.edgeTestBtn.addEventListener('click', probeEdgeConnection);
 
     function loadVoices() {
       chromeApi.runtime.sendMessage({ type: MSG.GET_VOICES }, (resp) => {
@@ -313,34 +278,16 @@
           if (!isEdgeEngine(currentSettings.ttsEngine)) renderVoiceOptions();
         }
       });
-
-      chromeApi.runtime.sendMessage(
-        {
-          type: MSG.EDGE_GET_VOICES,
-          engine: 'edge-direct'
-        },
-        (resp) => {
-          if (
-            !chromeApi.runtime.lastError &&
-            resp &&
-            resp.ok &&
-            resp.voices &&
-            resp.voices.length > 0
-          ) {
-            edgeVoices = resp.voices;
-            if (isEdgeEngine(currentSettings.ttsEngine)) renderVoiceOptions();
-          }
+      chromeApi.runtime.sendMessage({ type: MSG.EDGE_GET_VOICES, engine: 'edge-direct' }, (resp) => {
+        if (!chromeApi.runtime.lastError && resp && resp.ok && resp.voices && resp.voices.length > 0) {
+          edgeVoices = resp.voices;
+          if (isEdgeEngine(currentSettings.ttsEngine)) renderVoiceOptions();
         }
-      );
+      });
     }
 
-    function formatRate(val) {
-      return `${Number(val).toFixed(2).replace(/\.00$/, '.0')}x`;
-    }
-
-    function formatVolume(val) {
-      return `${Math.round(Number(val) * 100)}%`;
-    }
+    const formatRate = (val) => `${Number(val).toFixed(2).replace(/\.00$/, '.0')}x`;
+    const formatVolume = (val) => `${Math.round(Number(val) * 100)}%`;
 
     function syncUI(settings) {
       els.engineSelect.value = normalizeEngine(settings.ttsEngine);
@@ -354,24 +301,12 @@
       els.optCenter.checked = settings.autoCenter !== false;
       els.optContinue.checked = Boolean(settings.continueReading);
       els.optSelBtn.checked = settings.showSelectionButton !== false;
-      if (els.optPdfAutoOpen) {
-        els.optPdfAutoOpen.checked = settings.pdfAutoOpen !== false;
-      }
-      if (els.uiThemeSelect) {
-        els.uiThemeSelect.value = settings.uiTheme || 'dark';
-      }
+      if (els.optPdfAutoOpen) els.optPdfAutoOpen.checked = settings.pdfAutoOpen !== false;
+      if (els.uiThemeSelect) els.uiThemeSelect.value = settings.uiTheme || 'dark';
       if (els.llmBaseUrl) els.llmBaseUrl.value = settings.llmBaseUrl || '';
       if (els.llmModel) els.llmModel.value = settings.llmModel || '';
-      if (els.llmTemp) {
-        els.llmTemp.value = String(
-          settings.llmTemperature !== undefined ? settings.llmTemperature : 0.3
-        );
-      }
-      if (els.llmMaxTokens) {
-        els.llmMaxTokens.value = String(
-          settings.llmMaxTokens !== undefined ? settings.llmMaxTokens : 800
-        );
-      }
+      if (els.llmTemp) els.llmTemp.value = String(settings.llmTemperature !== undefined ? settings.llmTemperature : 0.3);
+      if (els.llmMaxTokens) els.llmMaxTokens.value = String(settings.llmMaxTokens !== undefined ? settings.llmMaxTokens : 800);
       if (els.llmPrompt) els.llmPrompt.value = settings.llmSystemPrompt || '';
       if (els.llmTranslatePrompt) els.llmTranslatePrompt.value = settings.llmTranslatePrompt || '';
       renderThemes(settings.highlightTheme || 'amber');
@@ -380,63 +315,41 @@
       checkEdgeHealth();
     }
 
-    // Bind controls
     els.engineSelect.addEventListener('change', () => {
       savePatch({ ttsEngine: els.engineSelect.value });
       renderVoiceOptions();
       updatePrivacyHint();
       checkEdgeHealth();
-      if (isEdgeEngine(currentSettings.ttsEngine)) {
-        loadVoices();
-      }
+      if (isEdgeEngine(currentSettings.ttsEngine)) loadVoices();
     });
 
     els.voiceSelect.addEventListener('change', () => {
-      if (isEdgeEngine(currentSettings.ttsEngine)) {
-        savePatch({ edgeVoiceName: els.voiceSelect.value });
-      } else {
-        savePatch({ voiceName: els.voiceSelect.value });
-      }
+      const key = isEdgeEngine(currentSettings.ttsEngine) ? 'edgeVoiceName' : 'voiceName';
+      savePatch({ [key]: els.voiceSelect.value });
     });
 
-    els.rateRange.addEventListener('input', () => {
-      const val = parseFloat(els.rateRange.value);
-      els.rateValue.textContent = formatRate(val);
-      savePatchDebounced('rate', { rate: val });
-    });
-
-    els.rateRange.addEventListener('change', () => {
-      const val = parseFloat(els.rateRange.value);
-      els.rateValue.textContent = formatRate(val);
-      savePatchImmediate('rate', { rate: val });
-    });
-
-    els.volumeRange.addEventListener('input', () => {
-      const val = parseFloat(els.volumeRange.value);
-      els.volumeValue.textContent = formatVolume(val);
-      savePatchDebounced('volume', { volume: val });
-    });
-
-    els.volumeRange.addEventListener('change', () => {
-      const val = parseFloat(els.volumeRange.value);
-      els.volumeValue.textContent = formatVolume(val);
-      savePatchImmediate('volume', { volume: val });
-    });
+    const bindRangeSetting = (rangeEl, labelEl, key, fmt) => {
+      const onRange = (immediate) => {
+        const val = parseFloat(rangeEl.value);
+        labelEl.textContent = fmt(val);
+        if (immediate) savePatchImmediate(key, { [key]: val });
+        else savePatchDebounced(key, { [key]: val });
+      };
+      rangeEl.addEventListener('input', () => onRange(false));
+      rangeEl.addEventListener('change', () => onRange(true));
+    };
+    bindRangeSetting(els.rateRange, els.rateValue, 'rate', formatRate);
+    bindRangeSetting(els.volumeRange, els.volumeValue, 'volume', formatVolume);
 
     const bindCheckbox = (el, key) => {
-      if (!el) return;
-      el.addEventListener('change', () => savePatch({ [key]: el.checked }));
+      if (el) el.addEventListener('change', () => savePatch({ [key]: el.checked }));
     };
-
-    for (const { spec, el } of skipCheckboxEls) {
-      bindCheckbox(el, spec.key);
-    }
+    for (const { spec, el } of skipCheckboxEls) bindCheckbox(el, spec.key);
     bindCheckbox(els.optCenter, 'autoCenter');
     bindCheckbox(els.optContinue, 'continueReading');
     bindCheckbox(els.optSelBtn, 'showSelectionButton');
-    if (els.optPdfAutoOpen) {
-      bindCheckbox(els.optPdfAutoOpen, 'pdfAutoOpen');
-    }
+    bindCheckbox(els.optPdfAutoOpen, 'pdfAutoOpen');
+
     if (els.optClipboardCompat) {
       const permsApi = chromeApi.permissions;
       if (permsApi && typeof permsApi.contains === 'function') {
@@ -467,39 +380,32 @@
       });
     }
     if (els.uiThemeSelect) {
-      els.uiThemeSelect.addEventListener('change', () => {
-        savePatch({ uiTheme: els.uiThemeSelect.value });
-      });
+      els.uiThemeSelect.addEventListener('change', () => savePatch({ uiTheme: els.uiThemeSelect.value }));
     }
 
     async function sendActiveTabMessage(payloadOrType) {
       clearActionError();
       await flushPendingSaves();
-      const payload =
-        typeof payloadOrType === 'string' ? { type: payloadOrType } : { ...payloadOrType };
+      const payload = typeof payloadOrType === 'string' ? { type: payloadOrType } : { ...payloadOrType };
       const tabs = await new Promise((resolve) => {
-        chromeApi.tabs.query({ active: true, currentWindow: true }, (result) => resolve(result));
+        chromeApi.tabs.query({ active: true, currentWindow: true }, resolve);
       });
       const tab = tabs && tabs[0];
       if (!tab || typeof tab.id !== 'number') return;
       try {
         await chromeApi.tabs.sendMessage(tab.id, { ...payload, fromPopup: true });
         win.close();
-      } catch (_err) {
+      } catch {
         showActionError('当前页面暂不支持朗读，请刷新页面或切换至普通网页');
       }
     }
 
     const bindTextSetting = (el, key, transform = (v) => v.trim(), opts = {}) => {
       if (!el) return;
-      el.addEventListener('input', () => {
-        savePatchDebounced(key, { [key]: transform(el.value) });
-      });
+      el.addEventListener('input', () => savePatchDebounced(key, { [key]: transform(el.value) }));
       el.addEventListener('change', () => {
         const val = transform(el.value);
-        if (opts.writeBack) {
-          el.value = String(val);
-        }
+        if (opts.writeBack) el.value = String(val);
         savePatchImmediate(key, { [key]: val });
       });
     };
@@ -512,15 +418,11 @@
     let localApiKeysByProvider = {};
     let activeProviderId = 'openai';
 
-    function normalizeBaseUrl(url) {
-      return String(url || '').trim().replace(/\/+$/, '');
-    }
+    const normalizeBaseUrl = (url) => String(url || '').trim().replace(/\/+$/, '');
 
     function detectProviderId(baseUrl) {
       const normalized = normalizeBaseUrl(baseUrl);
-      const matched = llmProviderPresets.find(
-        (p) => p.baseUrl && normalizeBaseUrl(p.baseUrl) === normalized
-      );
+      const matched = llmProviderPresets.find((p) => p.baseUrl && normalizeBaseUrl(p.baseUrl) === normalized);
       return matched ? matched.id : 'custom';
     }
 
@@ -533,9 +435,7 @@
           [apiKeyStorageKey]: activeKey,
           [apiKeysMapKey]: localApiKeysByProvider
         });
-        if (res && typeof res.then === 'function') {
-          return res.catch((err) => handleStorageError(err));
-        }
+        if (res && typeof res.then === 'function') return res.catch(handleStorageError);
       } catch (err) {
         handleStorageError(err);
       }
@@ -546,19 +446,12 @@
       const nextBaseUrl =
         extraPatch.llmBaseUrl !== undefined
           ? extraPatch.llmBaseUrl
-          : els.llmBaseUrl
-            ? els.llmBaseUrl.value.trim()
-            : currentSettings.llmBaseUrl || '';
+          : els.llmBaseUrl ? els.llmBaseUrl.value.trim() : currentSettings.llmBaseUrl || '';
       const nextModel =
         extraPatch.llmModel !== undefined
           ? extraPatch.llmModel
-          : els.llmModel
-            ? els.llmModel.value.trim()
-            : currentSettings.llmModel || '';
-      llmProfiles = {
-        ...llmProfiles,
-        [activeProviderId]: { baseUrl: nextBaseUrl, model: nextModel }
-      };
+          : els.llmModel ? els.llmModel.value.trim() : currentSettings.llmModel || '';
+      llmProfiles = { ...llmProfiles, [activeProviderId]: { baseUrl: nextBaseUrl, model: nextModel } };
       return { ...extraPatch, llmProfiles };
     }
 
@@ -569,35 +462,29 @@
       els.llmTestStatus.title = text;
     }
 
-    if (els.llmBaseUrl) {
-      els.llmBaseUrl.addEventListener('input', () => {
+    const bindProviderInput = (el, key, saveVal) => {
+      if (!el) return;
+      el.addEventListener('input', () => {
         const targetProviderId = activeProviderId;
-        const val = els.llmBaseUrl.value.trim();
-        scheduleDebouncedSave('llmBaseUrl', () => {
+        const val = el.value.trim();
+        scheduleDebouncedSave(key, () => {
           if (activeProviderId !== targetProviderId) return;
-          return savePatch(buildProfilePatch({ llmBaseUrl: val }));
+          return saveVal(val, false);
         });
       });
-      els.llmBaseUrl.addEventListener('change', () => {
-        const val = els.llmBaseUrl.value.trim();
-        savePatchImmediate('llmBaseUrl', buildProfilePatch({ llmBaseUrl: val }));
-      });
-    }
+      el.addEventListener('change', () => saveVal(el.value.trim(), true));
+    };
 
-    if (els.llmModel) {
-      els.llmModel.addEventListener('input', () => {
-        const targetProviderId = activeProviderId;
-        const val = els.llmModel.value.trim();
-        scheduleDebouncedSave('llmModel', () => {
-          if (activeProviderId !== targetProviderId) return;
-          return savePatch(buildProfilePatch({ llmModel: val }));
-        });
-      });
-      els.llmModel.addEventListener('change', () => {
-        const val = els.llmModel.value.trim();
-        savePatchImmediate('llmModel', buildProfilePatch({ llmModel: val }));
-      });
-    }
+    bindProviderInput(els.llmBaseUrl, 'llmBaseUrl', (val, immediate) =>
+      immediate ? savePatchImmediate('llmBaseUrl', buildProfilePatch({ llmBaseUrl: val })) : savePatch(buildProfilePatch({ llmBaseUrl: val }))
+    );
+    bindProviderInput(els.llmModel, 'llmModel', (val, immediate) =>
+      immediate ? savePatchImmediate('llmModel', buildProfilePatch({ llmModel: val })) : savePatch(buildProfilePatch({ llmModel: val }))
+    );
+    bindProviderInput(els.llmApiKey, 'llmApiKey', (val, immediate) => {
+      if (immediate) cancelDebouncedSave('llmApiKey');
+      return saveLocalApiKeyState(val);
+    });
 
     bindTextSetting(els.llmPrompt, 'llmSystemPrompt', (v) => v);
     bindTextSetting(els.llmTranslatePrompt, 'llmTranslatePrompt', (v) => v);
@@ -620,40 +507,16 @@
       { writeBack: true }
     );
 
-    if (els.llmApiKey) {
-      els.llmApiKey.addEventListener('input', () => {
-        const targetProviderId = activeProviderId;
-        const val = els.llmApiKey.value.trim();
-        scheduleDebouncedSave('llmApiKey', () => {
-          if (activeProviderId !== targetProviderId) return;
-          return saveLocalApiKeyState(val);
-        });
-      });
-      els.llmApiKey.addEventListener('change', () => {
-        cancelDebouncedSave('llmApiKey');
-        saveLocalApiKeyState(els.llmApiKey.value.trim());
-      });
-    }
-
-    function captureCurrentProfile() {
-      const curBaseUrl = els.llmBaseUrl ? els.llmBaseUrl.value.trim() : currentSettings.llmBaseUrl || '';
-      const curModel = els.llmModel ? els.llmModel.value.trim() : currentSettings.llmModel || '';
-      const curApiKey = els.llmApiKey ? els.llmApiKey.value.trim() : '';
-      llmProfiles = {
-        ...llmProfiles,
-        [activeProviderId]: { baseUrl: curBaseUrl, model: curModel }
-      };
-      localApiKeysByProvider = {
-        ...localApiKeysByProvider,
-        [activeProviderId]: curApiKey
-      };
-    }
-
     function switchProvider(targetId, presetDefaults) {
       cancelDebouncedSave('llmBaseUrl');
       cancelDebouncedSave('llmModel');
       cancelDebouncedSave('llmApiKey');
-      captureCurrentProfile();
+      const curBaseUrl = els.llmBaseUrl ? els.llmBaseUrl.value.trim() : currentSettings.llmBaseUrl || '';
+      const curModel = els.llmModel ? els.llmModel.value.trim() : currentSettings.llmModel || '';
+      const curApiKey = els.llmApiKey ? els.llmApiKey.value.trim() : '';
+      llmProfiles = { ...llmProfiles, [activeProviderId]: { baseUrl: curBaseUrl, model: curModel } };
+      localApiKeysByProvider = { ...localApiKeysByProvider, [activeProviderId]: curApiKey };
+
       activeProviderId = targetId;
       const saved = llmProfiles[targetId];
       const nextBaseUrl =
@@ -664,24 +527,14 @@
         saved && typeof saved.model === 'string' && saved.model.trim()
           ? saved.model
           : (presetDefaults && presetDefaults.model) || '';
-      const nextApiKey =
-        typeof localApiKeysByProvider[targetId] === 'string'
-          ? localApiKeysByProvider[targetId]
-          : '';
+      const nextApiKey = typeof localApiKeysByProvider[targetId] === 'string' ? localApiKeysByProvider[targetId] : '';
 
       if (els.llmBaseUrl) els.llmBaseUrl.value = nextBaseUrl;
       if (els.llmModel) els.llmModel.value = nextModel;
       if (els.llmApiKey) els.llmApiKey.value = nextApiKey;
 
-      llmProfiles = {
-        ...llmProfiles,
-        [targetId]: { baseUrl: nextBaseUrl, model: nextModel }
-      };
-      savePatchImmediate('llmBaseUrl', {
-        llmBaseUrl: nextBaseUrl,
-        llmModel: nextModel,
-        llmProfiles
-      });
+      llmProfiles = { ...llmProfiles, [targetId]: { baseUrl: nextBaseUrl, model: nextModel } };
+      savePatchImmediate('llmBaseUrl', { llmBaseUrl: nextBaseUrl, llmModel: nextModel, llmProfiles });
       saveLocalApiKeyState(nextApiKey);
       renderLlmPresets(nextBaseUrl);
       setLlmTestStatus('', 'test-status');
@@ -693,12 +546,10 @@
       for (const preset of llmProviderPresets) {
         const btn = doc.createElement('button');
         btn.type = 'button';
-        const isActive = activeProviderId === preset.id;
-        btn.className = `preset-btn${isActive ? ' active' : ''}`;
+        btn.className = `preset-btn${activeProviderId === preset.id ? ' active' : ''}`;
         btn.textContent = preset.label;
         btn.addEventListener('click', () => {
-          if (activeProviderId === preset.id) return;
-          switchProvider(preset.id, preset);
+          if (activeProviderId !== preset.id) switchProvider(preset.id, preset);
         });
         els.llmPresets.appendChild(btn);
       }
@@ -714,9 +565,9 @@
           chromeApi.runtime.sendMessage({ type: MSG.TEST_LLM_CONNECTION }, (r) => {
             if (chromeApi.runtime && chromeApi.runtime.lastError) {
               resolve({ ok: false, error: chromeApi.runtime.lastError.message || '后台无响应' });
-              return;
+            } else {
+              resolve(r);
             }
-            resolve(r);
           });
         });
         if (resp && resp.ok) {
@@ -730,11 +581,7 @@
       }
     }
 
-    if (els.llmTestBtn) {
-      els.llmTestBtn.addEventListener('click', () => {
-        testLlmConnection();
-      });
-    }
+    if (els.llmTestBtn) els.llmTestBtn.addEventListener('click', testLlmConnection);
 
     let previewAudio = null;
     let previewBlobUrl = null;
@@ -744,21 +591,11 @@
 
     function stopVoicePreview() {
       if (previewAudio) {
-        try {
-          previewAudio.pause();
-          previewAudio.onended = null;
-          previewAudio.onerror = null;
-        } catch {
-          // ignore
-        }
+        try { previewAudio.pause(); previewAudio.onended = previewAudio.onerror = null; } catch { /* ignore */ }
         previewAudio = null;
       }
       if (previewBlobUrl && UrlImpl && typeof UrlImpl.revokeObjectURL === 'function') {
-        try {
-          UrlImpl.revokeObjectURL(previewBlobUrl);
-        } catch {
-          // ignore
-        }
+        try { UrlImpl.revokeObjectURL(previewBlobUrl); } catch { /* ignore */ }
         previewBlobUrl = null;
       }
       if (previewClient && typeof previewClient.dispose === 'function') {
@@ -776,8 +613,7 @@
       stopVoicePreview();
       const useEdge = isEdgeEngine(currentSettings.ttsEngine);
       const voiceId = useEdge ? currentSettings.edgeVoiceName || 'zh-CN-XiaoxiaoNeural' : currentSettings.voiceName || '';
-      const isEnglish = /^en-/i.test(voiceId);
-      const sampleText = isEnglish
+      const sampleText = /^en-/i.test(voiceId)
         ? 'Hello, this is a preview of the current voice and speed.'
         : '你好，这是当前音色和语速的试听效果。';
 
@@ -797,8 +633,7 @@
         return;
       }
 
-      const edgeDirectApi =
-        deps.edgeDirect || (typeof globalScope !== 'undefined' && globalScope.ChromeReaderEdgeDirect);
+      const edgeDirectApi = deps.edgeDirect || (typeof globalScope !== 'undefined' && globalScope.ChromeReaderEdgeDirect);
       if (!edgeDirectApi || typeof edgeDirectApi.createDirectEdgeClient !== 'function' || !AudioImpl || !UrlImpl) {
         showActionError('当前环境不支持在线试听');
         return;
@@ -817,84 +652,71 @@
           includeBase64: false
         });
         if (previewClient !== client) return;
-        if (!res || !res.audioBytes) {
-          throw new Error('未返回音频数据');
-        }
-        const blob = new Blob([res.audioBytes], { type: 'audio/mpeg' });
-        previewBlobUrl = UrlImpl.createObjectURL(blob);
+        if (!res || !res.audioBytes) throw new Error('未返回音频数据');
+        previewBlobUrl = UrlImpl.createObjectURL(new Blob([res.audioBytes], { type: 'audio/mpeg' }));
         const audio = new AudioImpl(previewBlobUrl);
         const volNum = Number(currentSettings.volume);
         audio.volume = Math.max(0, Math.min(1, Number.isFinite(volNum) ? volNum : 1));
         previewAudio = audio;
         els.previewVoiceBtn.textContent = '播放中...';
-        audio.onended = () => stopVoicePreview();
-        audio.onerror = () => stopVoicePreview();
+        audio.onended = audio.onerror = stopVoicePreview;
         await audio.play();
-      } catch {
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+          console.debug('[ChromeReader] voice preview failed:', err);
+        }
         stopVoicePreview();
         showActionError('音色试听失败，请检查网络或点击“测通”验证 Edge 连接');
       }
     }
 
-    if (els.previewVoiceBtn) {
-      els.previewVoiceBtn.addEventListener('click', () => {
-        previewSelectedVoice();
-      });
-    }
+    if (els.previewVoiceBtn) els.previewVoiceBtn.addEventListener('click', previewSelectedVoice);
 
     let globalPlaybackTabId = null;
     let globalPlaybackFrameId = 0;
 
+    function resetGlobalPlayerBar() {
+      globalPlaybackTabId = null;
+      globalPlaybackFrameId = 0;
+      if (els.globalPlayerBar) els.globalPlayerBar.style.display = 'none';
+    }
+
     async function refreshGlobalAndRestoreControls() {
-      // 1. Check active global playback tab from background
       if (els.globalPlayerBar && MSG.GET_ACTIVE_PLAYBACK_TAB) {
         chromeApi.runtime.sendMessage({ type: MSG.GET_ACTIVE_PLAYBACK_TAB }, (resp) => {
           if (chromeApi.runtime && chromeApi.runtime.lastError) return;
           if (!resp || !resp.ok || !resp.active || typeof resp.tabId !== 'number') {
-            els.globalPlayerBar.style.display = 'none';
-            globalPlaybackTabId = null;
-            globalPlaybackFrameId = 0;
+            resetGlobalPlayerBar();
             return;
           }
           const targetTabId = resp.tabId;
           const targetFrameId = typeof resp.frameId === 'number' ? resp.frameId : 0;
-          const sendPromise = chromeApi.tabs.sendMessage(
-            targetTabId,
-            { type: MSG.GET_PLAYBACK_STATUS },
-            { frameId: targetFrameId }
-          );
-          Promise.resolve(sendPromise)
+          Promise.resolve(
+            chromeApi.tabs.sendMessage(targetTabId, { type: MSG.GET_PLAYBACK_STATUS }, { frameId: targetFrameId })
+          )
             .then((statusResp) => {
               if (!statusResp || !statusResp.ok || statusResp.status === 'idle') {
-                els.globalPlayerBar.style.display = 'none';
-                globalPlaybackTabId = null;
-                globalPlaybackFrameId = 0;
+                resetGlobalPlayerBar();
                 return;
               }
               globalPlaybackTabId = targetTabId;
               globalPlaybackFrameId = targetFrameId;
               const prefix = statusResp.status === 'paused' ? '⏸ 已暂停：' : '🔊 正在朗读：';
-              if (els.globalPlayerTitle) {
-                els.globalPlayerTitle.textContent = `${prefix}${resp.title || '网页内容'}`;
-              }
-              if (els.globalPauseBtn) {
-                els.globalPauseBtn.textContent = statusResp.status === 'paused' ? '继续' : '暂停';
-              }
+              if (els.globalPlayerTitle) els.globalPlayerTitle.textContent = `${prefix}${resp.title || '网页内容'}`;
+              if (els.globalPauseBtn) els.globalPauseBtn.textContent = statusResp.status === 'paused' ? '继续' : '暂停';
               els.globalPlayerBar.style.display = 'flex';
             })
             .catch(() => {
-              els.globalPlayerBar.style.display = 'none';
+              if (els.globalPlayerBar) els.globalPlayerBar.style.display = 'none';
               globalPlaybackTabId = null;
             });
         });
       }
 
-      // 2. Check if active tab has a restorable summary/translation snapshot
       if (els.restoreSummaryBtn && MSG.GET_PLAYBACK_STATUS) {
         chromeApi.tabs.query({ active: true, currentWindow: true }, (tabs) => {
           const tab = tabs && tabs[0];
           if (!tab || typeof tab.id !== 'number') return;
-          // 2b. Show "Open in Chrome Reader PDF Viewer" button when active tab is a native PDF
           if (els.openPdfViewerBtn && pdfUtils && typeof tab.url === 'string') {
             const stripped = pdfUtils.stripNativeBypassHash(tab.url);
             const isNativePdf =
@@ -909,9 +731,7 @@
               els.openPdfViewerBtn.style.display = 'none';
             }
           }
-          Promise.resolve(
-            chromeApi.tabs.sendMessage(tab.id, { type: MSG.GET_PLAYBACK_STATUS }, { frameId: 0 })
-          )
+          Promise.resolve(chromeApi.tabs.sendMessage(tab.id, { type: MSG.GET_PLAYBACK_STATUS }, { frameId: 0 }))
             .then((statusResp) => {
               if (statusResp && statusResp.ok && statusResp.hasLastSummary && statusResp.status === 'idle') {
                 els.restoreSummaryBtn.textContent = `↩ 恢复上次：${statusResp.lastSummaryTitle || '摘要 / 译读'}`;
@@ -928,100 +748,73 @@
     }
 
     if (els.restoreSummaryBtn) {
-      els.restoreSummaryBtn.addEventListener('click', () => {
-        sendActiveTabMessage({ type: MSG.RESTORE_LAST_SUMMARY });
+      els.restoreSummaryBtn.addEventListener('click', () => sendActiveTabMessage({ type: MSG.RESTORE_LAST_SUMMARY }));
+    }
+
+    function requestOpenPdfViewer(payload, fallbackErrMsg) {
+      if (!chromeApi.runtime || typeof chromeApi.runtime.sendMessage !== 'function') return;
+      clearActionError();
+      chromeApi.runtime.sendMessage({ type: MSG.OPEN_PDF_VIEWER, ...payload }, (resp) => {
+        const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+        if (lastErr || (resp && resp.ok === false)) {
+          showActionError((lastErr && lastErr.message) || (resp && resp.error) || fallbackErrMsg);
+          return;
+        }
+        if (win && typeof win.close === 'function') win.close();
       });
     }
 
     if (els.openPdfViewerBtn) {
       els.openPdfViewerBtn.addEventListener('click', () => {
         const url = els.openPdfViewerBtn.dataset.pdfUrl || '';
+        if (!url) return;
         const tabId = Number(els.openPdfViewerBtn.dataset.pdfTabId);
-        if (!url || !chromeApi.runtime || typeof chromeApi.runtime.sendMessage !== 'function') return;
-        clearActionError();
-        chromeApi.runtime.sendMessage(
-          {
-            type: MSG.OPEN_PDF_VIEWER,
-            url,
-            tabId: Number.isFinite(tabId) ? tabId : undefined
-          },
-          (resp) => {
-            const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
-            if (lastErr || (resp && resp.ok === false)) {
-              const errMsg =
-                (lastErr && lastErr.message) ||
-                (resp && resp.error) ||
-                '打开 PDF 阅读器失败，请重试';
-              showActionError(errMsg);
-              return;
-            }
-            if (win && typeof win.close === 'function') win.close();
-          }
+        requestOpenPdfViewer(
+          { url, tabId: Number.isFinite(tabId) ? tabId : undefined },
+          '打开 PDF 阅读器失败，请重试'
         );
       });
     }
 
     if (els.openLocalPdfBtn) {
-      els.openLocalPdfBtn.addEventListener('click', () => {
-        if (!chromeApi.runtime || typeof chromeApi.runtime.sendMessage !== 'function') return;
-        clearActionError();
-        chromeApi.runtime.sendMessage({ type: MSG.OPEN_PDF_VIEWER, url: '', newTab: true }, (resp) => {
-          const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
-          if (lastErr || (resp && resp.ok === false)) {
-            const errMsg =
-              (lastErr && lastErr.message) ||
-              (resp && resp.error) ||
-              '打开本地 PDF 阅读器失败，请重试';
-            showActionError(errMsg);
-            return;
+      els.openLocalPdfBtn.addEventListener('click', () =>
+        requestOpenPdfViewer({ url: '', newTab: true }, '打开本地 PDF 阅读器失败，请重试')
+      );
+    }
+
+    function sendGlobalPlayerAction(action, label, onSuccess) {
+      if (typeof globalPlaybackTabId !== 'number') return;
+      Promise.resolve(
+        chromeApi.tabs.sendMessage(
+          globalPlaybackTabId,
+          { type: MSG.REMOTE_CONTROL, action },
+          { frameId: globalPlaybackFrameId }
+        )
+      )
+        .then(onSuccess)
+        .catch((err) => {
+          if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+            console.debug(`[ChromeReader] global ${label} failed:`, err);
           }
-          if (win && typeof win.close === 'function') win.close();
+          resetGlobalPlayerBar();
+          refreshGlobalAndRestoreControls();
         });
-      });
     }
 
     if (els.globalPauseBtn) {
-      els.globalPauseBtn.addEventListener('click', () => {
-        if (typeof globalPlaybackTabId !== 'number') return;
-        Promise.resolve(
-          chromeApi.tabs.sendMessage(
-            globalPlaybackTabId,
-            {
-              type: MSG.REMOTE_CONTROL,
-              action: 'togglePause'
-            },
-            { frameId: globalPlaybackFrameId }
-          )
-        )
-          .then((r) => {
-            if (r && r.ok && els.globalPauseBtn) {
-              els.globalPauseBtn.textContent = r.status === 'paused' ? '继续' : '暂停';
-            }
-          })
-          .catch(() => {});
-      });
+      els.globalPauseBtn.addEventListener('click', () =>
+        sendGlobalPlayerAction('togglePause', 'pause', (r) => {
+          if (r && r.ok && els.globalPauseBtn) {
+            els.globalPauseBtn.textContent = r.status === 'paused' ? '继续' : '暂停';
+          }
+        })
+      );
     }
 
     if (els.globalStopBtn) {
-      els.globalStopBtn.addEventListener('click', () => {
-        if (typeof globalPlaybackTabId !== 'number') return;
-        Promise.resolve(
-          chromeApi.tabs.sendMessage(
-            globalPlaybackTabId,
-            {
-              type: MSG.REMOTE_CONTROL,
-              action: 'stop'
-            },
-            { frameId: globalPlaybackFrameId }
-          )
-        )
-          .then(() => {
-            globalPlaybackTabId = null;
-            globalPlaybackFrameId = 0;
-            if (els.globalPlayerBar) els.globalPlayerBar.style.display = 'none';
-          })
-          .catch(() => {});
-      });
+      els.globalStopBtn.addEventListener('click', () =>
+        sendGlobalPlayerAction('stop', 'stop', () => resetGlobalPlayerBar())
+      );
     }
 
     if (els.globalFocusBtn) {
@@ -1041,7 +834,6 @@
       });
     }
 
-    // Init
     chromeApi.storage.sync.get(DEFAULT_SETTINGS, (stored) => {
       currentSettings = { ...DEFAULT_SETTINGS, ...(stored || {}) };
       currentSettings.ttsEngine = normalizeEngine(currentSettings.ttsEngine);

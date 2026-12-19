@@ -38,13 +38,22 @@ function setupMockBrowser() {
     tagName: 'HTML',
     dataset: {},
     setAttribute(name, val) {
-      docAttrs.set(name, String(val));
+      const strVal = String(val);
+      docAttrs.set(name, strVal);
+      if (name.startsWith('data-')) {
+        const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[key] = strVal;
+      }
     },
     getAttribute(name) {
       return docAttrs.has(name) ? docAttrs.get(name) : null;
     },
     removeAttribute(name) {
       docAttrs.delete(name);
+      if (name.startsWith('data-')) {
+        const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        delete this.dataset[key];
+      }
     },
     appendChild: (el) => head.appendChild(el)
   };
@@ -494,11 +503,112 @@ describe('highlighter module (P1-14, P1-8, dual highlight, 6s scroll pause)', ()
     assert.equal(env.docEl.getAttribute('data-cr-dark'), '1');
 
     // color-scheme: light dark uses matchMedia('(prefers-color-scheme: dark)')
+    h.clear();
     env.docEl._computedStyle = { backgroundColor: 'transparent', colorScheme: 'light dark' };
     globalThis.window.matchMedia = (q) => ({ matches: q === '(prefers-color-scheme: dark)' });
     assert.equal(h.detectDarkBackground(noColorSection), true);
 
     globalThis.window.matchMedia = () => ({ matches: false });
     assert.equal(h.detectDarkBackground(noColorSection), false);
+  });
+
+  it('R2 P2-3: _setRootAttr/_removeRootAttr guard unchanged values without dataset double-write, and detectDarkBackground caches by container + TTL with clear() reset', () => {
+    const h = new ReaderHighlighter();
+
+    // 1. Value guard & no direct dataset double-write
+    let setAttrCalls = 0;
+    let removeAttrCalls = 0;
+    let directDatasetWrites = 0;
+    const rawAttrs = new Map();
+    const guardedDocEl = {
+      tagName: 'HTML',
+      dataset: new Proxy({}, {
+        set(target, prop, val) {
+          directDatasetWrites += 1;
+          target[prop] = val;
+          return true;
+        },
+        deleteProperty(target, prop) {
+          directDatasetWrites += 1;
+          delete target[prop];
+          return true;
+        }
+      }),
+      getAttribute: (k) => (rawAttrs.has(k) ? rawAttrs.get(k) : null),
+      setAttribute: (k, v) => {
+        setAttrCalls += 1;
+        rawAttrs.set(k, String(v));
+      },
+      removeAttribute: (k) => {
+        removeAttrCalls += 1;
+        rawAttrs.delete(k);
+      }
+    };
+    globalThis.document.documentElement = guardedDocEl;
+
+    h.applyTheme('mint');
+    h.applyTheme('mint'); // duplicate value -> guarded
+    assert.equal(setAttrCalls, 1, '_setRootAttr must skip setAttribute when attribute value is unchanged');
+    assert.equal(directDatasetWrites, 0, '_setRootAttr must not double-write docEl.dataset');
+
+    h.applyTheme('sky'); // changed value -> writes once more
+    assert.equal(setAttrCalls, 2);
+
+    h._removeRootAttr('data-cr-dark', 'crDark'); // absent -> guarded
+    assert.equal(removeAttrCalls, 0, '_removeRootAttr must skip removeAttribute when attribute is absent');
+    h._setRootAttr('data-cr-dark', 'crDark', '1');
+    h._removeRootAttr('data-cr-dark', 'crDark');
+    h._removeRootAttr('data-cr-dark', 'crDark'); // second remove -> guarded
+    assert.equal(removeAttrCalls, 1);
+    assert.equal(directDatasetWrites, 0, '_removeRootAttr must not touch docEl.dataset directly');
+
+    // 2. detectDarkBackground caches by starting container element + 2000ms TTL, reset on clear()
+    const origDateNow = Date.now;
+    let now = 100000;
+    Date.now = () => now;
+    try {
+      const containerA = {
+        nodeType: 1,
+        parentElement: env.body,
+        _computedStyle: { backgroundColor: 'rgb(18, 24, 38)' }
+      };
+      const containerB = {
+        nodeType: 1,
+        parentElement: env.body,
+        _computedStyle: { backgroundColor: 'rgb(250, 250, 250)' }
+      };
+      const textA1 = { nodeType: 3, parentElement: containerA };
+      const textA2 = { nodeType: 3, parentElement: containerA };
+      const textB1 = { nodeType: 3, parentElement: containerB };
+
+      env.resetComputedStyleCalls();
+      assert.equal(h.detectDarkBackground(textA1), true);
+      const firstWalkCalls = env.getComputedStyleCalls();
+      assert.ok(firstWalkCalls >= 1);
+
+      // Same container within TTL -> 0 getComputedStyle calls
+      env.resetComputedStyleCalls();
+      assert.equal(h.detectDarkBackground(textA2), true);
+      assert.equal(env.getComputedStyleCalls(), 0, 'Same container within TTL must hit cache without getComputedStyle');
+
+      // Different container -> recomputes
+      env.resetComputedStyleCalls();
+      assert.equal(h.detectDarkBackground(textB1), false);
+      assert.ok(env.getComputedStyleCalls() >= 1, 'Different container must recompute');
+
+      // TTL expiry (> 2000ms) -> recomputes
+      now += 2001;
+      env.resetComputedStyleCalls();
+      assert.equal(h.detectDarkBackground(textB1), false);
+      assert.ok(env.getComputedStyleCalls() >= 1, 'Expired TTL must recompute');
+
+      // clear() resets cache -> recomputes immediately even within TTL
+      env.resetComputedStyleCalls();
+      h.clear();
+      assert.equal(h.detectDarkBackground(textB1), false);
+      assert.ok(env.getComputedStyleCalls() >= 1, 'clear() must invalidate dark background cache');
+    } finally {
+      Date.now = origDateNow;
+    }
   });
 });

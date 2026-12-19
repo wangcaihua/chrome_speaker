@@ -1,0 +1,19 @@
+{
+  "entries": [
+    "manifest.json",
+    "rules.json",
+    "background.js",
+    "edge-direct.js",
+    "shared",
+    "content",
+    "popup",
+    "pdf-viewer",
+    "vendor",
+    "icons"
+  ],
+  "exclude": [
+    "*.DS_Store",
+    "*__MACOSX*",
+    "vendor/pdfjs/UPSTREAM.md"
+  ]
+}

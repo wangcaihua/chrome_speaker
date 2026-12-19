@@ -2,48 +2,12 @@
   const SPEED_OPTIONS = [0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
 
   const SKIP_META_FALLBACK = {
-    skipCode: {
-      statsKey: 'code',
-      shortLabel: '代码',
-      uiLabel: '跳过代码块',
-      uiInputId: 'cr-opt-code',
-      prop: 'optCode'
-    },
-    skipFormula: {
-      statsKey: 'formula',
-      shortLabel: '公式',
-      uiLabel: '跳过数学公式',
-      uiInputId: 'cr-opt-formula',
-      prop: 'optFormula'
-    },
-    skipTables: {
-      statsKey: 'table',
-      shortLabel: '表格',
-      uiLabel: '跳过表格',
-      uiInputId: 'cr-opt-table',
-      prop: 'optTable'
-    },
-    skipCaptions: {
-      statsKey: 'caption',
-      shortLabel: '图注',
-      uiLabel: '跳过图片/图表说明',
-      uiInputId: 'cr-opt-caption',
-      prop: 'optCaption'
-    },
-    skipUrls: {
-      statsKey: 'url',
-      shortLabel: '链接',
-      uiLabel: '跳过链接 / 哈希串',
-      uiInputId: 'cr-opt-url',
-      prop: 'optUrl'
-    },
-    skipCitations: {
-      statsKey: 'citation',
-      shortLabel: '引用',
-      uiLabel: '跳过引用标注 [1]',
-      uiInputId: 'cr-opt-cite',
-      prop: 'optCite'
-    }
+    skipCode: ['code', '代码', '跳过代码块', 'cr-opt-code', 'optCode'],
+    skipFormula: ['formula', '公式', '跳过数学公式', 'cr-opt-formula', 'optFormula'],
+    skipTables: ['table', '表格', '跳过表格', 'cr-opt-table', 'optTable'],
+    skipCaptions: ['caption', '图注', '跳过图片/图表说明', 'cr-opt-caption', 'optCaption'],
+    skipUrls: ['url', '链接', '跳过链接 / 哈希串', 'cr-opt-url', 'optUrl'],
+    skipCitations: ['citation', '引用', '跳过引用标注 [1]', 'cr-opt-cite', 'optCite']
   };
 
   function getSkipOptionSpecs() {
@@ -51,14 +15,14 @@
       (globalScope.ChromeReaderDefaults && globalScope.ChromeReaderDefaults.SKIP_OPTION_SPECS) ||
       Object.keys(SKIP_META_FALLBACK).map((key) => ({ key }));
     return raw.map((spec) => {
-      const fb = SKIP_META_FALLBACK[spec.key] || {};
+      const [statsKey, shortLabel, uiLabel, uiInputId, prop] = SKIP_META_FALLBACK[spec.key] || [];
       return {
         key: spec.key,
-        statsKey: spec.statsKey || fb.statsKey || spec.key,
-        shortLabel: spec.shortLabel || fb.shortLabel || spec.label || spec.key,
-        uiLabel: fb.uiLabel || spec.label || spec.key,
-        uiInputId: spec.uiInputId || (spec.elId ? `cr-${spec.elId}` : fb.uiInputId),
-        prop: fb.prop || spec.key
+        statsKey: spec.statsKey || statsKey || spec.key,
+        shortLabel: spec.shortLabel || shortLabel || spec.label || spec.key,
+        uiLabel: uiLabel || spec.uiLabel || spec.label || spec.key,
+        uiInputId: spec.uiInputId || (spec.elId ? `cr-${spec.elId}` : uiInputId),
+        prop: prop || spec.prop || spec.key
       };
     });
   }
@@ -78,810 +42,29 @@
     close: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`
   };
 
-  const STYLES = `
-    :host {
-      all: initial;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    }
-    * {
-      box-sizing: border-box;
-    }
-    .cr-sel-group {
-      position: fixed;
-      z-index: 2147483647;
-      display: none;
-      align-items: center;
-      gap: 4px;
-      padding: 3px;
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      border-radius: 999px;
-      background: rgba(17, 24, 39, 0.94);
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
-      backdrop-filter: blur(8px);
-      user-select: none;
-    }
-    .cr-sel-group.visible {
-      display: inline-flex;
-    }
-    .cr-sel-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 5px 10px;
-      border: none;
-      border-radius: 999px;
-      background: transparent;
-      color: #f9fafb;
-      font-size: 12px;
-      font-weight: 500;
-      line-height: 1;
-      cursor: pointer;
-      transition: transform 0.12s ease, background 0.15s ease;
-      user-select: none;
-    }
-    .cr-sel-btn:hover {
-      background: #2563eb;
-      transform: translateY(-1px);
-    }
-    .cr-sel-btn.summary:hover {
-      background: #7c3aed;
-    }
-    .cr-sel-btn.translate:hover {
-      background: #0d9488;
-    }
-
-    .cr-summary-card {
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      width: 100%;
-      padding: 6px 12px 10px;
-      margin-bottom: 4px;
-      border-radius: 10px;
-      background: rgba(30, 41, 59, 0.92);
-      border: 1px solid rgba(139, 92, 246, 0.35);
-      color: #e2e8f0;
-      font-size: 13px;
-      line-height: 1.6;
-    }
-    .cr-summary-card.visible {
-      display: flex;
-    }
-    .cr-summary-card.collapsed .cr-summary-body,
-    .cr-summary-card.collapsed .cr-summary-resizer {
-      display: none;
-    }
-    .cr-summary-card.collapsed {
-      padding: 7px 12px;
-      gap: 0;
-    }
-    .cr-summary-resizer {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      height: 10px;
-      margin: -2px 0 2px;
-      cursor: ns-resize;
-    }
-    .cr-summary-resizer::after {
-      content: '';
-      width: 38px;
-      height: 3px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.38);
-      transition: background 0.15s ease, width 0.15s ease;
-    }
-    .cr-summary-resizer:hover::after {
-      width: 52px;
-      background: rgba(167, 139, 250, 0.85);
-    }
-    .cr-summary-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 11px;
-      font-weight: 600;
-      color: #c4b5fd;
-      cursor: grab;
-    }
-    .cr-summary-head:active {
-      cursor: grabbing;
-    }
-    .cr-summary-actions {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      flex-shrink: 0;
-    }
-    .cr-summary-copy {
-      padding: 2px 7px;
-      border: 1px solid rgba(196, 181, 253, 0.35);
-      border-radius: 6px;
-      background: transparent;
-      color: #ddd6fe;
-      font-size: 11px;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .cr-summary-copy:hover {
-      background: rgba(139, 92, 246, 0.25);
-    }
-    .cr-summary-body {
-      max-height: calc(85vh - 108px);
-      overflow-y: auto;
-      padding-right: 4px;
-      white-space: pre-wrap;
-      word-break: break-word;
-      user-select: text;
-      cursor: text;
-    }
-    .cr-sum-para {
-      margin: 0 0 7px;
-    }
-    .cr-sum-para:last-child {
-      margin-bottom: 0;
-    }
-    .cr-sum-sent {
-      border-radius: 4px;
-      padding: 1px 2px;
-      transition: background 0.15s ease, box-shadow 0.15s ease;
-    }
-    .cr-sum-sent.cursor-selected {
-      background: rgba(56, 189, 248, 0.24);
-      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55);
-      color: #f8fafc;
-    }
-    .cr-sum-pending {
-      color: #cbd5e1;
-      opacity: 0.92;
-    }
-    .cr-sum-pending::after {
-      content: ' ▍';
-      color: #60a5fa;
-      animation: cr-blink 1s steps(1) infinite;
-    }
-    @keyframes cr-blink {
-      50% { opacity: 0; }
-    }
-    .cr-sum-sent.active {
-      background: rgba(139, 92, 246, 0.42);
-      color: #ffffff;
-    }
-
-    .cr-player {
-      position: fixed;
-      right: 20px;
-      bottom: 20px;
-      z-index: 2147483647;
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      width: max-content;
-      max-width: min(490px, calc(100vw - 24px));
-      padding: 8px 10px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 14px;
-      background: rgba(15, 23, 42, 0.92);
-      color: #f8fafc;
-      font-size: 12px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
-      backdrop-filter: blur(12px);
-      user-select: none;
-    }
-    .cr-player.summary-open {
-      width: min(480px, calc(100vw - 24px));
-    }
-    .cr-player.dragging {
-      cursor: grabbing;
-    }
-    .cr-drag-handle {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 16px;
-      height: 28px;
-      color: #64748b;
-      cursor: grab;
-      font-size: 13px;
-      letter-spacing: -2px;
-      line-height: 1;
-      flex-shrink: 0;
-    }
-    .cr-drag-handle:hover {
-      color: #cbd5e1;
-    }
-    .cr-drag-handle:active {
-      cursor: grabbing;
-    }
-    .cr-player.visible {
-      display: flex;
-    }
-    .cr-row {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      flex-wrap: nowrap;
-      width: 100%;
-    }
-    .cr-icon-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 28px;
-      height: 28px;
-      padding: 0;
-      border: none;
-      border-radius: 8px;
-      background: rgba(255, 255, 255, 0.08);
-      color: #f8fafc;
-      cursor: pointer;
-      flex-shrink: 0;
-      transition: background 0.15s ease, color 0.15s ease;
-    }
-    .cr-icon-btn:hover {
-      background: rgba(255, 255, 255, 0.18);
-    }
-    .cr-icon-btn.primary {
-      background: #3b82f6;
-      color: #ffffff;
-    }
-    .cr-icon-btn.primary:hover {
-      background: #2563eb;
-    }
-    .cr-icon-btn.active {
-      border: 1px solid #60a5fa;
-      background: rgba(59, 130, 246, 0.28);
-      color: #ffffff;
-    }
-    .cr-voice-wrap {
-      position: relative;
-      display: inline-flex;
-      align-items: center;
-      height: 28px;
-      padding: 0 7px;
-      gap: 3px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 8px;
-      background: rgba(30, 41, 59, 0.95);
-      color: #f8fafc;
-      font-size: 12px;
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-    .cr-voice-wrap:hover {
-      border-color: rgba(255, 255, 255, 0.3);
-    }
-    .cr-voice-label {
-      max-width: 52px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      pointer-events: none;
-    }
-    .cr-voice-caret {
-      font-size: 10px;
-      color: #94a3b8;
-      pointer-events: none;
-    }
-    .cr-voice-wrap .cr-select {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      opacity: 0;
-      padding: 0;
-      border: none;
-      cursor: pointer;
-    }
-    .cr-select {
-      height: 28px;
-      max-width: 60px;
-      padding: 0 5px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 8px;
-      background: rgba(30, 41, 59, 0.95);
-      color: #f8fafc;
-      font-size: 12px;
-      outline: none;
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-    .cr-select:hover {
-      border-color: rgba(255, 255, 255, 0.3);
-    }
-    .cr-progress {
-      min-width: 36px;
-      text-align: center;
-      font-variant-numeric: tabular-nums;
-      color: #cbd5e1;
-      font-size: 12px;
-      padding: 0 2px;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-    .cr-divider {
-      width: 1px;
-      height: 18px;
-      background: rgba(255, 255, 255, 0.14);
-      margin: 0 2px;
-    }
-    .cr-meta-row {
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding-top: 4px;
-      border-top: 1px solid rgba(255, 255, 255, 0.08);
-      font-size: 11px;
-      color: #94a3b8;
-    }
-    .cr-meta-row.visible {
-      display: flex;
-    }
-    .cr-skip-badge {
-      color: #93c5fd;
-    }
-    .cr-popover {
-      position: absolute;
-      right: 12px;
-      bottom: calc(100% + 10px);
-      display: none;
-      flex-direction: column;
-      gap: 8px;
-      min-width: 190px;
-      padding: 10px 12px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 12px;
-      background: rgba(15, 23, 42, 0.97);
-      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
-      color: #f1f5f9;
-      font-size: 12px;
-    }
-    .cr-popover.visible {
-      display: flex;
-    }
-    .cr-popover.cr-popover-down {
-      top: calc(100% + 10px);
-      bottom: auto;
-    }
-    .cr-popover-title {
-      font-weight: 600;
-      font-size: 11px;
-      color: #94a3b8;
-      letter-spacing: 0.03em;
-    }
-    .cr-check {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      cursor: pointer;
-    }
-    .cr-check input {
-      accent-color: #3b82f6;
-      margin: 0;
-    }
-    .cr-toast {
-      position: fixed;
-      left: 50%;
-      bottom: 84px;
-      transform: translateX(-50%);
-      z-index: 2147483647;
-      display: none;
-      padding: 7px 14px;
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.94);
-      color: #f8fafc;
-      font-size: 12px;
-      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-    }
-    .cr-toast.visible {
-      display: block;
-    }
-    .cr-progress-track {
-      position: relative;
-      width: 100%;
-      height: 3px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.22);
-      cursor: pointer;
-      overflow: hidden;
-      margin-bottom: 2px;
-      transition: height 0.15s ease;
-    }
-    .cr-progress-track:hover {
-      height: 5px;
-    }
-    .cr-progress-fill {
-      height: 100%;
-      width: 0%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, #3b82f6, #8b5cf6);
-      transition: width 0.2s ease;
-    }
-    .cr-player.cr-theme-light {
-      background: rgba(255, 255, 255, 0.92);
-      color: #0f172a;
-      border-color: rgba(15, 23, 42, 0.12);
-      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
-    }
-    .cr-player.cr-theme-light .cr-icon-btn,
-    .cr-player.cr-theme-light .cr-select,
-    .cr-player.cr-theme-light .cr-voice-wrap,
-    .cr-player.cr-theme-light .cr-summary-copy {
-      background: rgba(241, 245, 249, 0.95);
-      color: #1e293b;
-      border-color: rgba(15, 23, 42, 0.14);
-    }
-    .cr-player.cr-theme-light .cr-icon-btn.primary {
-      background: #2563eb;
-      color: #ffffff;
-      border-color: #2563eb;
-    }
-    .cr-player.cr-theme-light .cr-progress,
-    .cr-player.cr-theme-light .cr-drag-handle {
-      color: #475569;
-    }
-    .cr-player.cr-theme-light .cr-summary-card {
-      background: rgba(248, 250, 252, 0.96);
-      border-color: rgba(15, 23, 42, 0.1);
-    }
-    .cr-player.cr-theme-light .cr-summary-head {
-      color: #5b21b6;
-    }
-    .cr-player.cr-theme-light .cr-summary-body {
-      color: #1e293b;
-    }
-    .cr-player.cr-theme-light .cr-sum-sent.active {
-      background: rgba(59, 130, 246, 0.18);
-      color: #0f172a;
-    }
-    .cr-player.cr-theme-light .cr-sum-sent.cursor-selected {
-      background: rgba(14, 165, 233, 0.18);
-      box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.5);
-      color: #0f172a;
-    }
-    .cr-player.cr-theme-light .cr-sum-pending {
-      color: #475569;
-    }
-    .cr-sel-group.cr-theme-light {
-      background: rgba(255, 255, 255, 0.95);
-      border-color: rgba(15, 23, 42, 0.12);
-      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
-    }
-    .cr-sel-group.cr-theme-light .cr-sel-btn {
-      color: #0f172a;
-    }
-    @media (max-width: 460px) {
-      .cr-player {
-        right: 12px;
-        bottom: 12px;
-        width: calc(100vw - 24px);
-        max-width: calc(100vw - 24px);
-        padding: 6px 8px;
-      }
-      .cr-row {
-        flex-wrap: wrap;
-        gap: 4px;
-      }
-      .cr-progress {
-        min-width: 28px;
-        font-size: 11px;
-        padding: 0 1px;
-      }
-      .cr-divider {
-        display: none;
-      }
-      .cr-voice-wrap {
-        padding: 0 5px;
-      }
-      .cr-voice-label {
-        max-width: 40px;
-      }
-    }
-
-    /* Dictionary Popover Card */
-    .cr-sel-btn.dict {
-      order: -1;
-      background: linear-gradient(135deg, #10b981, #059669);
-      color: #ffffff;
-    }
-    .cr-sel-btn.dict:hover {
-      filter: brightness(1.08);
-    }
-    .cr-dict-card {
-      position: fixed;
-      z-index: 2147483647;
-      display: none;
-      flex-direction: column;
-      width: 368px;
-      max-width: calc(100vw - 24px);
-      max-height: min(520px, 72vh);
-      border-radius: 14px;
-      background: rgba(18, 22, 32, 0.96);
-      color: #f3f6fb;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      overflow: hidden;
-      font-size: 13px;
-      line-height: 1.55;
-    }
-    .cr-dict-card.visible {
-      display: flex;
-    }
-    .cr-dict-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 12px 14px 10px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    }
-    .cr-dict-head-left {
-      min-width: 0;
-      flex: 1;
-    }
-    .cr-dict-word-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .cr-dict-word {
-      font-size: 17px;
-      font-weight: 700;
-      color: #ffffff;
-      word-break: break-word;
-    }
-    .cr-dict-lemma {
-      display: none;
-      font-size: 11px;
-      padding: 1px 7px;
-      border-radius: 999px;
-      background: rgba(96, 165, 250, 0.18);
-      color: #93c5fd;
-    }
-    .cr-dict-lemma.visible {
-      display: inline-block;
-    }
-    .cr-dict-phonetic {
-      margin-top: 3px;
-      font-size: 12px;
-      color: #9ca3af;
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .cr-dict-head-actions {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-    }
-    .cr-dict-speak-btn,
-    .cr-dict-close-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 28px;
-      height: 28px;
-      border-radius: 8px;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      background: rgba(255, 255, 255, 0.06);
-      color: #e5e7eb;
-      cursor: pointer;
-      padding: 0;
-      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-    }
-    .cr-dict-speak-btn:hover:not(:disabled),
-    .cr-dict-close-btn:hover {
-      background: rgba(255, 255, 255, 0.14);
-      color: #ffffff;
-    }
-    .cr-dict-speak-btn.speaking {
-      background: rgba(16, 185, 129, 0.24);
-      border-color: rgba(16, 185, 129, 0.6);
-      color: #6ee7b7;
-    }
-    .cr-dict-speak-btn:disabled {
-      opacity: 0.35;
-      cursor: not-allowed;
-    }
-    .cr-dict-body {
-      padding: 12px 14px 14px;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .cr-dict-status {
-      color: #9ca3af;
-      font-size: 12.5px;
-    }
-    .cr-dict-error {
-      color: #fca5a5;
-      background: rgba(239, 68, 68, 0.12);
-      border: 1px solid rgba(239, 68, 68, 0.3);
-      border-radius: 8px;
-      padding: 8px 10px;
-      font-size: 12.5px;
-    }
-    .cr-dict-context {
-      padding: 7px 10px;
-      border-radius: 8px;
-      background: rgba(16, 185, 129, 0.14);
-      border-left: 3px solid #10b981;
-      color: #d1fae5;
-      font-size: 12.5px;
-    }
-    .cr-dict-context-label {
-      font-weight: 600;
-      color: #6ee7b7;
-      margin-right: 4px;
-    }
-    .cr-dict-meanings {
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-    }
-    .cr-dict-meaning-row {
-      display: flex;
-      align-items: baseline;
-      gap: 7px;
-    }
-    .cr-dict-pos {
-      flex-shrink: 0;
-      font-size: 11px;
-      font-weight: 600;
-      padding: 1px 6px;
-      border-radius: 5px;
-      background: rgba(255, 255, 255, 0.1);
-      color: #fbbf24;
-    }
-    .cr-dict-zh {
-      color: #f3f6fb;
-      font-size: 13.5px;
-    }
-    .cr-dict-section {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding-top: 8px;
-      border-top: 1px solid rgba(255, 255, 255, 0.08);
-    }
-    .cr-dict-section-title {
-      font-size: 11.5px;
-      font-weight: 600;
-      color: #9ca3af;
-      letter-spacing: 0.02em;
-    }
-    .cr-dict-tip {
-      font-size: 12.5px;
-      color: #dbeafe;
-      padding-left: 10px;
-      position: relative;
-    }
-    .cr-dict-tip::before {
-      content: "•";
-      position: absolute;
-      left: 0;
-      color: #60a5fa;
-    }
-    .cr-dict-example {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      padding: 7px 9px;
-      border-radius: 8px;
-      background: rgba(255, 255, 255, 0.04);
-    }
-    .cr-dict-example-en-row {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .cr-dict-example-en {
-      flex: 1;
-      color: #f9fafb;
-      font-size: 12.8px;
-      line-height: 1.45;
-    }
-    .cr-dict-example-speak {
-      width: 24px;
-      height: 24px;
-      border-radius: 6px;
-      flex-shrink: 0;
-    }
-    .cr-dict-example-zh {
-      color: #9ca3af;
-      font-size: 12px;
-      line-height: 1.4;
-    }
-    .cr-dict-cursor {
-      display: inline-block;
-      width: 6px;
-      height: 13px;
-      margin-left: 3px;
-      vertical-align: -2px;
-      background: #10b981;
-      border-radius: 1px;
-      animation: cr-dict-blink 0.9s steps(2, start) infinite;
-    }
-    @keyframes cr-dict-blink {
-      to { visibility: hidden; }
-    }
-    .cr-dict-card.cr-theme-light {
-      background: rgba(255, 255, 255, 0.97);
-      color: #111827;
-      border-color: rgba(15, 23, 42, 0.12);
-      box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-head {
-      border-bottom-color: rgba(15, 23, 42, 0.08);
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-word {
-      color: #0f172a;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-lemma {
-      background: rgba(37, 99, 235, 0.1);
-      color: #1d4ed8;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-phonetic,
-    .cr-dict-card.cr-theme-light .cr-dict-status,
-    .cr-dict-card.cr-theme-light .cr-dict-section-title,
-    .cr-dict-card.cr-theme-light .cr-dict-example-zh {
-      color: #4b5563;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-speak-btn,
-    .cr-dict-card.cr-theme-light .cr-dict-close-btn {
-      border-color: rgba(15, 23, 42, 0.12);
-      background: rgba(15, 23, 42, 0.04);
-      color: #374151;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-speak-btn:hover:not(:disabled),
-    .cr-dict-card.cr-theme-light .cr-dict-close-btn:hover {
-      background: rgba(15, 23, 42, 0.1);
-      color: #111827;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-speak-btn.speaking {
-      background: rgba(16, 185, 129, 0.16);
-      border-color: rgba(5, 150, 105, 0.5);
-      color: #047857;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-context {
-      background: rgba(16, 185, 129, 0.1);
-      color: #065f46;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-context-label {
-      color: #047857;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-pos {
-      background: rgba(245, 158, 11, 0.16);
-      color: #b45309;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-zh,
-    .cr-dict-card.cr-theme-light .cr-dict-example-en {
-      color: #111827;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-section {
-      border-top-color: rgba(15, 23, 42, 0.08);
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-tip {
-      color: #1e3a8a;
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-example {
-      background: rgba(15, 23, 42, 0.04);
-    }
-    .cr-dict-card.cr-theme-light .cr-dict-error {
-      color: #b91c1c;
-      background: rgba(239, 68, 68, 0.08);
-      border-color: rgba(239, 68, 68, 0.25);
-    }
-  `;
+  const STYLES = [
+    ':host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; } * { box-sizing: border-box; }',
+    '.cr-sel-group { position: fixed; z-index: 2147483647; display: none; align-items: center; gap: 4px; padding: 3px; border: 1px solid rgba(255,255,255,0.16); border-radius: 999px; background: rgba(17,24,39,0.94); box-shadow: 0 6px 20px rgba(0,0,0,0.25); backdrop-filter: blur(8px); user-select: none; } .cr-sel-group.visible { display: inline-flex; }',
+    '.cr-sel-btn { display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border: none; border-radius: 999px; background: transparent; color: #f9fafb; font-size: 12px; font-weight: 500; line-height: 1; cursor: pointer; transition: transform 0.12s ease, background 0.15s ease; user-select: none; } .cr-sel-btn:hover { background: #2563eb; transform: translateY(-1px); } .cr-sel-btn.summary:hover { background: #7c3aed; } .cr-sel-btn.translate:hover { background: #0d9488; } .cr-sel-btn.dict { order: -1; background: linear-gradient(135deg, #10b981, #059669); color: #ffffff; } .cr-sel-btn.dict:hover { filter: brightness(1.08); }',
+    '.cr-summary-card { display: none; flex-direction: column; gap: 6px; width: 100%; padding: 6px 12px 10px; margin-bottom: 4px; border-radius: 10px; background: rgba(30,41,59,0.92); border: 1px solid rgba(139,92,246,0.35); color: #e2e8f0; font-size: 13px; line-height: 1.6; } .cr-summary-card.visible { display: flex; } .cr-summary-card.collapsed .cr-summary-body, .cr-summary-card.collapsed .cr-summary-resizer { display: none; } .cr-summary-card.collapsed { padding: 7px 12px; gap: 0; }',
+    '.cr-summary-resizer { display: flex; align-items: center; justify-content: center; height: 10px; margin: -2px 0 2px; cursor: ns-resize; } .cr-summary-resizer::after { content: ""; width: 38px; height: 3px; border-radius: 999px; background: rgba(148,163,184,0.38); transition: background 0.15s ease, width 0.15s ease; } .cr-summary-resizer:hover::after { width: 52px; background: rgba(167,139,250,0.85); }',
+    '.cr-summary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; font-weight: 600; color: #c4b5fd; cursor: grab; } .cr-summary-head:active { cursor: grabbing; } .cr-summary-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; } .cr-summary-copy { padding: 2px 7px; border: 1px solid rgba(196,181,253,0.35); border-radius: 6px; background: transparent; color: #ddd6fe; font-size: 11px; cursor: pointer; white-space: nowrap; } .cr-summary-copy:hover { background: rgba(139,92,246,0.25); }',
+    '.cr-summary-body { max-height: calc(85vh - 108px); overflow-y: auto; padding-right: 4px; white-space: pre-wrap; word-break: break-word; user-select: text; cursor: text; } .cr-sum-para { margin: 0 0 7px; } .cr-sum-para:last-child { margin-bottom: 0; } .cr-sum-sent { border-radius: 4px; padding: 1px 2px; transition: background 0.15s ease, box-shadow 0.15s ease; } .cr-sum-sent.cursor-selected { background: rgba(56,189,248,0.24); box-shadow: inset 0 0 0 1px rgba(56,189,248,0.55); color: #f8fafc; } .cr-sum-pending { color: #cbd5e1; opacity: 0.92; } .cr-sum-pending::after { content: " ▍"; color: #60a5fa; animation: cr-blink 1s steps(1) infinite; } @keyframes cr-blink { 50% { opacity: 0; } } .cr-sum-sent.active { background: rgba(139,92,246,0.42); color: #ffffff; }',
+    '.cr-player { position: fixed; right: 20px; bottom: 20px; z-index: 2147483647; display: none; flex-direction: column; gap: 6px; width: max-content; max-width: min(490px, calc(100vw - 24px)); padding: 8px 10px; border: 1px solid rgba(255,255,255,0.14); border-radius: 14px; background: rgba(15,23,42,0.92); color: #f8fafc; font-size: 12px; box-shadow: 0 12px 32px rgba(0,0,0,0.32); backdrop-filter: blur(12px); user-select: none; } .cr-player.summary-open { width: min(480px, calc(100vw - 24px)); } .cr-player.dragging { cursor: grabbing; } .cr-player.visible { display: flex; }',
+    '.cr-drag-handle { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 28px; color: #64748b; cursor: grab; font-size: 13px; letter-spacing: -2px; line-height: 1; flex-shrink: 0; } .cr-drag-handle:hover { color: #cbd5e1; } .cr-drag-handle:active { cursor: grabbing; } .cr-row { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; width: 100%; }',
+    '.cr-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: none; border-radius: 8px; background: rgba(255,255,255,0.08); color: #f8fafc; cursor: pointer; flex-shrink: 0; transition: background 0.15s ease, color 0.15s ease; } .cr-icon-btn:hover { background: rgba(255,255,255,0.18); } .cr-icon-btn.primary { background: #3b82f6; color: #ffffff; } .cr-icon-btn.primary:hover { background: #2563eb; } .cr-icon-btn.active { border: 1px solid #60a5fa; background: rgba(59,130,246,0.28); color: #ffffff; }',
+    '.cr-voice-wrap { position: relative; display: inline-flex; align-items: center; height: 28px; padding: 0 7px; gap: 3px; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; background: rgba(30,41,59,0.95); color: #f8fafc; font-size: 12px; cursor: pointer; flex-shrink: 0; } .cr-voice-wrap:hover, .cr-select:hover { border-color: rgba(255,255,255,0.3); } .cr-voice-label { max-width: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; } .cr-voice-caret { font-size: 10px; color: #94a3b8; pointer-events: none; } .cr-voice-wrap .cr-select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; padding: 0; border: none; cursor: pointer; } .cr-select { height: 28px; max-width: 60px; padding: 0 5px; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; background: rgba(30,41,59,0.95); color: #f8fafc; font-size: 12px; outline: none; cursor: pointer; flex-shrink: 0; }',
+    '.cr-progress { min-width: 36px; text-align: center; font-variant-numeric: tabular-nums; color: #cbd5e1; font-size: 12px; padding: 0 2px; white-space: nowrap; flex-shrink: 0; } .cr-divider { width: 1px; height: 18px; background: rgba(255,255,255,0.14); margin: 0 2px; } .cr-meta-row { display: none; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 11px; color: #94a3b8; } .cr-meta-row.visible { display: flex; } .cr-skip-badge { color: #93c5fd; }',
+    '.cr-popover { position: absolute; right: 12px; bottom: calc(100% + 10px); display: none; flex-direction: column; gap: 8px; min-width: 190px; padding: 10px 12px; border: 1px solid rgba(255,255,255,0.14); border-radius: 12px; background: rgba(15,23,42,0.97); box-shadow: 0 12px 28px rgba(0,0,0,0.36); color: #f1f5f9; font-size: 12px; } .cr-popover.visible { display: flex; } .cr-popover.cr-popover-down { top: calc(100% + 10px); bottom: auto; } .cr-popover-title { font-weight: 600; font-size: 11px; color: #94a3b8; letter-spacing: 0.03em; } .cr-check { display: flex; align-items: center; gap: 8px; cursor: pointer; } .cr-check input { accent-color: #3b82f6; margin: 0; }',
+    '.cr-toast { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 2147483647; display: none; padding: 7px 14px; border-radius: 999px; background: rgba(15,23,42,0.94); color: #f8fafc; font-size: 12px; box-shadow: 0 8px 20px rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.12); } .cr-toast.visible { display: block; } .cr-progress-track { position: relative; width: 100%; height: 3px; border-radius: 999px; background: rgba(148,163,184,0.22); cursor: pointer; overflow: hidden; margin-bottom: 2px; transition: height 0.15s ease; } .cr-progress-track:hover { height: 5px; } .cr-progress-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #8b5cf6); transition: width 0.2s ease; }',
+    '.cr-player.cr-theme-light { background: rgba(255,255,255,0.92); color: #0f172a; border-color: rgba(15,23,42,0.12); box-shadow: 0 12px 32px rgba(15,23,42,0.14); } .cr-player.cr-theme-light .cr-icon-btn, .cr-player.cr-theme-light .cr-select, .cr-player.cr-theme-light .cr-voice-wrap, .cr-player.cr-theme-light .cr-summary-copy { background: rgba(241,245,249,0.95); color: #1e293b; border-color: rgba(15,23,42,0.14); } .cr-player.cr-theme-light .cr-icon-btn.primary { background: #2563eb; color: #ffffff; border-color: #2563eb; } .cr-player.cr-theme-light .cr-progress, .cr-player.cr-theme-light .cr-drag-handle, .cr-player.cr-theme-light .cr-sum-pending { color: #475569; } .cr-player.cr-theme-light .cr-summary-card { background: rgba(248,250,252,0.96); border-color: rgba(15,23,42,0.1); } .cr-player.cr-theme-light .cr-summary-head { color: #5b21b6; } .cr-player.cr-theme-light .cr-summary-body { color: #1e293b; } .cr-player.cr-theme-light .cr-sum-sent.active { background: rgba(59,130,246,0.18); color: #0f172a; } .cr-player.cr-theme-light .cr-sum-sent.cursor-selected { background: rgba(14,165,233,0.18); box-shadow: inset 0 0 0 1px rgba(2,132,199,0.5); color: #0f172a; } .cr-sel-group.cr-theme-light { background: rgba(255,255,255,0.95); border-color: rgba(15,23,42,0.12); box-shadow: 0 8px 24px rgba(15,23,42,0.14); } .cr-sel-group.cr-theme-light .cr-sel-btn { color: #0f172a; }',
+    '@media (max-width: 460px) { .cr-player { right: 12px; bottom: 12px; width: calc(100vw - 24px); max-width: calc(100vw - 24px); padding: 6px 8px; } .cr-row { flex-wrap: wrap; gap: 4px; } .cr-progress { min-width: 28px; font-size: 11px; padding: 0 1px; } .cr-divider { display: none; } .cr-voice-wrap { padding: 0 5px; } .cr-voice-label { max-width: 40px; } }',
+    '.cr-dict-card { position: fixed; z-index: 2147483647; display: none; flex-direction: column; width: 368px; max-width: calc(100vw - 24px); max-height: min(520px, 72vh); border-radius: 14px; background: rgba(18,22,32,0.96); color: #f3f6fb; border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 18px 46px rgba(0,0,0,0.45); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); overflow: hidden; font-size: 13px; line-height: 1.55; } .cr-dict-card.visible { display: flex; } .cr-dict-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 12px 14px 10px; border-bottom: 1px solid rgba(255,255,255,0.08); } .cr-dict-head-left { min-width: 0; flex: 1; } .cr-dict-word-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .cr-dict-word { font-size: 17px; font-weight: 700; color: #ffffff; word-break: break-word; } .cr-dict-lemma { display: none; font-size: 11px; padding: 1px 7px; border-radius: 999px; background: rgba(96,165,250,0.18); color: #93c5fd; } .cr-dict-lemma.visible { display: inline-block; } .cr-dict-phonetic { margin-top: 3px; font-size: 12px; color: #9ca3af; display: flex; gap: 10px; flex-wrap: wrap; } .cr-dict-head-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }',
+    '.cr-dict-speak-btn, .cr-dict-close-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.06); color: #e5e7eb; cursor: pointer; padding: 0; transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease; } .cr-dict-speak-btn:hover:not(:disabled), .cr-dict-close-btn:hover { background: rgba(255,255,255,0.14); color: #ffffff; } .cr-dict-speak-btn.speaking { background: rgba(16,185,129,0.24); border-color: rgba(16,185,129,0.6); color: #6ee7b7; } .cr-dict-speak-btn:disabled { opacity: 0.35; cursor: not-allowed; }',
+    '.cr-dict-body { padding: 12px 14px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; } .cr-dict-status { color: #9ca3af; font-size: 12.5px; } .cr-dict-error { color: #fca5a5; background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.3); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; } .cr-dict-context { padding: 7px 10px; border-radius: 8px; background: rgba(16,185,129,0.14); border-left: 3px solid #10b981; color: #d1fae5; font-size: 12.5px; } .cr-dict-context-label { font-weight: 600; color: #6ee7b7; margin-right: 4px; } .cr-dict-meanings { display: flex; flex-direction: column; gap: 5px; } .cr-dict-meaning-row { display: flex; align-items: baseline; gap: 7px; } .cr-dict-pos { flex-shrink: 0; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,0.1); color: #fbbf24; } .cr-dict-zh { color: #f3f6fb; font-size: 13.5px; }',
+    '.cr-dict-section { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.08); } .cr-dict-section-title { font-size: 11.5px; font-weight: 600; color: #9ca3af; letter-spacing: 0.02em; } .cr-dict-tip { font-size: 12.5px; color: #dbeafe; padding-left: 10px; position: relative; } .cr-dict-tip::before { content: "•"; position: absolute; left: 0; color: #60a5fa; } .cr-dict-example { display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; border-radius: 8px; background: rgba(255,255,255,0.04); } .cr-dict-example-en-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; } .cr-dict-example-en { flex: 1; color: #f9fafb; font-size: 12.8px; line-height: 1.45; } .cr-dict-example-speak { width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0; } .cr-dict-example-zh { color: #9ca3af; font-size: 12px; line-height: 1.4; } .cr-dict-cursor { display: inline-block; width: 6px; height: 13px; margin-left: 3px; vertical-align: -2px; background: #10b981; border-radius: 1px; animation: cr-dict-blink 0.9s steps(2, start) infinite; } @keyframes cr-dict-blink { to { visibility: hidden; } }',
+    '.cr-dict-card.cr-theme-light { background: rgba(255,255,255,0.97); color: #111827; border-color: rgba(15,23,42,0.12); box-shadow: 0 16px 40px rgba(15,23,42,0.16); } .cr-dict-card.cr-theme-light .cr-dict-head { border-bottom-color: rgba(15,23,42,0.08); } .cr-dict-card.cr-theme-light .cr-dict-word { color: #0f172a; } .cr-dict-card.cr-theme-light .cr-dict-lemma { background: rgba(37,99,235,0.1); color: #1d4ed8; } .cr-dict-card.cr-theme-light .cr-dict-phonetic, .cr-dict-card.cr-theme-light .cr-dict-status, .cr-dict-card.cr-theme-light .cr-dict-section-title, .cr-dict-card.cr-theme-light .cr-dict-example-zh { color: #4b5563; } .cr-dict-card.cr-theme-light .cr-dict-speak-btn, .cr-dict-card.cr-theme-light .cr-dict-close-btn { border-color: rgba(15,23,42,0.12); background: rgba(15,23,42,0.04); color: #374151; } .cr-dict-card.cr-theme-light .cr-dict-speak-btn:hover:not(:disabled), .cr-dict-card.cr-theme-light .cr-dict-close-btn:hover { background: rgba(15,23,42,0.1); color: #111827; } .cr-dict-card.cr-theme-light .cr-dict-speak-btn.speaking { background: rgba(16,185,129,0.16); border-color: rgba(5,150,105,0.5); color: #047857; } .cr-dict-card.cr-theme-light .cr-dict-context { background: rgba(16,185,129,0.1); color: #065f46; } .cr-dict-card.cr-theme-light .cr-dict-context-label { color: #047857; } .cr-dict-card.cr-theme-light .cr-dict-pos { background: rgba(245,158,11,0.16); color: #b45309; } .cr-dict-card.cr-theme-light .cr-dict-zh, .cr-dict-card.cr-theme-light .cr-dict-example-en { color: #111827; } .cr-dict-card.cr-theme-light .cr-dict-section { border-top-color: rgba(15,23,42,0.08); } .cr-dict-card.cr-theme-light .cr-dict-tip { color: #1e3a8a; } .cr-dict-card.cr-theme-light .cr-dict-example { background: rgba(15,23,42,0.04); } .cr-dict-card.cr-theme-light .cr-dict-error { color: #b91c1c; background: rgba(239,68,68,0.08); border-color: rgba(239,68,68,0.25); }'
+  ].join('\n');
 
   class ReaderUI {
     constructor(callbacks) {
@@ -898,6 +81,10 @@
       this._pendingUserScrollPaused = null;
       this._activeDragCleanup = null;
       this._activeResizeCleanup = null;
+      this._layoutPrefLoaded = false;
+      this._layoutRestorePending = false;
+      this._layoutDirtyPatch = null;
+      this._userDraggedLayout = false;
       this._popoverOutsideBound = false;
       this._dictOutsideBound = false;
       this._dictVisible = false;
@@ -910,35 +97,22 @@
       this._windowResizeBound = false;
       this._onDocumentMouseDown = (e) => {
         if (!this.popoverOpen || !this.host || !this.els) return;
-        if (
-          this._isEventInsideEl(e, this.els.popover) ||
-          this._isEventInsideEl(e, this.els.filterBtn)
-        ) {
-          return;
-        }
+        if (this._isEventInsideEl(e, this.els.popover) || this._isEventInsideEl(e, this.els.filterBtn)) return;
         this.closePopover();
       };
       this._onDictOutsideMouseDown = (e) => {
         if (!this._dictVisible || !this.host || !this.els) return;
-        if (
-          this._isEventInsideEl(e, this.els.dictCard) ||
-          this._isEventInsideEl(e, this.els.selGroup)
-        ) {
-          return;
-        }
+        if (this._isEventInsideEl(e, this.els.dictCard) || this._isEventInsideEl(e, this.els.selGroup)) return;
         this.hideDictionaryCard({ notify: true });
       };
       this._onDictKeyDown = (e) => {
-        if (!this._dictVisible) return;
-        if (e && e.key === 'Escape') {
+        if (this._dictVisible && e && e.key === 'Escape') {
           if (typeof e.preventDefault === 'function') e.preventDefault();
           if (typeof e.stopPropagation === 'function') e.stopPropagation();
           this.hideDictionaryCard({ notify: true });
         }
       };
-      this._onWindowResize = () => {
-        this._clampPlayerToViewport();
-      };
+      this._onWindowResize = () => this._clampPlayerToViewport();
     }
 
     _isEventInsideEl(e, el) {
@@ -947,33 +121,29 @@
         const path = e.composedPath();
         if (Array.isArray(path) && path.includes(el)) return true;
       }
-      let cur = e.target || null;
-      while (cur) {
+      for (let cur = e.target || null; cur; cur = cur.parentNode || cur.parentElement || null) {
         if (cur === el) return true;
-        cur = cur.parentNode || cur.parentElement || null;
       }
       return false;
     }
 
     _bindWindowResize() {
-      if (this._windowResizeBound) return;
-      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      if (!this._windowResizeBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('resize', this._onWindowResize);
         this._windowResizeBound = true;
       }
     }
 
     _unbindWindowResize() {
-      if (!this._windowResizeBound) return;
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      if (this._windowResizeBound && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('resize', this._onWindowResize);
       }
       this._windowResizeBound = false;
     }
 
     _clampPlayerToViewport() {
-      if (!this.host || !this.els || !this.els.player) return;
-      const player = this.els.player;
+      const player = this.host && this.els && this.els.player;
+      if (!player) return;
       const hasLeft = Boolean(player.style.left && player.style.left !== 'auto');
       const hasTop = Boolean(player.style.top && player.style.top !== 'auto');
       if (!hasLeft && !hasTop) return;
@@ -983,25 +153,16 @@
         if (Number.isFinite(currentLeft)) {
           const winWidth = (typeof window !== 'undefined' && window.innerWidth) || 1280;
           const rect = typeof player.getBoundingClientRect === 'function' ? player.getBoundingClientRect() : null;
-          const playerWidth =
-            rect && typeof rect.width === 'number' && rect.width > 0 ? rect.width : 320;
+          const playerWidth = rect && typeof rect.width === 'number' && rect.width > 0 ? rect.width : 320;
           const maxLeft = Math.max(8, Math.round(winWidth - playerWidth - 8));
-          const clampedLeft = Math.max(8, Math.min(maxLeft, Math.round(currentLeft)));
-          player.style.left = `${clampedLeft}px`;
+          player.style.left = `${Math.max(8, Math.min(maxLeft, Math.round(currentLeft)))}px`;
         }
       }
-      if (hasTop) {
-        this._clampPlayerTopToViewport();
-      }
+      if (hasTop) this._clampPlayerTopToViewport();
     }
 
-    isPopoverOpen() {
-      return Boolean(this.popoverOpen);
-    }
-
-    isDictionaryOpen() {
-      return Boolean(this._dictVisible);
-    }
+    isPopoverOpen() { return Boolean(this.popoverOpen); }
+    isDictionaryOpen() { return Boolean(this._dictVisible); }
 
     _openPopover() {
       if (!this.host || !this.els || !this.els.popover) return;
@@ -1011,21 +172,12 @@
         const rect = this.els.player.getBoundingClientRect();
         const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
         const bottom = typeof rect.bottom === 'number' ? rect.bottom : rect.top + (rect.height || 0);
-        const spaceBelow = winHeight - bottom;
-        if (typeof rect.top === 'number' && rect.top < 230 && spaceBelow > rect.top) {
-          openDown = true;
-        }
+        if (typeof rect.top === 'number' && rect.top < 230 && winHeight - bottom > rect.top) openDown = true;
       }
       this.els.popover.classList.toggle('cr-popover-down', openDown);
       this.els.popover.classList.add('visible');
-      if (this.els.filterBtn) {
-        this.els.filterBtn.classList.add('active');
-      }
-      if (
-        !this._popoverOutsideBound &&
-        typeof document !== 'undefined' &&
-        typeof document.addEventListener === 'function'
-      ) {
+      if (this.els.filterBtn) this.els.filterBtn.classList.add('active');
+      if (!this._popoverOutsideBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('mousedown', this._onDocumentMouseDown, true);
         this._popoverOutsideBound = true;
       }
@@ -1033,11 +185,7 @@
 
     closePopover() {
       this.popoverOpen = false;
-      if (
-        this._popoverOutsideBound &&
-        typeof document !== 'undefined' &&
-        typeof document.removeEventListener === 'function'
-      ) {
+      if (this._popoverOutsideBound && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('mousedown', this._onDocumentMouseDown, true);
       }
       this._popoverOutsideBound = false;
@@ -1046,28 +194,22 @@
         this.els.popover.classList.remove('visible');
         this.els.popover.classList.remove('cr-popover-down');
       }
-      if (this.els.filterBtn) {
-        this.els.filterBtn.classList.remove('active');
-      }
+      if (this.els.filterBtn) this.els.filterBtn.classList.remove('active');
     }
 
     _cleanupActivePointerInteractions() {
-      if (typeof this._activeDragCleanup === 'function') {
-        const cleanup = this._activeDragCleanup;
-        this._activeDragCleanup = null;
-        cleanup();
-      }
-      if (typeof this._activeResizeCleanup === 'function') {
-        const cleanup = this._activeResizeCleanup;
-        this._activeResizeCleanup = null;
-        cleanup();
+      for (const prop of ['_activeDragCleanup', '_activeResizeCleanup']) {
+        if (typeof this[prop] === 'function') {
+          const fn = this[prop];
+          this[prop] = null;
+          fn();
+        }
       }
     }
 
     _clampPlayerTopToViewport() {
-      if (!this.host || !this.els || !this.els.player) return;
-      const player = this.els.player;
-      if (!player.style.top || player.style.top === 'auto') return;
+      const player = this.host && this.els && this.els.player;
+      if (!player || !player.style.top || player.style.top === 'auto') return;
       const currentTop = parseFloat(player.style.top);
       if (!Number.isFinite(currentTop)) return;
       const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
@@ -1077,8 +219,7 @@
           ? rect.height
           : (parseFloat(this.els.summaryBody && this.els.summaryBody.style.height) || 0) + 108;
       const maxTop = Math.max(8, Math.round(winHeight - playerHeight - 8));
-      const clampedTop = Math.max(8, Math.min(maxTop, Math.round(currentTop)));
-      player.style.top = `${clampedTop}px`;
+      player.style.top = `${Math.max(8, Math.min(maxTop, Math.round(currentTop)))}px`;
     }
 
     _ensureMounted() {
@@ -1088,15 +229,9 @@
         const { voices, selectedVoiceName, opts } = this._pendingVoices;
         this._applyVoices(voices, selectedVoiceName, opts);
       }
-      if (this._pendingSettings) {
-        this._applySettings(this._pendingSettings);
-      }
-      if (this._pendingPlaybackState) {
-        this._applyPlaybackState(this._pendingPlaybackState);
-      }
-      if (this._pendingUserScrollPaused !== null) {
-        this._applyUserScrollPaused(this._pendingUserScrollPaused);
-      }
+      if (this._pendingSettings) this._applySettings(this._pendingSettings);
+      if (this._pendingPlaybackState) this._applyPlaybackState(this._pendingPlaybackState);
+      if (this._pendingUserScrollPaused !== null) this._applyUserScrollPaused(this._pendingUserScrollPaused);
     }
 
     _mount() {
@@ -1104,7 +239,6 @@
       if (existing) existing.remove();
 
       this.skipSpecs = getSkipOptionSpecs();
-
       this.host = document.createElement('div');
       this.host.id = 'chrome-reader-host';
       this.shadow = this.host.attachShadow({ mode: 'open' });
@@ -1113,210 +247,95 @@
       styleEl.textContent = STYLES;
       this.shadow.appendChild(styleEl);
 
-      // 1. Selection trigger pill group (朗读 | 说重点)
       const selGroup = document.createElement('div');
       selGroup.className = 'cr-sel-group';
-
-      const selBtn = document.createElement('button');
-      selBtn.className = 'cr-sel-btn';
-      selBtn.type = 'button';
-      selBtn.innerHTML = `${ICONS.speaker}<span>朗读</span>`;
-      selBtn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      });
-      selBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.hideSelectionButton();
-        this.callbacks.onReadSelection && this.callbacks.onReadSelection();
-      });
-
-      const selSummaryBtn = document.createElement('button');
-      selSummaryBtn.className = 'cr-sel-btn summary';
-      selSummaryBtn.type = 'button';
-      selSummaryBtn.innerHTML = `${ICONS.sparkle}<span>说重点</span>`;
-      selSummaryBtn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      });
-      selSummaryBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.hideSelectionButton();
-        this.callbacks.onSummarizeSelection && this.callbacks.onSummarizeSelection();
-      });
-
-      const selTranslateBtn = document.createElement('button');
-      selTranslateBtn.className = 'cr-sel-btn translate';
-      selTranslateBtn.type = 'button';
-      selTranslateBtn.innerHTML = `${ICONS.translate}<span>译读</span>`;
-      selTranslateBtn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      });
-      selTranslateBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.hideSelectionButton();
-        this.callbacks.onTranslateSelection && this.callbacks.onTranslateSelection();
-      });
-
-      const selDictBtn = document.createElement('button');
-      selDictBtn.className = 'cr-sel-btn dict';
-      selDictBtn.type = 'button';
-      selDictBtn.innerHTML = `${ICONS.book}<span>查词</span>`;
-      selDictBtn.style.display = 'none';
-      selDictBtn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      });
-      selDictBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.hideSelectionButton();
-        this.callbacks.onDictionarySelection && this.callbacks.onDictionarySelection();
-      });
-
-      selGroup.appendChild(selBtn);
-      selGroup.appendChild(selTranslateBtn);
-      selGroup.appendChild(selSummaryBtn);
-      selGroup.appendChild(selDictBtn);
+      const makeSelBtn = (extraCls, icon, label, cbKey, hidden = false) => {
+        const btn = document.createElement('button');
+        btn.className = extraCls ? `cr-sel-btn ${extraCls}` : 'cr-sel-btn';
+        btn.type = 'button';
+        btn.innerHTML = `${icon}<span>${label}</span>`;
+        if (hidden) btn.style.display = 'none';
+        btn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.hideSelectionButton();
+          this.callbacks[cbKey] && this.callbacks[cbKey]();
+        });
+        selGroup.appendChild(btn);
+        return btn;
+      };
+      const selBtn = makeSelBtn('', ICONS.speaker, '朗读', 'onReadSelection');
+      const selTranslateBtn = makeSelBtn('translate', ICONS.translate, '译读', 'onTranslateSelection');
+      const selSummaryBtn = makeSelBtn('summary', ICONS.sparkle, '说重点', 'onSummarizeSelection');
+      const selDictBtn = makeSelBtn('dict', ICONS.book, '查词', 'onDictionarySelection', true);
       this.shadow.appendChild(selGroup);
-
-      // 2. Floating mini player
-      const skipCheckboxesHtml = this.skipSpecs
-        .map(
-          (spec) =>
-            `<label class="cr-check"><input type="checkbox" id="${spec.uiInputId}" />${spec.uiLabel}</label>`
-        )
-        .join('\n          ');
 
       const player = document.createElement('div');
       player.className = 'cr-player';
-      player.innerHTML = `
-        <div class="cr-popover" id="cr-popover">
-          <div class="cr-popover-title">智能跳过与滚动</div>
-          ${skipCheckboxesHtml}
-          <label class="cr-check"><input type="checkbox" id="cr-opt-center" />自动居中高亮</label>
-        </div>
-        <div class="cr-summary-card" id="cr-summary-card">
-          <div class="cr-summary-resizer" id="cr-summary-resizer" title="向上拖拽扩大文本显示区"></div>
-          <div class="cr-summary-head">
-            <span id="cr-summary-title">AI 重点摘要</span>
-            <div class="cr-summary-actions" id="cr-summary-actions">
-              <button class="cr-summary-copy" id="cr-summary-replay" type="button" title="从头重听摘要">重听</button>
-              <button class="cr-summary-copy" id="cr-summary-copy" type="button" title="复制摘要文本">复制</button>
-              <button class="cr-summary-copy" id="cr-summary-toggle" type="button" title="收起或展开摘要正文">收起</button>
-            </div>
-          </div>
-          <div class="cr-summary-body" id="cr-summary-body"></div>
-        </div>
-        <div class="cr-progress-track" id="cr-progress-track" title="点击跳转到对应进度">
-          <div class="cr-progress-fill" id="cr-progress-fill"></div>
-        </div>
-        <div class="cr-row">
-          <span class="cr-drag-handle" id="cr-drag-handle" title="按住拖拽移动">⋮⋮</span>
-          <button class="cr-icon-btn" id="cr-prev" title="上一句">${ICONS.prev}</button>
-          <button class="cr-icon-btn primary" id="cr-toggle" title="暂停 / 继续">${ICONS.pause}</button>
-          <button class="cr-icon-btn" id="cr-next" title="下一句">${ICONS.next}</button>
-          <span class="cr-progress" id="cr-progress">0 / 0</span>
-          <div class="cr-divider"></div>
-          <div class="cr-voice-wrap" title="临时切换当前页声音（不改全局默认）">
-            <span class="cr-voice-label" id="cr-voice-label">声音</span>
-            <span class="cr-voice-caret">▾</span>
-            <select class="cr-select" id="cr-voice" title="临时切换当前页声音（不改全局默认）"></select>
-          </div>
-          <select class="cr-select" id="cr-rate" title="临时调整当前页语速（不改全局默认）" style="max-width:62px;"></select>
-          <button class="cr-icon-btn" id="cr-continue" title="连读全文：读完选中内容后继续朗读正文">${ICONS.continue}</button>
-          <button class="cr-icon-btn" id="cr-center" title="将当前朗读文字居中">${ICONS.center}</button>
-          <button class="cr-icon-btn" id="cr-filter" title="智能跳过设置">${ICONS.filter}</button>
-          <button class="cr-icon-btn" id="cr-stop" title="停止并关闭">${ICONS.close}</button>
-        </div>
-        <div class="cr-meta-row" id="cr-meta-row">
-          <span class="cr-skip-badge" id="cr-skip-badge"></span>
-          <span id="cr-status-hint"></span>
-        </div>
-      `;
+      player.innerHTML = [
+        '<div class="cr-popover" id="cr-popover"><div class="cr-popover-title">智能跳过与滚动</div><div id="cr-skip-options"></div><label class="cr-check"><input type="checkbox" id="cr-opt-center" />自动居中高亮</label></div>',
+        '<div class="cr-summary-card" id="cr-summary-card"><div class="cr-summary-resizer" id="cr-summary-resizer" title="向上拖拽扩大文本显示区"></div>',
+        '<div class="cr-summary-head"><span id="cr-summary-title">AI 重点摘要</span><div class="cr-summary-actions" id="cr-summary-actions">',
+        '<button class="cr-summary-copy" id="cr-summary-replay" type="button" title="从头重听摘要">重听</button><button class="cr-summary-copy" id="cr-summary-copy" type="button" title="复制摘要文本">复制</button><button class="cr-summary-copy" id="cr-summary-toggle" type="button" title="收起或展开摘要正文">收起</button>',
+        '</div></div><div class="cr-summary-body" id="cr-summary-body"></div></div>',
+        '<div class="cr-progress-track" id="cr-progress-track" title="点击跳转到对应进度"><div class="cr-progress-fill" id="cr-progress-fill"></div></div>',
+        `<div class="cr-row"><span class="cr-drag-handle" id="cr-drag-handle" title="按住拖拽移动">⋮⋮</span><button class="cr-icon-btn" id="cr-prev" title="上一句">${ICONS.prev}</button><button class="cr-icon-btn primary" id="cr-toggle" title="暂停 / 继续">${ICONS.pause}</button><button class="cr-icon-btn" id="cr-next" title="下一句">${ICONS.next}</button><span class="cr-progress" id="cr-progress">0 / 0</span><div class="cr-divider"></div>`,
+        '<div class="cr-voice-wrap" title="临时切换当前页声音（不改全局默认）"><span class="cr-voice-label" id="cr-voice-label">声音</span><span class="cr-voice-caret">▾</span><select class="cr-select" id="cr-voice" title="临时切换当前页声音（不改全局默认）"></select></div>',
+        `<select class="cr-select" id="cr-rate" title="临时调整当前页语速（不改全局默认）" style="max-width:62px;"></select><button class="cr-icon-btn" id="cr-continue" title="连读全文：读完选中内容后继续朗读正文">${ICONS.continue}</button><button class="cr-icon-btn" id="cr-center" title="将当前朗读文字居中">${ICONS.center}</button><button class="cr-icon-btn" id="cr-filter" title="智能跳过设置">${ICONS.filter}</button><button class="cr-icon-btn" id="cr-stop" title="停止并关闭">${ICONS.close}</button></div>`,
+        '<div class="cr-meta-row" id="cr-meta-row"><span class="cr-skip-badge" id="cr-skip-badge"></span><span id="cr-status-hint"></span></div>'
+      ].join('');
       this.shadow.appendChild(player);
 
-      // 3. Toast
+      const skipOptionsContainer = this.shadow.querySelector('#cr-skip-options');
+      if (skipOptionsContainer) {
+        for (const spec of this.skipSpecs) {
+          const label = document.createElement('label');
+          label.className = 'cr-check';
+          const input = document.createElement('input');
+          input.type = 'checkbox';
+          input.id = spec.uiInputId;
+          const labelSpan = document.createElement('span');
+          labelSpan.textContent = spec.uiLabel;
+          label.appendChild(input);
+          label.appendChild(labelSpan);
+          skipOptionsContainer.appendChild(label);
+        }
+      }
+
       const toast = document.createElement('div');
       toast.className = 'cr-toast';
       this.shadow.appendChild(toast);
 
-      // 4. Dictionary popover card
       const dictCard = document.createElement('div');
       dictCard.className = 'cr-dict-card';
       dictCard.id = 'cr-dict-card';
-      dictCard.innerHTML = `
-        <div class="cr-dict-head">
-          <div class="cr-dict-head-left">
-            <div class="cr-dict-word-row">
-              <span class="cr-dict-word" id="cr-dict-word"></span>
-              <span class="cr-dict-lemma" id="cr-dict-lemma"></span>
-            </div>
-            <div class="cr-dict-phonetic" id="cr-dict-phonetic"></div>
-          </div>
-          <div class="cr-dict-head-actions">
-            <button class="cr-dict-speak-btn" id="cr-dict-speak-word" type="button" title="朗读单词">${ICONS.speaker}</button>
-            <button class="cr-dict-close-btn" id="cr-dict-close" type="button" title="关闭词典">${ICONS.close}</button>
-          </div>
-        </div>
-        <div class="cr-dict-body" id="cr-dict-body"></div>
-      `;
+      dictCard.innerHTML = [
+        '<div class="cr-dict-head"><div class="cr-dict-head-left"><div class="cr-dict-word-row"><span class="cr-dict-word" id="cr-dict-word"></span><span class="cr-dict-lemma" id="cr-dict-lemma"></span></div><div class="cr-dict-phonetic" id="cr-dict-phonetic"></div></div>',
+        `<div class="cr-dict-head-actions"><button class="cr-dict-speak-btn" id="cr-dict-speak-word" type="button" title="朗读单词">${ICONS.speaker}</button><button class="cr-dict-close-btn" id="cr-dict-close" type="button" title="关闭词典">${ICONS.close}</button></div></div>`,
+        '<div class="cr-dict-body" id="cr-dict-body"></div>'
+      ].join('');
       this.shadow.appendChild(dictCard);
 
       (document.body || document.documentElement).appendChild(this.host);
 
       const q = (sel) => this.shadow.querySelector(sel);
       this.els = {
-        selGroup,
-        selBtn,
-        selDictBtn,
-        selTranslateBtn,
-        selSummaryBtn,
-        dictCard,
-        dictWord: q('#cr-dict-word'),
-        dictLemma: q('#cr-dict-lemma'),
-        dictPhonetic: q('#cr-dict-phonetic'),
-        dictSpeakWordBtn: q('#cr-dict-speak-word'),
-        dictCloseBtn: q('#cr-dict-close'),
-        dictBody: q('#cr-dict-body'),
-        player,
-        toast,
-        summaryCard: q('#cr-summary-card'),
-        summaryResizer: q('#cr-summary-resizer'),
-        summaryTitle: q('#cr-summary-title'),
-        summaryActions: q('#cr-summary-actions'),
-        summaryReplayBtn: q('#cr-summary-replay'),
-        summaryCopyBtn: q('#cr-summary-copy'),
-        summaryToggleBtn: q('#cr-summary-toggle'),
-        summaryBody: q('#cr-summary-body'),
-        progressTrack: q('#cr-progress-track'),
-        progressFill: q('#cr-progress-fill'),
-        voiceLabel: q('#cr-voice-label'),
-        popover: q('#cr-popover'),
-        prevBtn: q('#cr-prev'),
-        toggleBtn: q('#cr-toggle'),
-        nextBtn: q('#cr-next'),
-        stopBtn: q('#cr-stop'),
-        continueBtn: q('#cr-continue'),
-        centerBtn: q('#cr-center'),
-        filterBtn: q('#cr-filter'),
-        progress: q('#cr-progress'),
-        voiceSelect: q('#cr-voice'),
-        rateSelect: q('#cr-rate'),
-        metaRow: q('#cr-meta-row'),
-        skipBadge: q('#cr-skip-badge'),
-        statusHint: q('#cr-status-hint'),
+        selGroup, selBtn, selDictBtn, selTranslateBtn, selSummaryBtn, dictCard, player, toast,
+        dictWord: q('#cr-dict-word'), dictLemma: q('#cr-dict-lemma'), dictPhonetic: q('#cr-dict-phonetic'),
+        dictSpeakWordBtn: q('#cr-dict-speak-word'), dictCloseBtn: q('#cr-dict-close'), dictBody: q('#cr-dict-body'),
+        summaryCard: q('#cr-summary-card'), summaryResizer: q('#cr-summary-resizer'), summaryTitle: q('#cr-summary-title'),
+        summaryActions: q('#cr-summary-actions'), summaryReplayBtn: q('#cr-summary-replay'),
+        summaryCopyBtn: q('#cr-summary-copy'), summaryToggleBtn: q('#cr-summary-toggle'), summaryBody: q('#cr-summary-body'),
+        progressTrack: q('#cr-progress-track'), progressFill: q('#cr-progress-fill'), voiceLabel: q('#cr-voice-label'),
+        popover: q('#cr-popover'), prevBtn: q('#cr-prev'), toggleBtn: q('#cr-toggle'), nextBtn: q('#cr-next'),
+        stopBtn: q('#cr-stop'), continueBtn: q('#cr-continue'), centerBtn: q('#cr-center'), filterBtn: q('#cr-filter'),
+        progress: q('#cr-progress'), voiceSelect: q('#cr-voice'), rateSelect: q('#cr-rate'),
+        metaRow: q('#cr-meta-row'), skipBadge: q('#cr-skip-badge'), statusHint: q('#cr-status-hint'),
         optCenter: q('#cr-opt-center')
       };
-      for (const spec of this.skipSpecs) {
-        this.els[spec.prop] = q(`#${spec.uiInputId}`);
-      }
+      for (const spec of this.skipSpecs) this.els[spec.prop] = q(`#${spec.uiInputId}`);
 
-      // Populate rate dropdown
       for (const speed of SPEED_OPTIONS) {
         const opt = document.createElement('option');
         opt.value = String(speed);
@@ -1325,6 +344,20 @@
       }
 
       this._bindEvents();
+    }
+
+    _bindWindowDragSession(cleanupProp, onMove, onFinish) {
+      const onUp = () => {
+        if (this[cleanupProp] === onUp) this[cleanupProp] = null;
+        onFinish();
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onUp);
+      };
+      this[cleanupProp] = onUp;
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
     }
 
     _bindEvents() {
@@ -1343,9 +376,7 @@
       if (els.dictSpeakWordBtn) {
         els.dictSpeakWordBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (this._dictWord && callbacks.onDictionarySpeakWord) {
-            callbacks.onDictionarySpeakWord(this._dictWord);
-          }
+          if (this._dictWord && callbacks.onDictionarySpeakWord) callbacks.onDictionarySpeakWord(this._dictWord);
         });
       }
       els.continueBtn.addEventListener('click', () => {
@@ -1357,11 +388,8 @@
 
       els.filterBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (this.popoverOpen) {
-          this.closePopover();
-        } else {
-          this._openPopover();
-        }
+        if (this.popoverOpen) this.closePopover();
+        else this._openPopover();
       });
 
       els.voiceSelect.addEventListener('change', () => {
@@ -1371,28 +399,22 @@
 
       els.rateSelect.addEventListener('change', () => {
         const rate = parseFloat(els.rateSelect.value) || 1.0;
-        if (callbacks.onRateChange) {
-          callbacks.onRateChange(rate);
-        } else if (callbacks.onSettingChange) {
-          callbacks.onSettingChange({ rate });
-        }
+        if (callbacks.onRateChange) callbacks.onRateChange(rate);
+        else if (callbacks.onSettingChange) callbacks.onSettingChange({ rate });
       });
 
       const bindToggle = (inputEl, key) => {
-        if (!inputEl) return;
-        inputEl.addEventListener('change', () => {
-          callbacks.onSettingChange && callbacks.onSettingChange({ [key]: inputEl.checked });
-        });
+        if (inputEl) {
+          inputEl.addEventListener('change', () => {
+            callbacks.onSettingChange && callbacks.onSettingChange({ [key]: inputEl.checked });
+          });
+        }
       };
-      for (const spec of this.skipSpecs) {
-        bindToggle(els[spec.prop], spec.key);
-      }
+      for (const spec of this.skipSpecs) bindToggle(els[spec.prop], spec.key);
       bindToggle(els.optCenter, 'autoCenter');
 
       if (els.summaryReplayBtn) {
-        els.summaryReplayBtn.addEventListener('click', () => {
-          callbacks.onSummaryReplay && callbacks.onSummaryReplay();
-        });
+        els.summaryReplayBtn.addEventListener('click', () => callbacks.onSummaryReplay && callbacks.onSummaryReplay());
       }
 
       if (els.summaryToggleBtn) {
@@ -1409,12 +431,10 @@
 
           if (prevRect && typeof els.player.getBoundingClientRect === 'function') {
             const nextRect = els.player.getBoundingClientRect();
-            const prevBottom =
-              typeof prevRect.bottom === 'number' ? prevRect.bottom : prevRect.top + prevRect.height;
+            const prevBottom = typeof prevRect.bottom === 'number' ? prevRect.bottom : prevRect.top + prevRect.height;
             const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
             const maxTop = Math.max(8, Math.round(winHeight - nextRect.height - 8));
-            const nextTop = Math.max(8, Math.min(maxTop, Math.round(prevBottom - nextRect.height)));
-            els.player.style.top = `${nextTop}px`;
+            els.player.style.top = `${Math.max(8, Math.min(maxTop, Math.round(prevBottom - nextRect.height)))}px`;
           }
         });
       }
@@ -1435,7 +455,6 @@
         });
       }
 
-      // Upward resize handle on top of summary card
       if (els.summaryResizer) {
         els.summaryResizer.addEventListener('mousedown', (e) => {
           if (e && typeof e.button === 'number' && e.button !== 0) return;
@@ -1445,64 +464,43 @@
           const body = els.summaryBody;
           if (!body) return;
           this._cleanupActivePointerInteractions();
-          const bodyRect =
-            typeof body.getBoundingClientRect === 'function'
-              ? body.getBoundingClientRect()
-              : { height: 180 };
+          const bodyRect = typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect() : { height: 180 };
           const startY = e.clientY;
           const startHeight = bodyRect.height || parseInt(body.style.height, 10) || 180;
           const hasExplicitTop = Boolean(els.player.style.top && els.player.style.top !== 'auto');
           const startPlayerTop = hasExplicitTop ? parseFloat(els.player.style.top) : null;
 
-          const onResizeMove = (moveEv) => {
-            const maxH = Math.max(180, (window.innerHeight || 800) - 140);
-            const deltaUp = startY - moveEv.clientY;
-            const nextH = Math.max(90, Math.min(maxH, Math.round(startHeight + deltaUp)));
-            body.style.height = `${nextH}px`;
-            body.style.maxHeight = `${nextH}px`;
-            if (hasExplicitTop && Number.isFinite(startPlayerTop)) {
-              const actualDelta = nextH - startHeight;
-              els.player.style.top = `${Math.max(8, Math.round(startPlayerTop - actualDelta))}px`;
+          this._bindWindowDragSession(
+            '_activeResizeCleanup',
+            (moveEv) => {
+              const maxH = Math.max(180, (window.innerHeight || 800) - 140);
+              const nextH = Math.max(90, Math.min(maxH, Math.round(startHeight + (startY - moveEv.clientY))));
+              body.style.height = `${nextH}px`;
+              body.style.maxHeight = `${nextH}px`;
+              if (hasExplicitTop && Number.isFinite(startPlayerTop)) {
+                els.player.style.top = `${Math.max(8, Math.round(startPlayerTop - (nextH - startHeight)))}px`;
+              }
+            },
+            () => {
+              const finalH = parseInt(body.style.height, 10);
+              if (Number.isFinite(finalH) && finalH >= 90) this._saveLayoutPref({ bodyHeight: finalH });
             }
-          };
-
-          const onResizeUp = () => {
-            if (this._activeResizeCleanup === onResizeUp) {
-              this._activeResizeCleanup = null;
-            }
-            const finalH = parseInt(body.style.height, 10);
-            if (Number.isFinite(finalH) && finalH >= 90) {
-              this._saveLayoutPref({ bodyHeight: finalH });
-            }
-            window.removeEventListener('mousemove', onResizeMove);
-            window.removeEventListener('mouseup', onResizeUp);
-            window.removeEventListener('blur', onResizeUp);
-          };
-
-          this._activeResizeCleanup = onResizeUp;
-          window.addEventListener('mousemove', onResizeMove);
-          window.addEventListener('mouseup', onResizeUp);
-          window.addEventListener('blur', onResizeUp);
+          );
         });
       }
 
-      // Draggable floating player (initially anchored at bottom-right)
       const isInteractiveTarget = (target) => {
         if (!target) return false;
         if (typeof target.closest === 'function') {
           return Boolean(
-            target.closest(
-              'button, select, input, label, textarea, .cr-summary-body, .cr-summary-resizer, .cr-popover'
-            )
+            target.closest('button, select, input, label, textarea, .cr-summary-body, .cr-summary-resizer, .cr-popover')
           );
         }
-        const tag = (target.tagName || '').toUpperCase();
-        return ['BUTTON', 'SELECT', 'INPUT', 'LABEL', 'TEXTAREA'].includes(tag);
+        return ['BUTTON', 'SELECT', 'INPUT', 'LABEL', 'TEXTAREA'].includes((target.tagName || '').toUpperCase());
       };
 
       els.player.addEventListener('mousedown', (e) => {
-        if (e && typeof e.button === 'number' && e.button !== 0) return;
-        if (isInteractiveTarget(e && e.target)) return;
+        if ((e && typeof e.button === 'number' && e.button !== 0) || isInteractiveTarget(e && e.target)) return;
         if (typeof els.player.getBoundingClientRect !== 'function') return;
         this._cleanupActivePointerInteractions();
 
@@ -1521,37 +519,26 @@
         els.player.classList.add('dragging');
         if (e.preventDefault) e.preventDefault();
 
-        const onMove = (moveEv) => {
-          const maxLeft = Math.max(8, (window.innerWidth || 1280) - width - 8);
-          const maxTop = Math.max(8, (window.innerHeight || 800) - height - 8);
-          const nextLeft = Math.max(8, Math.min(maxLeft, startLeft + (moveEv.clientX - startX)));
-          const nextTop = Math.max(8, Math.min(maxTop, startTop + (moveEv.clientY - startY)));
-          els.player.style.left = `${Math.round(nextLeft)}px`;
-          els.player.style.top = `${Math.round(nextTop)}px`;
-        };
-
-        const onUp = () => {
-          if (this._activeDragCleanup === onUp) {
-            this._activeDragCleanup = null;
+        this._bindWindowDragSession(
+          '_activeDragCleanup',
+          (moveEv) => {
+            const maxLeft = Math.max(8, (window.innerWidth || 1280) - width - 8);
+            const maxTop = Math.max(8, (window.innerHeight || 800) - height - 8);
+            els.player.style.left = `${Math.round(Math.max(8, Math.min(maxLeft, startLeft + (moveEv.clientX - startX))))}px`;
+            els.player.style.top = `${Math.round(Math.max(8, Math.min(maxTop, startTop + (moveEv.clientY - startY))))}px`;
+          },
+          () => {
+            els.player.classList.remove('dragging');
+            const curLeft = parseFloat(els.player.style.left);
+            const curTop = parseFloat(els.player.style.top);
+            if (Number.isFinite(curLeft) && Number.isFinite(curTop)) {
+              this._saveLayoutPref({
+                leftRatio: curLeft / Math.max(1, window.innerWidth || 1280),
+                topRatio: curTop / Math.max(1, window.innerHeight || 800)
+              });
+            }
           }
-          els.player.classList.remove('dragging');
-          const curLeft = parseFloat(els.player.style.left);
-          const curTop = parseFloat(els.player.style.top);
-          if (Number.isFinite(curLeft) && Number.isFinite(curTop)) {
-            this._saveLayoutPref({
-              leftRatio: curLeft / Math.max(1, window.innerWidth || 1280),
-              topRatio: curTop / Math.max(1, window.innerHeight || 800)
-            });
-          }
-          window.removeEventListener('mousemove', onMove);
-          window.removeEventListener('mouseup', onUp);
-          window.removeEventListener('blur', onUp);
-        };
-
-        this._activeDragCleanup = onUp;
-        window.addEventListener('mousemove', onMove);
-        window.addEventListener('mouseup', onUp);
-        window.addEventListener('blur', onUp);
+        );
       });
 
       if (els.progressTrack) {
@@ -1562,17 +549,39 @@
             typeof els.progressTrack.getBoundingClientRect === 'function'
               ? els.progressTrack.getBoundingClientRect()
               : { left: 0, width: 100 };
-          const width = rect.width || 100;
-          const ratio = Math.max(0, Math.min(0.9999, ((e && e.clientX) - rect.left) / width));
-          const targetIdx = Math.max(0, Math.min(total - 1, Math.floor(ratio * total)));
-          this.callbacks.onJumpToIndex(targetIdx);
+          const ratio = Math.max(0, Math.min(0.9999, ((e && e.clientX) - rect.left) / (rect.width || 100)));
+          this.callbacks.onJumpToIndex(Math.max(0, Math.min(total - 1, Math.floor(ratio * total))));
         });
       }
       this._restoreLayoutPref();
       this._bindWindowResize();
     }
 
+    _getExtensionStorageLocal() {
+      try {
+        const c = (typeof chrome !== 'undefined' && chrome) || (typeof globalThis !== 'undefined' && globalThis.chrome) || null;
+        return c && c.storage && c.storage.local ? c.storage.local : null;
+      } catch {
+        return null;
+      }
+    }
+
+    _applyLayoutPref(pref) {
+      if (!pref || !this.els || !this.els.player) return;
+      if (typeof pref.leftRatio === 'number' && typeof pref.topRatio === 'number') {
+        const winW = (window && window.innerWidth) || 1280;
+        const winH = (window && window.innerHeight) || 800;
+        const left = Math.max(8, Math.min(Math.max(8, winW - 328), Math.round(pref.leftRatio * winW)));
+        const top = Math.max(8, Math.min(Math.max(8, winH - 72), Math.round(pref.topRatio * winH)));
+        this.els.player.style.left = `${left}px`;
+        this.els.player.style.top = `${top}px`;
+        this.els.player.style.right = 'auto';
+        this.els.player.style.bottom = 'auto';
+      }
+    }
+
     _readLayoutPref() {
+      if (this._getExtensionStorageLocal()) return this._layoutPrefCache || null;
       try {
         const storage = window && window.localStorage;
         if (!storage || typeof storage.getItem !== 'function') return null;
@@ -1583,30 +592,72 @@
       }
     }
 
+    _writeExtensionLayoutPref(extStorage, pref) {
+      try {
+        if (typeof extStorage.set === 'function') {
+          const res = extStorage.set({ cr_ui_layout_v1: pref });
+          if (res && typeof res.catch === 'function') res.catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     _saveLayoutPref(patch) {
+      if (patch && (typeof patch.leftRatio === 'number' || typeof patch.topRatio === 'number')) {
+        this._userDraggedLayout = true;
+      }
+      const extStorage = this._getExtensionStorageLocal();
+      if (extStorage) {
+        const next = { ...(this._layoutPrefCache || {}), ...patch };
+        this._layoutPrefCache = next;
+        if (!this._layoutPrefLoaded && this._layoutRestorePending) {
+          this._layoutDirtyPatch = { ...(this._layoutDirtyPatch || {}), ...patch };
+          return;
+        }
+        this._writeExtensionLayoutPref(extStorage, next);
+        return;
+      }
       try {
         const storage = window && window.localStorage;
         if (!storage || typeof storage.setItem !== 'function') return;
-        const prev = this._readLayoutPref() || {};
-        storage.setItem('cr_ui_layout_v1', JSON.stringify({ ...prev, ...patch }));
+        storage.setItem('cr_ui_layout_v1', JSON.stringify({ ...(this._readLayoutPref() || {}), ...patch }));
       } catch {
-        // ignore storage errors in sandboxed iframes
+        // ignore
       }
     }
 
     _restoreLayoutPref() {
-      const pref = this._readLayoutPref();
-      if (!pref || !this.els || !this.els.player) return;
-      if (typeof pref.leftRatio === 'number' && typeof pref.topRatio === 'number') {
-        const winW = (window && window.innerWidth) || 1280;
-        const winH = (window && window.innerHeight) || 800;
-        const left = Math.max(8, Math.min(Math.max(8, winW - 320 - 8), Math.round(pref.leftRatio * winW)));
-        const top = Math.max(8, Math.min(Math.max(8, winH - 64 - 8), Math.round(pref.topRatio * winH)));
-        this.els.player.style.left = `${left}px`;
-        this.els.player.style.top = `${top}px`;
-        this.els.player.style.right = 'auto';
-        this.els.player.style.bottom = 'auto';
+      const extStorage = this._getExtensionStorageLocal();
+      if (extStorage && typeof extStorage.get === 'function') {
+        this._layoutPrefLoaded = false;
+        this._layoutRestorePending = true;
+        try {
+          extStorage.get('cr_ui_layout_v1', (items) => {
+            this._layoutPrefLoaded = true;
+            this._layoutRestorePending = false;
+            const storedPref =
+              items && items.cr_ui_layout_v1 && typeof items.cr_ui_layout_v1 === 'object' ? items.cr_ui_layout_v1 : null;
+            const canApply = !this._activeDragCleanup && !this._activeResizeCleanup && !this._userDraggedLayout;
+            if (this._layoutDirtyPatch) {
+              const merged = { ...(storedPref || {}), ...this._layoutDirtyPatch };
+              this._layoutDirtyPatch = null;
+              this._layoutPrefCache = merged;
+              this._writeExtensionLayoutPref(extStorage, merged);
+              if (canApply) this._applyLayoutPref(merged);
+              return;
+            }
+            if (!storedPref) return;
+            if (!this._layoutPrefCache) this._layoutPrefCache = storedPref;
+            if (canApply) this._applyLayoutPref(this._layoutPrefCache);
+          });
+        } catch {
+          this._layoutRestorePending = false;
+        }
+        return;
       }
+      this._layoutPrefLoaded = true;
+      this._applyLayoutPref(this._readLayoutPref());
     }
 
     showSelectionButton(
@@ -1619,35 +670,20 @@
         return;
       }
       this._ensureMounted();
-      const group = this.els.selGroup;
-      const btn = this.els.selBtn;
-      if (btn) {
-        btn.style.display = showRead ? '' : 'none';
-      }
-      if (this.els.selDictBtn) {
-        this.els.selDictBtn.style.display = showDictionary ? '' : 'none';
-      }
-      if (this.els.selTranslateBtn) {
-        this.els.selTranslateBtn.style.display = showTranslate ? '' : 'none';
-      }
-      if (this.els.selSummaryBtn) {
-        this.els.selSummaryBtn.style.display = showSummary ? '' : 'none';
-      }
+      const { selGroup: group, selBtn: btn, selDictBtn, selTranslateBtn, selSummaryBtn } = this.els;
+      if (btn) btn.style.display = showRead ? '' : 'none';
+      if (selDictBtn) selDictBtn.style.display = showDictionary ? '' : 'none';
+      if (selTranslateBtn) selTranslateBtn.style.display = showTranslate ? '' : 'none';
+      if (selSummaryBtn) selSummaryBtn.style.display = showSummary ? '' : 'none';
+
       const winWidth = (typeof window !== 'undefined' && window.innerWidth) || 1280;
       const winHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
       const estWidth =
-        16 +
-        (showRead ? 74 : 0) +
-        (showDictionary ? 68 : 0) +
-        (showTranslate ? 64 : 0) +
-        (showSummary ? 74 : 0);
+        16 + (showRead ? 74 : 0) + (showDictionary ? 68 : 0) + (showTranslate ? 64 : 0) + (showSummary ? 74 : 0);
       const clampedX = Math.max(12, Math.min(Math.max(12, winWidth - estWidth), x));
-      let clampedY;
-      if (y + 42 > winHeight && typeof anchorTop === 'number' && Number.isFinite(anchorTop)) {
-        clampedY = Math.max(12, Math.min(winHeight - 44, anchorTop - 42));
-      } else {
-        clampedY = Math.max(12, Math.min(winHeight - 44, y));
-      }
+      const targetY =
+        y + 42 > winHeight && typeof anchorTop === 'number' && Number.isFinite(anchorTop) ? anchorTop - 42 : y;
+      const clampedY = Math.max(12, Math.min(winHeight - 44, targetY));
       if (group) {
         group.style.left = `${clampedX}px`;
         group.style.top = `${clampedY}px`;
@@ -1663,8 +699,7 @@
     }
 
     _bindDictOutsideListeners() {
-      if (this._dictOutsideBound) return;
-      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      if (!this._dictOutsideBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('mousedown', this._onDictOutsideMouseDown, true);
         document.addEventListener('keydown', this._onDictKeyDown, true);
         this._dictOutsideBound = true;
@@ -1672,8 +707,7 @@
     }
 
     _unbindDictOutsideListeners() {
-      if (!this._dictOutsideBound) return;
-      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      if (this._dictOutsideBound && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('mousedown', this._onDictOutsideMouseDown, true);
         document.removeEventListener('keydown', this._onDictKeyDown, true);
       }
@@ -1692,6 +726,26 @@
         while (body.firstChild) body.removeChild(body.firstChild);
       }
       this._resetDictBodyState();
+    }
+
+    _renderDictStatus(body, text) {
+      const statusEl = document.createElement('div');
+      statusEl.className = 'cr-dict-status';
+      statusEl.textContent = text;
+      const cursor = document.createElement('span');
+      cursor.className = 'cr-dict-cursor';
+      statusEl.appendChild(cursor);
+      body.appendChild(statusEl);
+      this._dictStatusEl = statusEl;
+      this._dictCursorEl = cursor;
+    }
+
+    _renderDictError(body, text) {
+      const errEl = document.createElement('div');
+      errEl.className = 'cr-dict-error';
+      errEl.textContent = text;
+      body.appendChild(errEl);
+      this._dictStatusEl = errEl;
     }
 
     _attachDictSlot(body, el, nextSibling) {
@@ -1723,15 +777,7 @@
       }
       if (this.els.dictBody) {
         this._clearDictBody(this.els.dictBody);
-        const statusEl = document.createElement('div');
-        statusEl.className = 'cr-dict-status';
-        statusEl.textContent = statusText;
-        const cursor = document.createElement('span');
-        cursor.className = 'cr-dict-cursor';
-        statusEl.appendChild(cursor);
-        this.els.dictBody.appendChild(statusEl);
-        this._dictStatusEl = statusEl;
-        this._dictCursorEl = cursor;
+        this._renderDictStatus(this.els.dictBody, statusText);
       }
 
       const winWidth = (typeof window !== 'undefined' && window.innerWidth) || 1280;
@@ -1742,16 +788,14 @@
         left = Math.max(12, Math.min(winWidth - cardWidth - 12, Math.round(anchorRect.left)));
         const anchorTop = typeof anchorRect.top === 'number' ? anchorRect.top : anchorRect.bottom;
         const spaceBelow = winHeight - anchorRect.bottom - 18;
-        const spaceAbove = anchorTop - 18;
-        if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+        if (spaceBelow >= 220 || spaceBelow >= anchorTop - 18) {
           const top = Math.max(12, Math.round(anchorRect.bottom + 8));
           card.style.top = `${top}px`;
           card.style.bottom = 'auto';
           card.style.maxHeight = `${Math.max(160, Math.min(480, Math.round(winHeight - top - 12)))}px`;
         } else {
-          const bottom = Math.max(12, Math.round(winHeight - anchorTop + 8));
           card.style.top = 'auto';
-          card.style.bottom = `${bottom}px`;
+          card.style.bottom = `${Math.max(12, Math.round(winHeight - anchorTop + 8))}px`;
           card.style.maxHeight = `${Math.max(160, Math.min(480, Math.round(anchorTop - 20)))}px`;
         }
       } else {
@@ -1772,19 +816,18 @@
         if (this.els.dictSpeakWordBtn) this.els.dictSpeakWordBtn.disabled = false;
       }
       if (this.els.dictLemma) {
-        const lemma = data && data.lemma ? data.lemma : '';
+        const lemma = (data && data.lemma) || '';
         this.els.dictLemma.textContent = lemma;
         this.els.dictLemma.classList.toggle('visible', Boolean(lemma));
       }
       if (this.els.dictPhonetic) {
         const displayWord = String(this._dictWord || '').trim();
         const isSingleWord = Boolean(displayWord) && !/\s/.test(displayWord);
-        const us = isSingleWord && data && data.phonetic && data.phonetic.us ? data.phonetic.us : '';
-        const uk = isSingleWord && data && data.phonetic && data.phonetic.uk ? data.phonetic.uk : '';
+        const us = isSingleWord && data?.phonetic?.us ? data.phonetic.us : '';
+        const uk = isSingleWord && data?.phonetic?.uk ? data.phonetic.uk : '';
         const parts = [];
         if (us) parts.push(`美 ${us}`);
         if (uk && uk !== us) parts.push(`英 ${uk}`);
-        else if (uk && !us) parts.push(`英 ${uk}`);
         this.els.dictPhonetic.textContent = parts.join('   ');
       }
 
@@ -1793,11 +836,7 @@
 
       if (error) {
         this._clearDictBody(body);
-        const errEl = document.createElement('div');
-        errEl.className = 'cr-dict-error';
-        errEl.textContent = error;
-        body.appendChild(errEl);
-        this._dictStatusEl = errEl;
+        this._renderDictError(body, error);
         return;
       }
 
@@ -1811,31 +850,13 @@
 
       if (!hasAnyContent) {
         this._clearDictBody(body);
-        if (!isStreaming) {
-          const errEl = document.createElement('div');
-          errEl.className = 'cr-dict-error';
-          errEl.textContent = '未获取到有效释义，请重试';
-          body.appendChild(errEl);
-          this._dictStatusEl = errEl;
-          return;
-        }
-        const statusEl = document.createElement('div');
-        statusEl.className = 'cr-dict-status';
-        statusEl.textContent = statusText || '正在查词...';
-        const cursor = document.createElement('span');
-        cursor.className = 'cr-dict-cursor';
-        statusEl.appendChild(cursor);
-        body.appendChild(statusEl);
-        this._dictStatusEl = statusEl;
-        this._dictCursorEl = cursor;
+        if (!isStreaming) this._renderDictError(body, '未获取到有效释义，请重试');
+        else this._renderDictStatus(body, statusText || '正在查词...');
         return;
       }
 
-      if (this._dictStatusEl && this._dictStatusEl.parentNode === body) {
-        body.removeChild(this._dictStatusEl);
-      }
+      if (this._dictStatusEl && this._dictStatusEl.parentNode === body) body.removeChild(this._dictStatusEl);
       this._dictStatusEl = null;
-
       if (this._dictCursorEl && this._dictCursorEl.parentNode) {
         this._dictCursorEl.parentNode.removeChild(this._dictCursorEl);
       }
@@ -1865,15 +886,13 @@
         lastTextTarget = slots.contextVal;
       } else if (slots.context) {
         if (slots.context.parentNode === body) body.removeChild(slots.context);
-        slots.context = null;
-        slots.contextVal = null;
+        slots.context = slots.contextVal = null;
       }
 
       if (Array.isArray(data.meanings) && data.meanings.length > 0) {
         if (!slots.meanings) {
-          const listEl = document.createElement('div');
-          listEl.className = 'cr-dict-meanings';
-          slots.meanings = listEl;
+          slots.meanings = document.createElement('div');
+          slots.meanings.className = 'cr-dict-meanings';
         }
         const listEl = slots.meanings;
         while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
@@ -1899,21 +918,20 @@
         slots.meanings = null;
       }
 
+      const ensureDictSection = (titleText) => {
+        const sec = document.createElement('div');
+        sec.className = 'cr-dict-section';
+        const title = document.createElement('div');
+        title.className = 'cr-dict-section-title';
+        title.textContent = titleText;
+        sec.appendChild(title);
+        return sec;
+      };
+
       if (Array.isArray(data.tips) && data.tips.length > 0) {
-        if (!slots.tips) {
-          const sec = document.createElement('div');
-          sec.className = 'cr-dict-section';
-          const title = document.createElement('div');
-          title.className = 'cr-dict-section-title';
-          title.textContent = '记忆技巧';
-          sec.appendChild(title);
-          slots.tips = sec;
-          slots.tipsTitle = title;
-        }
+        if (!slots.tips) slots.tips = ensureDictSection('记忆技巧');
         const sec = slots.tips;
-        while (sec.children.length > 1) {
-          sec.removeChild(sec.children[sec.children.length - 1]);
-        }
+        while (sec.children.length > 1) sec.removeChild(sec.children[sec.children.length - 1]);
         for (const tip of data.tips) {
           const tipEl = document.createElement('div');
           tipEl.className = 'cr-dict-tip';
@@ -1925,19 +943,10 @@
       } else if (slots.tips) {
         if (slots.tips.parentNode === body) body.removeChild(slots.tips);
         slots.tips = null;
-        slots.tipsTitle = null;
       }
 
       if (Array.isArray(data.examples) && data.examples.length > 0) {
-        if (!slots.examples) {
-          const sec = document.createElement('div');
-          sec.className = 'cr-dict-section';
-          const title = document.createElement('div');
-          title.className = 'cr-dict-section-title';
-          title.textContent = '例句（点击喇叭朗读）';
-          sec.appendChild(title);
-          slots.examples = sec;
-        }
+        if (!slots.examples) slots.examples = ensureDictSection('例句（点击喇叭朗读）');
         const sec = slots.examples;
         this._attachDictSlot(body, sec, null);
 
@@ -1947,10 +956,8 @@
           if (!rowState) {
             const exEl = document.createElement('div');
             exEl.className = 'cr-dict-example';
-
             const enRow = document.createElement('div');
             enRow.className = 'cr-dict-example-en-row';
-
             const enSpan = document.createElement('span');
             enSpan.className = 'cr-dict-example-en';
             enRow.appendChild(enSpan);
@@ -1961,21 +968,10 @@
             speakBtn.setAttribute('data-dict-speak-key', exKey);
             speakBtn.innerHTML = ICONS.speaker;
 
-            rowState = {
-              exKey,
-              exEl,
-              enRow,
-              enSpan,
-              speakBtn,
-              zhEl: null,
-              enText: '',
-              enComplete: false
-            };
-
+            rowState = { exKey, exEl, enRow, enSpan, speakBtn, zhEl: null, enText: '', enComplete: false };
             speakBtn.addEventListener('click', (e) => {
               e.stopPropagation();
-              if (!rowState.enText || !rowState.enComplete) return;
-              if (this.callbacks.onDictionarySpeakExample) {
+              if (rowState.enText && rowState.enComplete && this.callbacks.onDictionarySpeakExample) {
                 this.callbacks.onDictionarySpeakExample(rowState.enText, exKey);
               }
             });
@@ -1996,26 +992,21 @@
 
           if (ex.zh) {
             if (!rowState.zhEl) {
-              const zhEl = document.createElement('div');
-              zhEl.className = 'cr-dict-example-zh';
-              rowState.exEl.appendChild(zhEl);
-              rowState.zhEl = zhEl;
+              rowState.zhEl = document.createElement('div');
+              rowState.zhEl.className = 'cr-dict-example-zh';
+              rowState.exEl.appendChild(rowState.zhEl);
             }
             rowState.zhEl.textContent = ex.zh;
             lastTextTarget = rowState.zhEl;
           } else if (rowState.zhEl) {
-            if (rowState.zhEl.parentNode === rowState.exEl) {
-              rowState.exEl.removeChild(rowState.zhEl);
-            }
+            if (rowState.zhEl.parentNode === rowState.exEl) rowState.exEl.removeChild(rowState.zhEl);
             rowState.zhEl = null;
           }
         });
 
         while (this._dictExampleRows.length > data.examples.length) {
           const removed = this._dictExampleRows.pop();
-          if (removed && removed.exEl && removed.exEl.parentNode === sec) {
-            sec.removeChild(removed.exEl);
-          }
+          if (removed?.exEl?.parentNode === sec) sec.removeChild(removed.exEl);
         }
       } else if (slots.examples) {
         if (slots.examples.parentNode === body) body.removeChild(slots.examples);
@@ -2038,8 +1029,7 @@
         this.els.dictSpeakWordBtn.classList.toggle('speaking', this._dictSpeakingKey === 'word');
       }
       if (this.els.dictBody && typeof this.els.dictBody.querySelectorAll === 'function') {
-        const btns = this.els.dictBody.querySelectorAll('[data-dict-speak-key]');
-        for (const btn of btns) {
+        for (const btn of this.els.dictBody.querySelectorAll('[data-dict-speak-key]')) {
           const btnKey = btn.getAttribute('data-dict-speak-key');
           btn.classList.toggle('speaking', Boolean(btnKey && btnKey === this._dictSpeakingKey));
         }
@@ -2057,12 +1047,8 @@
       this._dictVisible = false;
       this._dictSpeakingKey = '';
       this._unbindDictOutsideListeners();
-      if (this.host && this.els && this.els.dictCard) {
-        this.els.dictCard.classList.remove('visible');
-      }
-      if (notify && wasVisible && this.callbacks.onDictionaryClose) {
-        this.callbacks.onDictionaryClose();
-      }
+      if (this.host && this.els && this.els.dictCard) this.els.dictCard.classList.remove('visible');
+      if (notify && wasVisible && this.callbacks.onDictionaryClose) this.callbacks.onDictionaryClose();
     }
 
     showSummaryLoading(label = '正在提炼重点...') {
@@ -2084,6 +1070,22 @@
       this._clampPlayerTopToViewport();
     }
 
+    _createSummarySentenceSpan(idx, text, isActive = false) {
+      const span = document.createElement('span');
+      span.className = `cr-sum-sent${isActive ? ' active' : ''}`;
+      if (typeof span.setAttribute === 'function') span.setAttribute('data-sum-idx', String(idx));
+      span.textContent = text;
+      const mark = () => this._markSummaryCursorSentence(idx);
+      span.addEventListener('mousedown', mark);
+      span.addEventListener('click', mark);
+      span.addEventListener('dblclick', () => {
+        mark();
+        if (this.callbacks.onSummaryPlayFrom) this.callbacks.onSummaryPlayFrom(idx);
+      });
+      this._summarySpanEls[idx] = span;
+      return span;
+    }
+
     showSummaryContent({ title = 'AI 重点摘要', sentences = [], activeIndex = 0 } = {}) {
       this._ensureMounted();
       const paraMap = new Map();
@@ -2093,9 +1095,7 @@
         paraMap.get(pIdx).push({ sentence: s, idx });
       });
       this._summaryPlainText = [...paraMap.values()]
-        .map((items) =>
-          items.map(({ sentence }) => (typeof sentence === 'string' ? sentence : sentence.text)).join(' ')
-        )
+        .map((items) => items.map(({ sentence }) => (typeof sentence === 'string' ? sentence : sentence.text)).join(' '))
         .join('\n\n');
       this._summarySpanEls = [];
       this._summaryParaEls = new Map();
@@ -2109,27 +1109,10 @@
         const paraEl = document.createElement('div');
         paraEl.className = 'cr-sum-para';
         items.forEach(({ sentence, idx }, localIdx) => {
-          const span = document.createElement('span');
-          span.className = `cr-sum-sent${idx === activeIndex ? ' active' : ''}`;
-          if (typeof span.setAttribute === 'function') {
-            span.setAttribute('data-sum-idx', String(idx));
-          }
           const txt = typeof sentence === 'string' ? sentence : sentence.text;
-          span.textContent = localIdx < items.length - 1 ? `${txt} ` : txt;
-          span.addEventListener('mousedown', () => {
-            this._markSummaryCursorSentence(idx);
-          });
-          span.addEventListener('click', () => {
-            this._markSummaryCursorSentence(idx);
-          });
-          span.addEventListener('dblclick', () => {
-            this._markSummaryCursorSentence(idx);
-            if (this.callbacks.onSummaryPlayFrom) {
-              this.callbacks.onSummaryPlayFrom(idx);
-            }
-          });
-          paraEl.appendChild(span);
-          this._summarySpanEls[idx] = span;
+          paraEl.appendChild(
+            this._createSummarySentenceSpan(idx, localIdx < items.length - 1 ? `${txt} ` : txt, idx === activeIndex)
+          );
         });
         this._summaryParaEls.set(pIdx, paraEl);
         body.appendChild(paraEl);
@@ -2139,10 +1122,11 @@
       this.els.summaryCard.classList.remove('collapsed');
       if (this.els.summaryToggleBtn) this.els.summaryToggleBtn.textContent = '收起';
       const savedPref = this._readLayoutPref();
+      const winH = (window && window.innerHeight) || 800;
       const defaultBodyHeight =
         savedPref && typeof savedPref.bodyHeight === 'number' && savedPref.bodyHeight >= 90
-          ? Math.min(Math.max(180, ((window && window.innerHeight) || 800) - 140), Math.round(savedPref.bodyHeight))
-          : Math.max(140, Math.round(((window && window.innerHeight) || 800) * 0.618 - 108));
+          ? Math.min(Math.max(180, winH - 140), Math.round(savedPref.bodyHeight))
+          : Math.max(140, Math.round(winH * 0.618 - 108));
       body.style.height = `${defaultBodyHeight}px`;
       body.style.maxHeight = `${defaultBodyHeight}px`;
       this.els.summaryCard.classList.add('visible');
@@ -2153,9 +1137,7 @@
     }
 
     appendSummarySentences(newSentences = [], startIndex = 0) {
-      if (!this.host || !this.els.summaryBody || !Array.isArray(newSentences) || newSentences.length === 0) {
-        return;
-      }
+      if (!this.host || !this.els.summaryBody || !Array.isArray(newSentences) || newSentences.length === 0) return;
       if (!this._summaryParaEls) this._summaryParaEls = new Map();
       const body = this.els.summaryBody;
       if (this._summaryPendingEl && this._summaryPendingEl.parentNode) {
@@ -2175,27 +1157,8 @@
         } else if (paraEl.lastChild && typeof paraEl.lastChild.textContent === 'string' && !paraEl.lastChild.textContent.endsWith(' ')) {
           paraEl.lastChild.textContent = `${paraEl.lastChild.textContent} `;
         }
-        const span = document.createElement('span');
-        span.className = 'cr-sum-sent';
-        if (typeof span.setAttribute === 'function') {
-          span.setAttribute('data-sum-idx', String(idx));
-        }
         const txt = typeof sentence === 'string' ? sentence : sentence.text;
-        span.textContent = txt;
-        span.addEventListener('mousedown', () => {
-          this._markSummaryCursorSentence(idx);
-        });
-        span.addEventListener('click', () => {
-          this._markSummaryCursorSentence(idx);
-        });
-        span.addEventListener('dblclick', () => {
-          this._markSummaryCursorSentence(idx);
-          if (this.callbacks.onSummaryPlayFrom) {
-            this.callbacks.onSummaryPlayFrom(idx);
-          }
-        });
-        paraEl.appendChild(span);
-        this._summarySpanEls[idx] = span;
+        paraEl.appendChild(this._createSummarySentenceSpan(idx, txt, false));
         this._summaryPlainText = this._summaryPlainText
           ? `${this._summaryPlainText}${isNewPara ? '\n\n' : ' '}${txt}`
           : txt;
@@ -2220,10 +1183,9 @@
         return;
       }
       if (!this._summaryPendingEl) {
-        const el = document.createElement('div');
-        el.className = 'cr-sum-para cr-sum-pending';
-        this._summaryPendingEl = el;
-        body.appendChild(el);
+        this._summaryPendingEl = document.createElement('div');
+        this._summaryPendingEl.className = 'cr-sum-para cr-sum-pending';
+        body.appendChild(this._summaryPendingEl);
       } else if (this._summaryPendingEl.parentNode !== body) {
         body.appendChild(this._summaryPendingEl);
       }
@@ -2238,10 +1200,20 @@
       }
     }
 
+    _getSummarySelections() {
+      const sels = [];
+      try {
+        if (this.shadow && typeof this.shadow.getSelection === 'function') sels.push(this.shadow.getSelection());
+      } catch { /* ignore */ }
+      try {
+        if (typeof window !== 'undefined' && typeof window.getSelection === 'function') sels.push(window.getSelection());
+      } catch { /* ignore */ }
+      return sels;
+    }
+
     getSummaryCursorIndex() {
       const findIdxFromNode = (node) => {
-        let cur = node;
-        while (cur) {
+        for (let cur = node; cur; cur = cur.parentNode || cur.parentElement || null) {
           if (this._summarySpanEls) {
             const found = this._summarySpanEls.indexOf(cur);
             if (found >= 0) return found;
@@ -2253,31 +1225,14 @@
               if (Number.isFinite(parsed) && parsed >= 0) return parsed;
             }
           }
-          cur = cur.parentNode || cur.parentElement || null;
         }
         return -1;
       };
-
-      const trySel = (sel) => {
-        if (!sel || !sel.anchorNode) return -1;
-        return findIdxFromNode(sel.anchorNode);
-      };
-
-      try {
-        if (this.shadow && typeof this.shadow.getSelection === 'function') {
-          const idx = trySel(this.shadow.getSelection());
+      for (const sel of this._getSummarySelections()) {
+        if (sel && sel.anchorNode) {
+          const idx = findIdxFromNode(sel.anchorNode);
           if (idx >= 0) return idx;
         }
-      } catch {
-        // Ignore
-      }
-      try {
-        if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
-          const idx = trySel(window.getSelection());
-          if (idx >= 0) return idx;
-        }
-      } catch {
-        // Ignore
       }
       return typeof this._lastClickedSummaryIdx === 'number' ? this._lastClickedSummaryIdx : -1;
     }
@@ -2286,47 +1241,37 @@
       const activeSpan = this._summarySpanEls && this._summarySpanEls[activeIndex];
       const container = this.els && this.els.summaryBody;
       if (!activeSpan || !container) return;
-      if (
-        typeof activeSpan.getBoundingClientRect === 'function' &&
-        typeof container.getBoundingClientRect === 'function'
-      ) {
+      if (typeof activeSpan.getBoundingClientRect === 'function' && typeof container.getBoundingClientRect === 'function') {
         const spanRect = activeSpan.getBoundingClientRect();
         const boxRect = container.getBoundingClientRect();
-        const currentTop = Number(container.scrollTop) || 0;
         const targetTop = Math.max(
           0,
-          currentTop + (spanRect.top - boxRect.top) - (boxRect.height - spanRect.height) / 2
+          (Number(container.scrollTop) || 0) + (spanRect.top - boxRect.top) - (boxRect.height - spanRect.height) / 2
         );
-        if (typeof container.scrollTo === 'function') {
-          container.scrollTo({ top: targetTop, behavior: 'smooth' });
-        } else {
-          container.scrollTop = targetTop;
-        }
+        if (typeof container.scrollTo === 'function') container.scrollTo({ top: targetTop, behavior: 'smooth' });
+        else container.scrollTop = targetTop;
       } else if (typeof activeSpan.scrollIntoView === 'function') {
         activeSpan.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
       }
     }
 
     _bindSummaryCursorOutsideClick() {
-      if (this._summaryCursorOutsideHandler) return;
-      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+      if (this._summaryCursorOutsideHandler || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+        return;
+      }
       const onMouseDown = (e) => {
         if (this._lastClickedSummaryIdx < 0) {
           this._unbindSummaryCursorOutsideClick();
           return;
         }
-        const path =
-          e && typeof e.composedPath === 'function' ? e.composedPath() : e && e.target ? [e.target] : [];
-        const hitSentence = path.some((node) => {
-          if (!node) return false;
-          if (node.classList && typeof node.classList.contains === 'function' && node.classList.contains('cr-sum-sent')) {
-            return true;
-          }
-          return Array.isArray(this._summarySpanEls) && this._summarySpanEls.includes(node);
-        });
-        if (!hitSentence) {
-          this._markSummaryCursorSentence(-1);
-        }
+        const path = e && typeof e.composedPath === 'function' ? e.composedPath() : e && e.target ? [e.target] : [];
+        const hitSentence = path.some(
+          (node) =>
+            node &&
+            ((node.classList && typeof node.classList.contains === 'function' && node.classList.contains('cr-sum-sent')) ||
+              (Array.isArray(this._summarySpanEls) && this._summarySpanEls.includes(node)))
+        );
+        if (!hitSentence) this._markSummaryCursorSentence(-1);
       };
       this._summaryCursorOutsideHandler = onMouseDown;
       document.addEventListener('mousedown', onMouseDown, true);
@@ -2343,42 +1288,21 @@
     _clearSummarySelection() {
       const body = this.els && this.els.summaryBody;
       if (!body) return;
-      const isInsideBody = (node) => {
-        let cur = node;
-        while (cur) {
-          if (cur === body) return true;
-          cur = cur.parentNode || cur.parentElement || null;
+      for (const sel of this._getSummarySelections()) {
+        if (!sel || !sel.anchorNode || typeof sel.removeAllRanges !== 'function') continue;
+        for (let cur = sel.anchorNode; cur; cur = cur.parentNode || cur.parentElement || null) {
+          if (cur === body) {
+            sel.removeAllRanges();
+            break;
+          }
         }
-        return false;
-      };
-      const clearSel = (sel) => {
-        if (!sel || !sel.anchorNode || typeof sel.removeAllRanges !== 'function') return;
-        if (isInsideBody(sel.anchorNode)) {
-          sel.removeAllRanges();
-        }
-      };
-      try {
-        if (this.shadow && typeof this.shadow.getSelection === 'function') {
-          clearSel(this.shadow.getSelection());
-        }
-      } catch {
-        // Ignore
-      }
-      try {
-        if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
-          clearSel(window.getSelection());
-        }
-      } catch {
-        // Ignore
       }
     }
 
     _markSummaryCursorSentence(cursorIdx) {
       this._lastClickedSummaryIdx = cursorIdx;
       if (this._summarySpanEls && this._summarySpanEls.length > 0) {
-        this._summarySpanEls.forEach((span, idx) => {
-          span.classList.toggle('cursor-selected', idx === cursorIdx);
-        });
+        this._summarySpanEls.forEach((span, idx) => span.classList.toggle('cursor-selected', idx === cursorIdx));
       }
       if (cursorIdx >= 0) {
         this._bindSummaryCursorOutsideClick();
@@ -2392,9 +1316,7 @@
       if (!this.host || !this._summarySpanEls || this._summarySpanEls.length === 0) return;
       this._summarySpanEls.forEach((span, idx) => {
         span.classList.toggle('active', idx === activeIndex);
-        if (idx === activeIndex) {
-          span.classList.remove('cursor-selected');
-        }
+        if (idx === activeIndex) span.classList.remove('cursor-selected');
       });
       if (activeIndex >= 0 && activeIndex === this._lastClickedSummaryIdx) {
         this._markSummaryCursorSentence(-1);
@@ -2441,15 +1363,12 @@
       this.hideSelectionButton();
       this.hideDictionaryCard({ notify: false });
       this.hidePlayer();
-      if (this.host && this.els && this.els.toast) {
-        this.els.toast.classList.remove('visible');
-      }
+      if (this.host && this.els && this.els.toast) this.els.toast.classList.remove('visible');
     }
 
     setVoices(voices, selectedVoiceName, opts = {}) {
       this._pendingVoices = { voices, selectedVoiceName, opts };
-      if (!this.host) return;
-      this._applyVoices(voices, selectedVoiceName, opts);
+      if (this.host) this._applyVoices(voices, selectedVoiceName, opts);
     }
 
     _applyVoices(voices, selectedVoiceName, { includeDefaultOption = true } = {}) {
@@ -2466,12 +1385,7 @@
       for (const v of voices || []) {
         const opt = document.createElement('option');
         opt.value = v.voiceName;
-        if (v.label) {
-          opt.textContent = v.label;
-        } else {
-          const langTag = v.lang ? ` [${v.lang}]` : '';
-          opt.textContent = `${v.voiceName}${langTag}`;
-        }
+        opt.textContent = v.label || `${v.voiceName}${v.lang ? ` [${v.lang}]` : ''}`;
         select.appendChild(opt);
       }
 
@@ -2487,22 +1401,19 @@
       if (!this.els || !this.els.voiceLabel || !this.els.voiceSelect) return;
       const select = this.els.voiceSelect;
       const opts = [...(select.options || [])];
-      const matched =
-        opts.find((o) => o.value === select.value) || opts[select.selectedIndex] || opts[0];
+      const matched = opts.find((o) => o.value === select.value) || opts[select.selectedIndex] || opts[0];
       const raw = matched ? (matched.textContent || matched.value || '').trim() : '';
       if (!raw || raw.startsWith('系统默认')) {
         this.els.voiceLabel.textContent = '默认';
         return;
       }
-      const shortName = raw.split(/\s*[·[\]()（）]\s*/)[0].trim();
-      this.els.voiceLabel.textContent = shortName.slice(0, 6) || '声音';
+      this.els.voiceLabel.textContent = raw.split(/\s*[·[\]()（）]\s*/)[0].trim().slice(0, 6) || '声音';
     }
 
     syncSettings(settings) {
       if (!settings) return;
       this._pendingSettings = settings;
-      if (!this.host) return;
-      this._applySettings(settings);
+      if (this.host) this._applySettings(settings);
     }
 
     _applySettings(settings) {
@@ -2525,11 +1436,8 @@
       const existingCustomOpt = rateOptions.find(
         (o) => typeof o.getAttribute === 'function' && o.getAttribute('data-custom-rate') === '1'
       );
-      const isPresetRate = rateOptions.some((o) => o !== existingCustomOpt && o.value === rateStr);
-      if (isPresetRate) {
-        if (existingCustomOpt && typeof rateSelect.removeChild === 'function') {
-          rateSelect.removeChild(existingCustomOpt);
-        }
+      if (rateOptions.some((o) => o !== existingCustomOpt && o.value === rateStr)) {
+        if (existingCustomOpt && typeof rateSelect.removeChild === 'function') rateSelect.removeChild(existingCustomOpt);
         rateSelect.value = rateStr;
       } else {
         let customOpt = existingCustomOpt;
@@ -2543,9 +1451,7 @@
         rateSelect.value = rateStr;
       }
       for (const spec of this.skipSpecs) {
-        if (this.els[spec.prop]) {
-          this.els[spec.prop].checked = settings[spec.key] !== false;
-        }
+        if (this.els[spec.prop]) this.els[spec.prop].checked = settings[spec.key] !== false;
       }
       this.els.optCenter.checked = settings.autoCenter !== false;
       this.els.continueBtn.classList.toggle('active', Boolean(settings.continueReading));
@@ -2564,8 +1470,7 @@
 
     updatePlaybackState(payload) {
       this._pendingPlaybackState = payload;
-      if (!this.host) return;
-      this._applyPlaybackState(payload);
+      if (this.host) this._applyPlaybackState(payload);
     }
 
     _applyPlaybackState({ isPlaying, currentIndex, total, skippedStats }) {
@@ -2591,26 +1496,19 @@
         this.els.metaRow.classList.add('visible');
       } else {
         this.els.skipBadge.textContent = '';
-        if (!this.els.statusHint.textContent) {
-          this.els.metaRow.classList.remove('visible');
-        }
+        if (!this.els.statusHint.textContent) this.els.metaRow.classList.remove('visible');
       }
     }
 
     setUserScrollPaused(isPaused) {
       this._pendingUserScrollPaused = isPaused;
-      if (!this.host) return;
-      this._applyUserScrollPaused(isPaused);
+      if (this.host) this._applyUserScrollPaused(isPaused);
     }
 
     _applyUserScrollPaused(isPaused) {
       this.els.centerBtn.classList.toggle('active', isPaused);
       this.els.statusHint.textContent = isPaused ? '已暂停自动居中（点击“居中”恢复）' : '';
-      if (isPaused || this.els.skipBadge.textContent) {
-        this.els.metaRow.classList.add('visible');
-      } else {
-        this.els.metaRow.classList.remove('visible');
-      }
+      this.els.metaRow.classList.toggle('visible', Boolean(isPaused || this.els.skipBadge.textContent));
     }
 
     showToast(text, duration = 2200) {
@@ -2618,9 +1516,7 @@
       this.els.toast.textContent = text;
       this.els.toast.classList.add('visible');
       if (this.toastTimer) clearTimeout(this.toastTimer);
-      this.toastTimer = setTimeout(() => {
-        this.els.toast.classList.remove('visible');
-      }, duration);
+      this.toastTimer = setTimeout(() => this.els.toast.classList.remove('visible'), duration);
     }
   }
 

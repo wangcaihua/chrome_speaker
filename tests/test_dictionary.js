@@ -9,196 +9,12 @@ const EdgeAudioPlayer = require('../content/edge-player.js');
 const ReaderUI = require('../content/ui.js');
 const { createReaderController } = require('../content/main.js');
 
-function createSseStream(chunks) {
-  const encoder = new TextEncoder();
-  let idx = 0;
-  return new ReadableStream({
-    pull(controller) {
-      if (idx < chunks.length) {
-        controller.enqueue(encoder.encode(chunks[idx++]));
-      } else {
-        controller.close();
-      }
-    }
-  });
-}
+const { createSseStream } = require('./helpers/chrome-mock.js');
+const { createDomEnvironment } = require('./helpers/dom-mock.js');
 
 function createFakeDom() {
-  class FakeClassList {
-    constructor(el) {
-      this._set = new Set();
-      this._el = el;
-    }
-    add(...names) {
-      for (const n of names) this._set.add(n);
-    }
-    remove(...names) {
-      for (const n of names) this._set.delete(n);
-    }
-    toggle(name, force) {
-      if (force === undefined) {
-        if (this._set.has(name)) {
-          this._set.delete(name);
-          return false;
-        }
-        this._set.add(name);
-        return true;
-      }
-      if (force) this._set.add(name);
-      else this._set.delete(name);
-      return Boolean(force);
-    }
-    contains(name) {
-      return this._set.has(name);
-    }
-  }
-
-  class FakeElement {
-    constructor(tagName) {
-      this.tagName = String(tagName || 'DIV').toUpperCase();
-      this.id = '';
-      this._className = '';
-      this.classList = new FakeClassList(this);
-      this.style = {};
-      this.attributes = {};
-      this.children = [];
-      this.parentNode = null;
-      this.parentElement = null;
-      this.listeners = {};
-      this._textContent = '';
-      this._innerHTML = '';
-      this.disabled = false;
-      this.title = '';
-      this.type = '';
-      this.value = '';
-      this.checked = false;
-      this.shadowRoot = null;
-    }
-    get className() {
-      return this._className;
-    }
-    set className(val) {
-      this._className = String(val || '');
-      this.classList._set = new Set(this._className.split(/\s+/).filter(Boolean));
-    }
-    get firstChild() {
-      return this.children[0] || null;
-    }
-    get textContent() {
-      if (this.children.length > 0) {
-        return this._textContent + this.children.map((c) => c.textContent).join('');
-      }
-      return this._textContent;
-    }
-    set textContent(val) {
-      this._textContent = String(val ?? '');
-      this.children = [];
-    }
-    get innerHTML() {
-      return this._innerHTML;
-    }
-    set innerHTML(html) {
-      this._innerHTML = String(html || '');
-      this.children = [];
-      // Parse id="..." elements for querySelector in FakeElement
-      const idMatches = [...this._innerHTML.matchAll(/<([a-z0-9-]+)[^>]*\bid="([^"]+)"/gi)];
-      for (const m of idMatches) {
-        const child = new FakeElement(m[1]);
-        child.id = m[2];
-        this.appendChild(child);
-      }
-    }
-    appendChild(child) {
-      child.parentNode = this;
-      child.parentElement = this;
-      this.children.push(child);
-      return child;
-    }
-    removeChild(child) {
-      const idx = this.children.indexOf(child);
-      if (idx >= 0) {
-        this.children.splice(idx, 1);
-        child.parentNode = null;
-        child.parentElement = null;
-      }
-      return child;
-    }
-    remove() {
-      if (this.parentNode) this.parentNode.removeChild(this);
-    }
-    setAttribute(k, v) {
-      this.attributes[k] = String(v);
-    }
-    getAttribute(k) {
-      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
-    }
-    addEventListener(evt, fn) {
-      if (!this.listeners[evt]) this.listeners[evt] = [];
-      this.listeners[evt].push(fn);
-    }
-    removeEventListener(evt, fn) {
-      if (!this.listeners[evt]) return;
-      this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
-    }
-    click() {
-      const ev = {
-        target: this,
-        preventDefault() {},
-        stopPropagation() {},
-        composedPath: () => [this]
-      };
-      for (const fn of this.listeners.click || []) fn(ev);
-    }
-    attachShadow() {
-      const shadow = new FakeElement('SHADOW-ROOT');
-      this.shadowRoot = shadow;
-      return shadow;
-    }
-    querySelector(sel) {
-      const all = this.querySelectorAll(sel);
-      return all[0] || null;
-    }
-    querySelectorAll(sel) {
-      const out = [];
-      const match = (el) => {
-        if (sel.startsWith('#')) return el.id === sel.slice(1);
-        if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
-        if (sel.startsWith('[') && sel.endsWith(']')) {
-          const attr = sel.slice(1, -1);
-          return el.getAttribute(attr) !== null;
-        }
-        return false;
-      };
-      const walk = (node) => {
-        for (const c of node.children || []) {
-          if (match(c)) out.push(c);
-          walk(c);
-        }
-      };
-      walk(this);
-      return out;
-    }
-  }
-
-  const body = new FakeElement('body');
-  const document = {
-    body,
-    documentElement: body,
-    activeElement: null,
-    listeners: {},
-    createElement: (tag) => new FakeElement(tag),
-    getElementById: (id) => body.querySelector(`#${id}`),
-    hasFocus: () => true,
-    addEventListener(evt, fn) {
-      if (!this.listeners[evt]) this.listeners[evt] = [];
-      this.listeners[evt].push(fn);
-    },
-    removeEventListener(evt, fn) {
-      if (!this.listeners[evt]) return;
-      this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
-    }
-  };
-  return { document, body, FakeElement };
+  const { doc, body, MockElement } = createDomEnvironment();
+  return { document: doc, body, FakeElement: MockElement };
 }
 
 test('getSelectionActionVisibility enforces the 3-tier Chinese vs non-Chinese action matrix', () => {
@@ -221,23 +37,29 @@ test('getSelectionActionVisibility enforces the 3-tier Chinese vs non-Chinese ac
     { r: false, d: true, t: false, s: false }
   );
 
-  const jaShort5 = defaults.getSelectionActionVisibility('ありがとう'); // 5 kana (non-Latin <= 5) -> 朗读 + 翻译, NOT English dictionary
+  const jaShort5 = defaults.getSelectionActionVisibility('ありがとう'); // 5 kana (<= 5) -> 朗读 only, no translate/dict
   assert.deepEqual(
     { r: jaShort5.showRead, d: jaShort5.showDictionary, t: jaShort5.showTranslate, s: jaShort5.showSummary },
+    { r: true, d: false, t: false, s: false }
+  );
+
+  // 2. 长度在 6 ~ 20 之间（字数 > 5 启用双向翻译：中→英 / 非中→中）
+  const zhExact6 = defaults.getSelectionActionVisibility('人工智能技术'); // 6 chars -> 朗读 + 翻译
+  assert.deepEqual(
+    { r: zhExact6.showRead, d: zhExact6.showDictionary, t: zhExact6.showTranslate, s: zhExact6.showSummary },
     { r: true, d: false, t: true, s: false }
   );
 
-  // 2. 长度在 5 ~ 20 之间
   const zhMid = defaults.getSelectionActionVisibility('这是一段十二个字的中文测试句'); // 14 chars
   assert.deepEqual(
     { r: zhMid.showRead, d: zhMid.showDictionary, t: zhMid.showTranslate, s: zhMid.showSummary },
-    { r: true, d: false, t: false, s: false }
+    { r: true, d: false, t: true, s: false }
   );
 
   const zhExact20 = defaults.getSelectionActionVisibility('一二三四五六七八九十一二三四五六七八九十'); // 20 chars
   assert.deepEqual(
     { r: zhExact20.showRead, d: zhExact20.showDictionary, t: zhExact20.showTranslate, s: zhExact20.showSummary },
-    { r: true, d: false, t: false, s: false }
+    { r: true, d: false, t: true, s: false }
   );
 
   const enMid = defaults.getSelectionActionVisibility(
@@ -254,7 +76,7 @@ test('getSelectionActionVisibility enforces the 3-tier Chinese vs non-Chinese ac
   ); // 26 chars
   assert.deepEqual(
     { r: zhLong.showRead, d: zhLong.showDictionary, t: zhLong.showTranslate, s: zhLong.showSummary },
-    { r: true, d: false, t: false, s: true }
+    { r: true, d: false, t: true, s: true }
   );
 
   const enLong = defaults.getSelectionActionVisibility(
@@ -276,44 +98,54 @@ test('getSelectionActionVisibility enforces the 3-tier Chinese vs non-Chinese ac
 });
 
 test('getSelectionActionVisibility handles mixed Chinese/English, punctuation, single-kana Japanese, and huge inputs fast', () => {
-  // Mixed Chinese tech sentences must be classified as Chinese (not non-Chinese!)
+  // Mixed Chinese tech sentences must be classified as Chinese (CN->EN when unitLength > 5)
   const mixedZh1 = defaults.getSelectionActionVisibility(
     '使用 Transformer 和 FlashAttention 优化 LLM 推理'
   );
   assert.equal(mixedZh1.isForeign, false);
   assert.equal(mixedZh1.showDictionary, false);
-  assert.equal(mixedZh1.showTranslate, false);
+  assert.equal(mixedZh1.showTranslate, true);
+  assert.equal(defaults.resolveTranslateTargetLang('使用 Transformer 和 FlashAttention 优化 LLM 推理'), 'en');
 
-  const mixedZh2 = defaults.getSelectionActionVisibility('用 Chrome Reader 朗读');
+  const mixedZh2 = defaults.getSelectionActionVisibility('用 Chrome Reader 朗读'); // 5 units (<= 5)
   assert.equal(mixedZh2.isForeign, false);
   assert.equal(mixedZh2.showDictionary, false);
   assert.equal(mixedZh2.showTranslate, false);
 
-  const mixedZhDigits = defaults.getSelectionActionVisibility('第 2026 版 v1.2 发布（Beta）');
+  const mixedZhDigits = defaults.getSelectionActionVisibility('第 2026 版 v1.2 发布（Beta）'); // > 5 units
   assert.equal(mixedZhDigits.isForeign, false);
-  assert.equal(mixedZhDigits.showTranslate, false);
+  assert.equal(mixedZhDigits.showTranslate, true);
+  assert.equal(defaults.resolveTranslateTargetLang('第 2026 版 v1.2 发布（Beta）'), 'en');
 
-  // Chinese transliterated names with Katakana middle dot (・) must stay Chinese
+  // Chinese transliterated names with Katakana middle dot (・) must stay Chinese (> 5 units -> CN->EN)
   const middleDotZh = defaults.getSelectionActionVisibility('阿尔伯特・爱因斯坦・测试');
   assert.equal(middleDotZh.isForeign, false);
-  assert.equal(middleDotZh.showTranslate, false);
+  assert.equal(middleDotZh.showTranslate, true);
+  assert.equal(defaults.resolveTranslateTargetLang('阿尔伯特・爱因斯坦・测试'), 'en');
 
-  // Single-kana Japanese short words must be detected as non-Chinese -> 朗读 + 翻译, NOT English dictionary
+  // Single-kana Japanese short words (<= 5 units) must be detected as non-Chinese, no translate/dictionary
   const ja1 = defaults.getSelectionActionVisibility('見る');
   assert.equal(ja1.isForeign, true);
   assert.equal(ja1.showRead, true);
   assert.equal(ja1.showDictionary, false);
-  assert.equal(ja1.showTranslate, true);
+  assert.equal(ja1.showTranslate, false);
+  assert.equal(defaults.resolveTranslateTargetLang('見る'), 'zh');
 
-  // Non-Latin short words (Korean, Thai, Cyrillic, Arabic) must NOT trigger English-only dictionary
-  for (const sample of ['한국어', 'สวัสดี', 'привет', 'مرحبا']) {
+  // Non-Latin short words (<= 5 units) must NOT trigger English-only dictionary or translate; > 5 units enables translate
+  for (const sample of ['한국어', 'ไทย', 'привет', 'مرحبا']) {
     const vis = defaults.getSelectionActionVisibility(sample);
     assert.deepEqual(
       { f: vis.isForeign, r: vis.showRead, d: vis.showDictionary, t: vis.showTranslate },
-      { f: true, r: true, d: false, t: true },
-      `expected non-Latin short word "${sample}" to show Read + Translate without Dictionary`
+      { f: true, r: true, d: false, t: false },
+      `expected non-Latin short word "${sample}" (<= 5 units) to show Read only`
     );
+    assert.equal(defaults.resolveTranslateTargetLang(sample), 'zh');
   }
+  const thai6 = defaults.getSelectionActionVisibility('สวัสดี'); // 6 Thai code points (> 5 units)
+  assert.deepEqual(
+    { f: thai6.isForeign, r: thai6.showRead, d: thai6.showDictionary, t: thai6.showTranslate },
+    { f: true, r: true, d: false, t: true }
+  );
 
   // Long Chinese sentence with 2-3 quoted kana/hangul chars must stay Chinese (not Japanese/Korean!)
   const zhWithKana = defaults.analyzeTextMetrics(
@@ -1273,4 +1105,22 @@ test('resolveDictionaryVoice, resolveDictionaryRate, and resolveDictionaryMaxTok
   assert.equal(defaults.resolveDictionaryMaxTokens('invalid'), 1024);
   assert.equal(defaults.resolveDictionaryMaxTokens(600, 512), 600);
   assert.equal(defaults.resolveDictionaryMaxTokens(300, 512), 512);
+});
+
+test('P2-2: resolveTranslateTargetLang uses enlarged lexical sample window (1024) so leading Chinese intro does not misclassify long English text', () => {
+  // 140 Chinese chars intro (> default 128 lexical unit cap) followed by 300 English words
+  const zhIntro = '这是一段中文导语用于介绍本文的核心背景与阅读要点'.repeat(6) + '。';
+  assert.ok(zhIntro.length > 128);
+  const enBody = 'Modern distributed systems optimize latency throughput reliability and observability across clusters. '.repeat(25);
+  const mixedDoc = `${zhIntro}\n\n${enBody}`;
+
+  assert.equal(textMetrics.resolveTranslateTargetLang(mixedDoc), 'zh');
+  assert.equal(defaults.resolveTranslateTargetLang(mixedDoc), 'zh');
+
+  // Pure Chinese long article still resolves to 'en'
+  const pureZhDoc = '大语言模型推理优化技术包括分页注意力与连续批处理等核心方法。'.repeat(20);
+  assert.equal(textMetrics.resolveTranslateTargetLang(pureZhDoc), 'en');
+
+  // Explicit opts override still respected
+  assert.equal(textMetrics.resolveTranslateTargetLang(mixedDoc, { maxLexicalUnits: 100 }), 'en');
 });

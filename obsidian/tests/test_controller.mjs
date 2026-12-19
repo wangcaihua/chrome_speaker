@@ -1,235 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import esbuild from 'esbuild';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { loadSrcModule } from './helpers/load-src.mjs';
+import {
+  NODE_FILTER_STUB,
+  StubElement,
+  StubTextNode,
+  createSimpleTreeWalker,
+  createStubDocument,
+  installDomGlobals,
+  withGlobals
+} from './helpers/dom-mock.mjs';
+import {
+  cmStateStub,
+  cmViewStub,
+  createObsidianMock,
+  createSseFetchMock,
+  createStubCm6View
+} from './helpers/obsidian-mocks.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 
-const notices = [];
-
-class FakeMarkdownView {
-  constructor(opts = {}) {
-    this._mode = opts.mode || 'source';
-    this.file = opts.file !== undefined ? opts.file : { path: 'note-a.md' };
-    this.editor = opts.editor || {
-      cm: opts.cm || null,
-      getSelection: () => opts.selectionText || '',
-      getValue: () => opts.fullText || ''
-    };
-    this.previewMode = opts.previewMode || { containerEl: null };
-    this._actions = [];
-  }
-  getMode() {
-    return this._mode;
-  }
-  addAction(icon, title, cb) {
-    const btn = {
-      icon,
-      title,
-      cb,
-      isConnected: true,
-      removed: false,
-      remove() {
-        this.removed = true;
-        this.isConnected = false;
-      }
-    };
-    this._actions.push(btn);
-    return btn;
-  }
-}
-
-class FakeNotice {
-  constructor(message) {
-    this.message = message;
-    notices.push(message);
-  }
-}
-
-class FakePlugin {
-  constructor(app) {
-    this.app = app;
-    this._savedData = null;
-    this._domEvents = [];
-    this._events = [];
-    this._commands = [];
-  }
-  registerEditorExtension() {}
-  addStatusBarItem() {
-    return {
-      style: {},
-      classes: [],
-      attrs: {},
-      text: '',
-      addClass(c) {
-        this.classes.push(c);
-      },
-      setAttribute(k, v) {
-        this.attrs[k] = v;
-      },
-      setText(t) {
-        this.text = t;
-      },
-      addEventListener() {
-        throw new Error('Should use registerDomEvent instead of raw addEventListener');
-      }
-    };
-  }
-  registerEvent(ev) {
-    this._events.push(ev);
-  }
-  registerDomEvent(target, event, cb, options) {
-    this._domEvents.push({ target, event, cb, options });
-  }
-  addSettingTab() {}
-  addRibbonIcon() {}
-  addCommand(cmd) {
-    this._commands.push(cmd);
-  }
-  async loadData() {
-    return this._savedData;
-  }
-  async saveData(data) {
-    this._savedData = data;
-  }
-}
-
-class FakePluginSettingTab {
-  constructor(app, plugin) {
-    this.app = app;
-    this.plugin = plugin;
-  }
-}
-
-class FakeMenu {
-  static instances = [];
-  constructor() {
-    this.items = [];
-    this.shownAt = null;
-    FakeMenu.instances.push(this);
-  }
-  addSeparator() {
-    this.items.push({ separator: true });
-    return this;
-  }
-  addItem(cb) {
-    const item = {
-      title: '',
-      icon: '',
-      onClickFn: null,
-      setTitle(t) {
-        this.title = t;
-        return this;
-      },
-      setIcon(i) {
-        this.icon = i;
-        return this;
-      },
-      onClick(fn) {
-        this.onClickFn = fn;
-        return this;
-      }
-    };
-    cb(item);
-    this.items.push(item);
-    return this;
-  }
-  showAtMouseEvent(evt) {
-    this.shownAt = evt;
-  }
-}
-
-const obsidianStub = {
-  App: class {},
-  MarkdownView: FakeMarkdownView,
-  Notice: FakeNotice,
-  Plugin: FakePlugin,
-  PluginSettingTab: FakePluginSettingTab,
-  Setting: class {},
-  Menu: FakeMenu,
-  Editor: class {}
-};
-
-const cmViewStub = {
-  EditorView: {
-    decorations: { from: () => ({}) },
-    scrollIntoView: (pos, opts) => ({ pos, opts })
-  },
-  Decoration: {
-    none: {},
-    mark: (spec) => spec
-  }
-};
-
-const cmStateStub = {
-  StateEffect: { define: () => ({ of: (v) => ({ value: v, is: () => true }) }) },
-  StateField: { define: (spec) => spec },
-  RangeSetBuilder: class {
-    add() {}
-    finish() {
-      return {};
-    }
-  }
-};
+const { notices, FakeMarkdownView, FakeMenu, obsidianStub } = createObsidianMock();
+const createMockCm6View = createStubCm6View;
+const makeEl = (tag, cls = '', parent = null) => new StubElement(tag, cls, parent);
+const makeTextNode = (text, parent = null) => new StubTextNode(text, parent);
 
 function loadTsModule(relPath) {
-  const built = esbuild.buildSync({
-    entryPoints: [path.resolve(__dirname, relPath)],
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'node',
-    external: ['obsidian', '@codemirror/view', '@codemirror/state']
-  });
-  const mod = { exports: {} };
-  const customRequire = (id) => {
-    if (id === 'obsidian') return obsidianStub;
-    if (id === '@codemirror/view') return cmViewStub;
-    if (id === '@codemirror/state') return cmStateStub;
-    return require(id);
-  };
-  const fn = new Function('exports', 'require', 'module', built.outputFiles[0].text);
-  fn(mod.exports, customRequire, mod);
-  return mod.exports;
-}
-
-function createMockCm6View(docText, selFrom = 0, selTo = 0) {
-  const dispatches = [];
-  return {
-    state: {
-      doc: {
-        toString: () => docText,
-        length: docText.length,
-        lineAt: (pos) => {
-          const clamped = Math.max(0, Math.min(pos, docText.length));
-          const prevNl = docText.lastIndexOf('\n', clamped - 1);
-          const from = prevNl === -1 ? 0 : prevNl + 1;
-          const nextNl = docText.indexOf('\n', clamped);
-          const to = nextNl === -1 ? docText.length : nextNl;
-          return { from, to, text: docText.slice(from, to) };
-        }
-      },
-      selection: {
-        main: {
-          from: selFrom,
-          to: selTo,
-          empty: selFrom === selTo
-        }
-      },
-      sliceDoc: (from, to) => docText.slice(from, to)
-    },
-    coordsAtPos: () => ({ left: 10, right: 100, top: 20, bottom: 40 }),
-    dispatches,
-    dispatch: (tr) => {
-      dispatches.push(tr);
+  return loadSrcModule(relPath, {
+    mocks: {
+      obsidian: obsidianStub,
+      '@codemirror/view': cmViewStub,
+      '@codemirror/state': cmStateStub
     }
-  };
+  });
 }
 
-function createMockDeps() {
+function createMockDeps(systemVoices) {
   const calls = {
     edgeSpeak: [],
     edgePrefetch: [],
@@ -253,6 +63,7 @@ function createMockDeps() {
     uiSetVoices: [],
     uiUserScrollPaused: [],
     uiShowSummaryContent: [],
+    summaryLoading: [],
     uiAppendSummary: [],
     uiStreamingPreview: [],
     uiShowDictCard: [],
@@ -264,182 +75,107 @@ function createMockDeps() {
   };
 
   let voiceChangeListener = null;
-
-  const edgeDirectClient = {
-    getVoices: () => [{ voiceName: 'zh-CN-XiaoxiaoNeural', label: 'Xiaoxiao' }],
-    probeConnection: async () => ({ ok: true, latencyMs: 42 })
+  const noop = () => {};
+  const inc = (k) => () => {
+    calls[k] += 1;
+  };
+  const push = (k, mapFn = (x) => x) => (...args) => {
+    calls[k].push(mapFn(...args));
   };
 
-  const edgePlayer = {
-    setVolume: () => {},
-    speak: (text, opts, cbs) => {
-      calls.edgeSpeak.push({ text, opts, cbs });
+  const deps = {
+    edgeDirectClient: {
+      getVoices: () => [{ voiceName: 'zh-CN-XiaoxiaoNeural', label: 'Xiaoxiao' }],
+      probeConnection: async () => ({ ok: true, latencyMs: 42 })
     },
-    prefetch: (text, opts) => {
-      calls.edgePrefetch.push({ text, opts });
+    edgePlayer: {
+      setVolume: noop,
+      speak: push('edgeSpeak', (text, opts, cbs) => ({ text, opts, cbs })),
+      prefetch: push('edgePrefetch', (text, opts) => ({ text, opts })),
+      stop: inc('edgeStop'),
+      clearPrefetchCache: inc('edgeClearPrefetch'),
+      suspend: inc('edgeSuspend'),
+      dispose: inc('edgeDispose')
     },
-    stop: () => {
-      calls.edgeStop += 1;
+    systemPlayer: {
+      getVoices: () =>
+        systemVoices || [
+          { voiceName: 'Ting-Ting', label: 'Ting-Ting (zh-CN)', lang: 'zh-CN' },
+          { voiceName: 'Samantha', label: 'Samantha (en-US)', lang: 'en-US' }
+        ],
+      speak: push('systemSpeak', (text, opts, cbs) => ({ text, opts, cbs })),
+      stop: inc('systemStop'),
+      onVoicesChanged: (cb) => {
+        voiceChangeListener = cb;
+        return () => {
+          if (voiceChangeListener === cb) voiceChangeListener = null;
+        };
+      },
+      _triggerVoicesChanged: () => voiceChangeListener?.(),
+      _hasVoiceListener: () => Boolean(voiceChangeListener)
     },
-    clearPrefetchCache: () => {
-      calls.edgeClearPrefetch += 1;
+    cm6Highlighter: {
+      applyTheme: inc('cm6ApplyTheme'),
+      setAutoCenter: noop,
+      startWatchingUserScroll: inc('cm6StartWatch'),
+      stopWatchingUserScroll: inc('cm6StopWatch'),
+      highlightSentence: push('cm6HighlightSentence', (view, range) => ({ view, range })),
+      highlightWord: push('cm6HighlightWord', (view, range) => ({ view, range })),
+      resumeCenteringAndScrollNow: noop,
+      clear: noop,
+      dispose: inc('cm6Dispose')
     },
-    suspend: () => {
-      calls.edgeSuspend += 1;
+    previewHighlighter: {
+      applyTheme: inc('previewApplyTheme'),
+      setAutoCenter: noop,
+      startWatchingUserScroll: inc('previewStartWatch'),
+      stopWatchingUserScroll: inc('previewStopWatch'),
+      highlightSentence: push('previewHighlightSentence'),
+      highlightWord: push('previewHighlightWord'),
+      resumeCenteringAndScrollNow: noop,
+      clear: noop
     },
-    dispose: () => {
-      calls.edgeDispose += 1;
+    ui: {
+      host: { remove: inc('uiHostRemoved') },
+      syncSettings: noop,
+      setVoices: push('uiSetVoices', (voices, selected, opts) => ({ voices, selected, opts })),
+      setUserScrollPaused: push('uiUserScrollPaused'),
+      showSelectionButton: noop,
+      hideSelectionButton: noop,
+      showPlayer: noop,
+      hidePlayer: noop,
+      showSummaryLoading: push('summaryLoading'),
+      showSummaryContent: push('uiShowSummaryContent'),
+      appendSummarySentences: push('uiAppendSummary', (sentences, startIdx) => ({ sentences, startIdx })),
+      updateSummaryStreamingPreview: push('uiStreamingPreview'),
+      updateSummaryActiveSentence: noop,
+      hideSummaryCard: noop,
+      updatePlaybackState: noop,
+      showToast: push('toasts'),
+      showDictionaryCard: push('uiShowDictCard'),
+      updateDictionaryCard: push('uiUpdateDictCard'),
+      setDictionarySpeakingKey: push('uiDictSpeakingKey'),
+      _dictOpen: false,
+      isDictionaryOpen() {
+        return this._dictOpen;
+      },
+      dispose: inc('uiDispose')
     }
   };
 
-  const systemPlayer = {
-    getVoices: () => [
-      { voiceName: 'Ting-Ting', label: 'Ting-Ting (zh-CN)', lang: 'zh-CN' },
-      { voiceName: 'Samantha', label: 'Samantha (en-US)', lang: 'en-US' }
-    ],
-    speak: (text, opts, cbs) => {
-      calls.systemSpeak.push({ text, opts, cbs });
-    },
-    stop: () => {
-      calls.systemStop += 1;
-    },
-    onVoicesChanged: (cb) => {
-      voiceChangeListener = cb;
-      return () => {
-        if (voiceChangeListener === cb) voiceChangeListener = null;
-      };
-    },
-    _triggerVoicesChanged: () => {
-      if (voiceChangeListener) voiceChangeListener();
-    },
-    _hasVoiceListener: () => Boolean(voiceChangeListener)
-  };
-
-  const cm6Highlighter = {
-    applyTheme: () => {
-      calls.cm6ApplyTheme += 1;
-    },
-    setAutoCenter: () => {},
-    startWatchingUserScroll: () => {
-      calls.cm6StartWatch += 1;
-    },
-    stopWatchingUserScroll: () => {
-      calls.cm6StopWatch += 1;
-    },
-    highlightSentence: (view, range) => {
-      calls.cm6HighlightSentence.push({ view, range });
-    },
-    highlightWord: (view, range) => {
-      calls.cm6HighlightWord.push({ view, range });
-    },
-    resumeCenteringAndScrollNow: () => {},
-    clear: () => {},
-    dispose: () => {
-      calls.cm6Dispose += 1;
-    }
-  };
-
-  const previewHighlighter = {
-    applyTheme: () => {
-      calls.previewApplyTheme += 1;
-    },
-    setAutoCenter: () => {},
-    startWatchingUserScroll: () => {
-      calls.previewStartWatch += 1;
-    },
-    stopWatchingUserScroll: () => {
-      calls.previewStopWatch += 1;
-    },
-    highlightSentence: (ranges) => {
-      calls.previewHighlightSentence.push(ranges);
-    },
-    highlightWord: (ranges) => {
-      calls.previewHighlightWord.push(ranges);
-    },
-    resumeCenteringAndScrollNow: () => {},
-    clear: () => {}
-  };
-
-  const ui = {
-    host: {
-      remove: () => {
-        calls.uiHostRemoved += 1;
-      }
-    },
-    syncSettings: () => {},
-    setVoices: (voices, selected, opts) => {
-      calls.uiSetVoices.push({ voices, selected, opts });
-    },
-    setUserScrollPaused: (paused) => {
-      calls.uiUserScrollPaused.push(paused);
-    },
-    showSelectionButton: () => {},
-    hideSelectionButton: () => {},
-    showPlayer: () => {},
-    hidePlayer: () => {},
-    showSummaryLoading: () => {},
-    showSummaryContent: (payload) => {
-      calls.uiShowSummaryContent.push(payload);
-    },
-    appendSummarySentences: (sentences, startIdx) => {
-      calls.uiAppendSummary.push({ sentences, startIdx });
-    },
-    updateSummaryStreamingPreview: (text) => {
-      calls.uiStreamingPreview.push(text);
-    },
-    updateSummaryActiveSentence: () => {},
-    hideSummaryCard: () => {},
-    updatePlaybackState: () => {},
-    showToast: (msg) => {
-      calls.toasts.push(msg);
-    },
-    showDictionaryCard: (payload) => {
-      calls.uiShowDictCard.push(payload);
-    },
-    updateDictionaryCard: (payload) => {
-      calls.uiUpdateDictCard.push(payload);
-    },
-    setDictionarySpeakingKey: (key) => {
-      calls.uiDictSpeakingKey.push(key);
-    },
-    _dictOpen: false,
-    isDictionaryOpen() {
-      return this._dictOpen;
-    },
-    dispose: () => {
-      calls.uiDispose += 1;
-    }
-  };
-
-  return {
-    deps: {
-      edgeDirectClient,
-      edgePlayer,
-      systemPlayer,
-      cm6Highlighter,
-      previewHighlighter,
-      ui
-    },
-    calls
-  };
+  return { deps, calls };
 }
 
 function createControllerHarness(opts = {}) {
   const { ObsidianReaderController } = loadTsModule('../src/controller.ts');
   const { createDefaultSettings } = loadTsModule('../src/settings-helpers.ts');
-  const { deps, calls } = createMockDeps();
+  const { deps, calls } = createMockDeps(opts.systemVoices);
   const settings = { ...createDefaultSettings(), ...(opts.settings || {}) };
   let activeView = opts.activeView || null;
 
-  const app = {
-    workspace: {
-      getActiveViewOfType: () => activeView
-    }
-  };
-
   const savedPatches = [];
   const controller = new ObsidianReaderController({
-    app,
+    app: { workspace: { getActiveViewOfType: () => activeView } },
     settings,
     onSaveSettings:
       opts.onSaveSettings ||
@@ -535,40 +271,11 @@ test('CR-06 & CR-29: previewCurrentVoice resolves on stop(), supports system Pro
   assert.equal(systemResolved, true);
 });
 
-function createSseFetchMock(chunks, { failAfter = null } = {}) {
-  const encoder = new TextEncoder();
-  let idx = 0;
-  return async () => ({
-    ok: true,
-    status: 200,
-    headers: { get: () => 'text/event-stream' },
-    body: {
-      getReader() {
-        return {
-          async read() {
-            if (idx < chunks.length) {
-              const delta = chunks[idx++];
-              const line = `data: ${JSON.stringify({ choices: [{ delta: { content: delta } }] })}\n\n`;
-              return { value: encoder.encode(line), done: false };
-            }
-            if (failAfter) {
-              throw failAfter;
-            }
-            return { value: undefined, done: true };
-          }
-        };
-      }
-    }
-  });
-}
-
 test('CR-07: startLlmTask catch block with partial sentences sets llmStreamingDone and clears preview', async () => {
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = createSseFetchMock(['第一句已经完成。第二句正在流式'], {
+  const fetchMock = createSseFetchMock(['第一句已经完成。第二句正在流式'], {
     failAfter: new Error('Network dropped mid-stream')
   });
-
-  try {
+  await withGlobals({ fetch: fetchMock }, async () => {
     const view = new FakeMarkdownView({
       fullText: '这是一段足够长的测试笔记正文内容，用于触发 AI 摘要流式任务。',
       cm: createMockCm6View('这是一段足够长的测试笔记正文内容，用于触发 AI 摘要流式任务。')
@@ -580,7 +287,6 @@ test('CR-07: startLlmTask catch block with partial sentences sets llmStreamingDo
 
     await controller.startLlmTask('summary', false);
 
-    // Streaming preview must be cleared on error with partial sentences
     assert.equal(
       calls.uiStreamingPreview[calls.uiStreamingPreview.length - 1],
       '',
@@ -588,22 +294,16 @@ test('CR-07: startLlmTask catch block with partial sentences sets llmStreamingDo
     );
     assert.equal(calls.edgeSpeak.length, 1, 'First sentence should be playing');
 
-    // Finish playing the first sentence -> should enter finished state cleanly without deadlocking or hiding card
     calls.edgeSpeak[0].cbs.onEnd();
     const st = controller.getPlaybackStatus();
     assert.equal(st.isPlaying, false, 'Playback should stop playing after finishing partial sentences');
     assert.equal(st.finished, true, 'Playback should transition to finished state');
     assert.equal(st.active, true, 'Floating card/player should remain open after finishing');
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+  });
 });
 
 test('CR-17: streaming incremental sentence split does not swallow text on cross-sentence Markdown bold', async () => {
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = createSseFetchMock(['**重点一。第二句', '**结束。第三句完成。']);
-
-  try {
+  await withGlobals({ fetch: createSseFetchMock(['**重点一。第二句', '**结束。第三句完成。']) }, async () => {
     const view = new FakeMarkdownView({
       fullText: '这是一段足够长的测试笔记正文内容，用于验证流式分句不会吞字。',
       cm: createMockCm6View('这是一段足够长的测试笔记正文内容，用于验证流式分句不会吞字。')
@@ -625,9 +325,7 @@ test('CR-17: streaming incremental sentence split does not swallow text on cross
       '重点一。第二句结束。第三句完成。',
       `Expected no swallowed characters, got: ${joined}`
     );
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+  });
 });
 
 test('CR-08 & CR-23: syncSettings skips redundant syncVoicesToUI and logs onSaveSettings errors', async () => {
@@ -880,14 +578,9 @@ test('CR-08, CR-12, CR-23: main.ts ObsidianReaderPlugin loadSettings/updateSetti
 
 test('Bug-1: Reading View right-click contextmenu opens Obsidian Menu with Reader options and ignores bare links', async () => {
   const { default: ObsidianReaderPlugin } = loadTsModule('../src/main.ts');
-  const origDoc = globalThis.document;
-  const origWin = globalThis.window;
+  const env = installDomGlobals({ dark: true });
 
-  const pNode = {
-    nodeType: 1,
-    tagName: 'P',
-    closest: () => null
-  };
+  const pNode = { nodeType: 1, tagName: 'P', closest: () => null };
   const linkNode = {
     nodeType: 1,
     tagName: 'A',
@@ -906,30 +599,12 @@ test('Bug-1: Reading View right-click contextmenu opens Obsidian Menu with Reade
   };
 
   let currentSelText = '';
-  globalThis.window = {
-    getSelection: () => ({
-      isCollapsed: !currentSelText,
-      rangeCount: currentSelText ? 1 : 0,
-      toString: () => currentSelText,
-      getRangeAt: () => ({ commonAncestorContainer: pNode })
-    }),
-    addEventListener: () => {},
-    removeEventListener: () => {}
-  };
-  globalThis.document = {
-    head: { appendChild: () => {} },
-    body: { classList: { contains: () => true }, appendChild: () => {}, contains: () => false },
-    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
-    getElementById: () => null,
-    createElement: (tag) => ({
-      tagName: tag.toUpperCase(),
-      style: {},
-      remove: () => {},
-      attachShadow: () => ({ appendChild: () => {} })
-    }),
-    addEventListener: () => {},
-    removeEventListener: () => {}
-  };
+  env.window.getSelection = () => ({
+    isCollapsed: !currentSelText,
+    rangeCount: currentSelText ? 1 : 0,
+    toString: () => currentSelText,
+    getRangeAt: () => ({ commonAncestorContainer: pNode })
+  });
 
   try {
     const previewMdView = new FakeMarkdownView({
@@ -1091,8 +766,7 @@ test('Bug-1: Reading View right-click contextmenu opens Obsidian Menu with Reade
     globalThis.window.getSelection = origGetSel;
     plugin.onunload();
   } finally {
-    globalThis.document = origDoc;
-    globalThis.window = origWin;
+    env.restore();
   }
 });
 
@@ -1126,62 +800,6 @@ test('Bug-1B: selectionOnly=true LLM task does NOT silently fall back to full no
 });
 
 test('Bug-2A: Reading View playback builds real DOM ranges for sentence & word highlighting and clears native selection', () => {
-  const origDoc = globalThis.document;
-  const origWin = globalThis.window;
-  const origNodeFilter = globalThis.NodeFilter;
-
-  function makeTextNode(text, parent) {
-    return {
-      nodeType: 3,
-      nodeValue: text,
-      isConnected: true,
-      parentNode: parent,
-      parentElement: parent,
-      childNodes: []
-    };
-  }
-  function makeEl(tag, className = '', parent = null) {
-    const classes = new Set(className.split(/\s+/).filter(Boolean));
-    const el = {
-      nodeType: 1,
-      tagName: tag.toUpperCase(),
-      className,
-      isConnected: true,
-      parentNode: parent,
-      parentElement: parent,
-      childNodes: [],
-      classList: {
-        contains: (c) => classes.has(c)
-      },
-      matches(sel) {
-        return sel
-          .split(',')
-          .map((s) => s.trim())
-          .some((s) => {
-            if (s.startsWith('.')) return classes.has(s.slice(1));
-            return s.toUpperCase() === this.tagName;
-          });
-      },
-      closest(sel) {
-        let cur = this;
-        while (cur) {
-          if (cur.matches && cur.matches(sel)) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      },
-      contains(target) {
-        let cur = target;
-        while (cur) {
-          if (cur === this) return true;
-          cur = cur.parentNode;
-        }
-        return false;
-      }
-    };
-    return el;
-  }
-
   const sizer = makeEl('div', 'markdown-preview-sizer');
   const modHeader = makeEl('div', 'mod-header', sizer);
   modHeader.childNodes.push(makeTextNode('属性元数据不应被全文朗读。', modHeader));
@@ -1214,106 +832,85 @@ test('Bug-2A: Reading View playback builds real DOM ranges for sentence & word h
     getBoundingClientRect: () => ({ left: 10, right: 120, top: 30, bottom: 50, width: 110, height: 20 })
   };
 
-  globalThis.NodeFilter = {
-    SHOW_TEXT: 4,
-    SHOW_ELEMENT: 1,
-    FILTER_ACCEPT: 1,
-    FILTER_REJECT: 2,
-    FILTER_SKIP: 3
-  };
-  globalThis.window = {
-    innerHeight: 800,
-    getSelection: () => ({
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => t1.nodeValue,
-      getRangeAt: () => selectedRange,
-      removeAllRanges: () => {
-        removedRanges += 1;
-      }
-    }),
-    addEventListener: () => {},
-    removeEventListener: () => {}
-  };
-  globalThis.document = {
-    body: previewContainer,
-    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
-    createRange: () => ({
-      startContainer: null,
-      startOffset: 0,
-      endContainer: null,
-      endOffset: 0,
-      collapsed: false,
-      setStart(node, off) {
-        this.startContainer = node;
-        this.startOffset = off;
+  withGlobals(
+    {
+      NodeFilter: NODE_FILTER_STUB,
+      window: {
+        innerHeight: 800,
+        getSelection: () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          toString: () => t1.nodeValue,
+          getRangeAt: () => selectedRange,
+          removeAllRanges: () => {
+            removedRanges += 1;
+          }
+        }),
+        addEventListener: () => {},
+        removeEventListener: () => {}
       },
-      setEnd(node, off) {
-        this.endContainer = node;
-        this.endOffset = off;
-      },
-      selectNodeContents(node) {
-        this.startContainer = node;
-        this.startOffset = 0;
-        this.endContainer = node;
-        this.endOffset = node.childNodes.length;
+      document: {
+        body: previewContainer,
+        documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
+        createRange: () => ({
+          startContainer: null,
+          startOffset: 0,
+          endContainer: null,
+          endOffset: 0,
+          collapsed: false,
+          setStart(node, off) {
+            this.startContainer = node;
+            this.startOffset = off;
+          },
+          setEnd(node, off) {
+            this.endContainer = node;
+            this.endOffset = off;
+          },
+          selectNodeContents(node) {
+            this.startContainer = node;
+            this.startOffset = 0;
+            this.endContainer = node;
+            this.endOffset = node.childNodes.length;
+          }
+        }),
+        createTreeWalker: createSimpleTreeWalker
       }
-    }),
-    createTreeWalker: (root) => {
-      const textNodes = [];
-      const collect = (n) => {
-        if (n.nodeType === 3) textNodes.push(n);
-        for (const c of n.childNodes || []) collect(c);
-      };
-      collect(root);
-      let idx = -1;
-      return {
-        nextNode: () => {
-          idx += 1;
-          return textNodes[idx] || null;
-        }
-      };
+    },
+    () => {
+      const view = new FakeMarkdownView({
+        mode: 'preview',
+        previewMode: { containerEl: previewContainer }
+      });
+      const { controller, calls } = createControllerHarness({ activeView: view });
+
+      controller.startReadFromSelection(true);
+      assert.equal(calls.edgeSpeak.length, 1);
+      assert.equal(calls.edgeSpeak[0].text, '第一段正文句子。');
+      assert.ok(removedRanges >= 1, 'Should clear native browser selection so highlight is visible');
+
+      assert.equal(
+        calls.previewHighlightSentence.length,
+        1,
+        'previewHighlighter.highlightSentence must be invoked in Reading View'
+      );
+      assert.equal(calls.previewHighlightSentence[0].length, 1);
+      assert.equal(calls.previewHighlightSentence[0][0].startContainer, t1);
+      assert.equal(calls.previewHighlightSentence[0][0].startOffset, 0);
+      assert.equal(calls.previewHighlightSentence[0][0].endOffset, 8);
+
+      calls.edgeSpeak[0].cbs.onWord(3, 2); // "正文"
+      assert.equal(calls.previewHighlightWord.length, 1);
+      assert.equal(calls.previewHighlightWord[0][0].startContainer, t1);
+      assert.equal(calls.previewHighlightWord[0][0].startOffset, 3);
+      assert.equal(calls.previewHighlightWord[0][0].endOffset, 5);
+
+      controller.startReadFromPreviewTarget(p2);
+      assert.equal(calls.edgeSpeak.length, 2);
+      assert.equal(calls.edgeSpeak[1].text, '第二段目标句子。');
+      assert.equal(calls.previewHighlightSentence.length, 2);
+      assert.equal(calls.previewHighlightSentence[1][0].startContainer, t2);
     }
-  };
-
-  try {
-    const view = new FakeMarkdownView({
-      mode: 'preview',
-      previewMode: { containerEl: previewContainer }
-    });
-    const { controller, calls } = createControllerHarness({ activeView: view });
-
-    controller.startReadFromSelection(true);
-    assert.equal(calls.edgeSpeak.length, 1);
-    assert.equal(calls.edgeSpeak[0].text, '第一段正文句子。');
-    assert.ok(removedRanges >= 1, 'Should clear native browser selection so highlight is visible');
-
-    assert.equal(
-      calls.previewHighlightSentence.length,
-      1,
-      'previewHighlighter.highlightSentence must be invoked in Reading View'
-    );
-    assert.equal(calls.previewHighlightSentence[0].length, 1);
-    assert.equal(calls.previewHighlightSentence[0][0].startContainer, t1);
-    assert.equal(calls.previewHighlightSentence[0][0].startOffset, 0);
-    assert.equal(calls.previewHighlightSentence[0][0].endOffset, 8);
-
-    calls.edgeSpeak[0].cbs.onWord(3, 2); // "正文"
-    assert.equal(calls.previewHighlightWord.length, 1);
-    assert.equal(calls.previewHighlightWord[0][0].startContainer, t1);
-    assert.equal(calls.previewHighlightWord[0][0].startOffset, 3);
-    assert.equal(calls.previewHighlightWord[0][0].endOffset, 5);
-
-    controller.startReadFromPreviewTarget(p2);
-    assert.equal(calls.edgeSpeak.length, 2);
-    assert.equal(calls.edgeSpeak[1].text, '第二段目标句子。');
-    assert.equal(calls.previewHighlightSentence.length, 2);
-    assert.equal(calls.previewHighlightSentence[1][0].startContainer, t2);
-  } finally {
-    globalThis.document = origDoc;
-    globalThis.window = origWin;
-    globalThis.NodeFilter = origNodeFilter;
-  }
+  );
 });
 
 test('Bug-2B: Editing View collapses CM6 selection before highlighting and plugin self-injects fallback highlight CSS', async () => {
@@ -1330,29 +927,7 @@ test('Bug-2B: Editing View collapses CM6 selection before highlighting and plugi
   );
 
   const { default: ObsidianReaderPlugin } = loadTsModule('../src/main.ts');
-  const origDoc = globalThis.document;
-  const origWin = globalThis.window;
-  const headChildren = [];
-  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
-  globalThis.document = {
-    head: {
-      appendChild: (el) => headChildren.push(el)
-    },
-    body: { classList: { contains: () => true }, appendChild: () => {}, contains: () => false },
-    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
-    getElementById: (id) => headChildren.find((c) => c.id === id) || null,
-    createElement: (tag) => ({
-      tagName: tag.toUpperCase(),
-      id: '',
-      textContent: '',
-      style: {},
-      removed: false,
-      remove() {
-        this.removed = true;
-      },
-      attachShadow: () => ({ appendChild: () => {} })
-    })
-  };
+  const env = installDomGlobals({ dark: true });
 
   try {
     const plugin = new ObsidianReaderPlugin({
@@ -1364,7 +939,7 @@ test('Bug-2B: Editing View collapses CM6 selection before highlighting and plugi
       }
     });
     await plugin.onload();
-    const styleEl = headChildren.find((el) => el.id === 'obsidian-reader-highlight-styles');
+    const styleEl = env.head.querySelector('#obsidian-reader-highlight-styles');
     assert.ok(styleEl, 'onload must mount fallback #obsidian-reader-highlight-styles in document.head');
     assert.ok(styleEl.textContent.includes('::highlight(chrome-reader-sentence)'));
     assert.ok(styleEl.textContent.includes('.cr-cm-sentence'));
@@ -1372,8 +947,7 @@ test('Bug-2B: Editing View collapses CM6 selection before highlighting and plugi
     plugin.onunload();
     assert.equal(styleEl.removed, true, 'onunload must remove #obsidian-reader-highlight-styles');
   } finally {
-    globalThis.document = origDoc;
-    globalThis.window = origWin;
+    env.restore();
   }
 });
 
@@ -1474,56 +1048,6 @@ test('Finish-2: restoreLastSummary after completion restores card in paused stat
 });
 
 test('Continue-1: Reading View continueReading=true seamlessly appends and highlights following note sentences after selection ends', () => {
-  const origDoc = globalThis.document;
-  const origWin = globalThis.window;
-  const origNodeFilter = globalThis.NodeFilter;
-
-  function makeTextNode(text, parent) {
-    return {
-      nodeType: 3,
-      nodeValue: text,
-      isConnected: true,
-      parentNode: parent,
-      parentElement: parent,
-      childNodes: []
-    };
-  }
-  function makeEl(tag, className = '', parent = null) {
-    const classes = new Set(className.split(/\s+/).filter(Boolean));
-    return {
-      nodeType: 1,
-      tagName: tag.toUpperCase(),
-      className,
-      isConnected: true,
-      parentNode: parent,
-      parentElement: parent,
-      childNodes: [],
-      classList: { contains: (c) => classes.has(c) },
-      matches(sel) {
-        return sel
-          .split(',')
-          .map((s) => s.trim())
-          .some((s) => (s.startsWith('.') ? classes.has(s.slice(1)) : s.toUpperCase() === this.tagName));
-      },
-      closest(sel) {
-        let cur = this;
-        while (cur) {
-          if (cur.matches && cur.matches(sel)) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      },
-      contains(target) {
-        let cur = target;
-        while (cur) {
-          if (cur === this) return true;
-          cur = cur.parentNode;
-        }
-        return false;
-      }
-    };
-  }
-
   const sizer = makeEl('div', 'markdown-preview-sizer');
   const p1 = makeEl('p', '', sizer);
   const t1 = makeTextNode('选中的第一段句子。', p1);
@@ -1555,7 +1079,6 @@ test('Continue-1: Reading View continueReading=true seamlessly appends and highl
     }
   };
 
-  // Helper to compute document order of nodes inside sizer
   const allNodesOrder = [sizer, p1, t1, p2, t2, modFooter, tFooter];
   function createMockRange() {
     return {
@@ -1575,15 +1098,13 @@ test('Continue-1: Reading View continueReading=true seamlessly appends and highl
       },
       setEndAfter(node) {
         const parent = node.parentNode;
-        const idx = parent.childNodes.indexOf(node);
         this.endContainer = parent;
-        this.endOffset = idx + 1;
+        this.endOffset = parent.childNodes.indexOf(node) + 1;
       },
       intersectsNode(node) {
         const sIdx = allNodesOrder.indexOf(this.startContainer);
         const nIdx = allNodesOrder.indexOf(node);
         if (nIdx === -1) return false;
-        // If endContainer is sizer with endOffset = child index, find boundary child
         let eIdx = allNodesOrder.indexOf(this.endContainer);
         if (this.endContainer === sizer && this.endOffset <= sizer.childNodes.length) {
           const lastChild = sizer.childNodes[this.endOffset - 1];
@@ -1591,78 +1112,59 @@ test('Continue-1: Reading View continueReading=true seamlessly appends and highl
           eIdx = nextChild ? allNodesOrder.indexOf(nextChild) - 1 : allNodesOrder.length - 1;
           if (!lastChild) return false;
         }
-        if (node === this.startContainer && this.startOffset >= (node.nodeValue || '').length) {
-          return false;
-        }
+        if (node === this.startContainer && this.startOffset >= (node.nodeValue || '').length) return false;
         return nIdx >= sIdx && nIdx <= eIdx;
       }
     };
   }
 
-  globalThis.NodeFilter = { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
-  globalThis.window = {
-    innerHeight: 800,
-    getSelection: () => ({
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => t1.nodeValue,
-      getRangeAt: () => selectedRange,
-      removeAllRanges: () => {}
-    }),
-    addEventListener: () => {},
-    removeEventListener: () => {}
-  };
-  globalThis.document = {
-    body: previewContainer,
-    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
-    createRange: createMockRange,
-    createTreeWalker: (root) => {
-      const textNodes = [];
-      const collect = (n) => {
-        if (n.nodeType === 3) textNodes.push(n);
-        for (const c of n.childNodes || []) collect(c);
-      };
-      collect(root);
-      let idx = -1;
-      return {
-        nextNode: () => {
-          idx += 1;
-          return textNodes[idx] || null;
-        }
-      };
+  withGlobals(
+    {
+      NodeFilter: NODE_FILTER_STUB,
+      window: {
+        innerHeight: 800,
+        getSelection: () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          toString: () => t1.nodeValue,
+          getRangeAt: () => selectedRange,
+          removeAllRanges: () => {}
+        }),
+        addEventListener: () => {},
+        removeEventListener: () => {}
+      },
+      document: {
+        body: previewContainer,
+        documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
+        createRange: createMockRange,
+        createTreeWalker: createSimpleTreeWalker
+      }
+    },
+    () => {
+      const view = new FakeMarkdownView({
+        mode: 'preview',
+        previewMode: { containerEl: previewContainer }
+      });
+      const { controller, calls } = createControllerHarness({
+        activeView: view,
+        settings: { continueReading: true }
+      });
+
+      controller.startReadFromSelection(false);
+      assert.equal(calls.edgeSpeak.length, 1);
+      assert.equal(calls.edgeSpeak[0].text, '选中的第一段句子。');
+
+      calls.edgeSpeak[0].cbs.onEnd();
+      assert.equal(calls.edgeSpeak.length, 2, 'Reading View must auto-continue to following paragraphs');
+      assert.equal(calls.edgeSpeak[1].text, '后续第二段应该被连读。');
+      assert.equal(calls.previewHighlightSentence.length, 2);
+      assert.equal(calls.previewHighlightSentence[1][0].startContainer, t2);
+
+      calls.edgeSpeak[1].cbs.onEnd();
+      assert.equal(calls.edgeSpeak.length, 2, 'Must not read .mod-footer backlinks');
+      assert.equal(controller.getPlaybackStatus().finished, true);
     }
-  };
-
-  try {
-    const view = new FakeMarkdownView({
-      mode: 'preview',
-      previewMode: { containerEl: previewContainer }
-    });
-    const { controller, calls } = createControllerHarness({
-      activeView: view,
-      settings: { continueReading: true }
-    });
-
-    controller.startReadFromSelection(false);
-    assert.equal(calls.edgeSpeak.length, 1);
-    assert.equal(calls.edgeSpeak[0].text, '选中的第一段句子。');
-
-    // Finishing the selected sentence with continueReading=true MUST seamlessly continue to p2 (and skip mod-footer)
-    calls.edgeSpeak[0].cbs.onEnd();
-    assert.equal(calls.edgeSpeak.length, 2, 'Reading View must auto-continue to following paragraphs');
-    assert.equal(calls.edgeSpeak[1].text, '后续第二段应该被连读。');
-    assert.equal(calls.previewHighlightSentence.length, 2);
-    assert.equal(calls.previewHighlightSentence[1][0].startContainer, t2);
-
-    // Finishing p2 must stop at finished state without reading .mod-footer
-    calls.edgeSpeak[1].cbs.onEnd();
-    assert.equal(calls.edgeSpeak.length, 2, 'Must not read .mod-footer backlinks');
-    assert.equal(controller.getPlaybackStatus().finished, true);
-  } finally {
-    globalThis.document = origDoc;
-    globalThis.window = origWin;
-    globalThis.NodeFilter = origNodeFilter;
-  }
+  );
 });
 
 test('RV-01: nextSentence() at last sentence advances to newly continued sentence instead of repeating old last sentence', () => {
@@ -2123,90 +1625,82 @@ test('R-05 & R-15d: System TTS dictionary support, skip Edge prefetch in system 
 });
 
 test('R-15d: startDictionaryLookup pre-checks API key for non-local URLs and allows local Ollama', async () => {
-  const origFetch = globalThis.fetch;
   let fetchCalled = 0;
-  globalThis.fetch = async (...args) => {
-    fetchCalled += 1;
-    return createSseFetchMock([
-      JSON.stringify({ word: 'resilient', phonetic: '/rɪˈzɪl.jənt/', meanings: [{ pos: 'adj.', zh: '有韧性的' }] })
-    ])(...args);
-  };
+  await withGlobals(
+    {
+      fetch: async (...args) => {
+        fetchCalled += 1;
+        return createSseFetchMock([
+          JSON.stringify({ word: 'resilient', phonetic: '/rɪˈzɪl.jənt/', meanings: [{ pos: 'adj.', zh: '有韧性的' }] })
+        ])(...args);
+      }
+    },
+    async () => {
+      notices.length = 0;
+      const cm = createMockCm6View('A resilient architecture survives faults.', 2, 11);
+      const view = new FakeMarkdownView({ mode: 'source', cm });
 
-  try {
-    notices.length = 0;
-    const cm = createMockCm6View('A resilient architecture survives faults.', 2, 11);
-    const view = new FakeMarkdownView({ mode: 'source', cm });
+      const hNoKey = createControllerHarness({
+        activeView: view,
+        settings: { llmApiKey: '', llmBaseUrl: 'https://api.openai.com/v1' }
+      });
+      await hNoKey.controller.startDictionaryLookup();
+      assert.equal(fetchCalled, 0, 'Should not call fetch when API key is missing for remote URL');
+      assert.equal(hNoKey.calls.uiShowDictCard.length, 0, 'Should not open dictionary card when API key is missing');
+      assert.ok(
+        notices.some((n) => n.includes('API Key')) || hNoKey.calls.toasts.some((t) => t.includes('API Key')),
+        'Should notify user to configure API Key'
+      );
 
-    // Missing API key with remote URL -> must abort before fetch and show Obsidian error
-    const hNoKey = createControllerHarness({
-      activeView: view,
-      settings: { llmApiKey: '', llmBaseUrl: 'https://api.openai.com/v1' }
-    });
-    await hNoKey.controller.startDictionaryLookup();
-    assert.equal(fetchCalled, 0, 'Should not call fetch when API key is missing for remote URL');
-    assert.equal(hNoKey.calls.uiShowDictCard.length, 0, 'Should not open dictionary card when API key is missing');
-    assert.ok(
-      notices.some((n) => n.includes('API Key')) || hNoKey.calls.toasts.some((t) => t.includes('API Key')),
-      'Should notify user to configure API Key'
-    );
-
-    // Local Ollama URL without API key -> allowed
-    const hOllama = createControllerHarness({
-      activeView: view,
-      settings: { llmApiKey: '', llmBaseUrl: 'http://127.0.0.1:11434/v1' }
-    });
-    await hOllama.controller.startDictionaryLookup();
-    assert.equal(fetchCalled, 1, 'Local Ollama URL should be allowed without API key');
-    assert.equal(hOllama.calls.uiShowDictCard.length, 1);
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+      const hOllama = createControllerHarness({
+        activeView: view,
+        settings: { llmApiKey: '', llmBaseUrl: 'http://127.0.0.1:11434/v1' }
+      });
+      await hOllama.controller.startDictionaryLookup();
+      assert.equal(fetchCalled, 1, 'Local Ollama URL should be allowed without API key');
+      assert.equal(hOllama.calls.uiShowDictCard.length, 1);
+    }
+  );
 });
 
 test('R-07: dispose() calls cancelDictionaryLookup(), aborting in-flight lookup and stopping dict audio', async () => {
-  const origFetch = globalThis.fetch;
   let capturedSignal = null;
-  globalThis.fetch = async (_url, opts) => {
-    capturedSignal = opts.signal;
-    return new Promise((_resolve, reject) => {
-      opts.signal.addEventListener('abort', () => {
-        const err = new Error('Aborted');
-        err.name = 'AbortError';
-        reject(err);
+  await withGlobals(
+    {
+      fetch: async (_url, opts) => {
+        capturedSignal = opts.signal;
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        });
+      }
+    },
+    async () => {
+      const cm = createMockCm6View('The ephemeral cloud passed.', 4, 13);
+      const view = new FakeMarkdownView({ mode: 'source', cm });
+      const { controller, calls } = createControllerHarness({
+        activeView: view,
+        settings: { llmApiKey: 'sk-test' }
       });
-    });
-  };
 
-  try {
-    const cm = createMockCm6View('The ephemeral cloud passed.', 4, 13);
-    const view = new FakeMarkdownView({ mode: 'source', cm });
-    const { controller, calls } = createControllerHarness({
-      activeView: view,
-      settings: { llmApiKey: 'sk-test' }
-    });
+      const lookupPromise = controller.startDictionaryLookup();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(capturedSignal, 'Lookup should have started fetch with AbortSignal');
+      assert.equal(capturedSignal.aborted, false);
 
-    const lookupPromise = controller.startDictionaryLookup();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.ok(capturedSignal, 'Lookup should have started fetch with AbortSignal');
-    assert.equal(capturedSignal.aborted, false);
+      controller.speakDictionaryText('ephemeral', 'word');
+      assert.equal(controller.isDictAudioActive, true);
+      const edgeStopBefore = calls.edgeStop;
 
-    // Also start dictionary audio
-    controller.speakDictionaryText('ephemeral', 'word');
-    assert.equal(controller.isDictAudioActive, true);
-    const edgeStopBefore = calls.edgeStop;
+      controller.dispose();
+      await Promise.race([lookupPromise, new Promise((r) => setTimeout(r, 50))]);
 
-    controller.dispose();
-    await Promise.race([
-      lookupPromise,
-      new Promise((r) => setTimeout(r, 50))
-    ]);
-
-    assert.equal(capturedSignal.aborted, true, 'dispose() must abort in-flight dictionary lookup');
-    assert.equal(controller.isDictAudioActive, false, 'dispose() must clear isDictAudioActive');
-    assert.ok(calls.edgeStop > edgeStopBefore, 'dispose() must stop active dictionary audio');
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+      assert.equal(capturedSignal.aborted, true, 'dispose() must abort in-flight dictionary lookup');
+      assert.equal(controller.isDictAudioActive, false, 'dispose() must clear isDictAudioActive');
+      assert.ok(calls.edgeStop > edgeStopBefore, 'dispose() must stop active dictionary audio');
+    }
+  );
 });
 
 test('R-10b & R-09b: CM6 centered context & Reading View context + anchorRect + silent Edge prefetch', async () => {
@@ -2320,8 +1814,6 @@ test('R-10b & R-09b: CM6 centered context & Reading View context + anchorRect + 
 });
 
 test('R-12b: startDictionaryLookup throttles streaming parsePartialDictionaryJson + updateDictionaryCard updates (~50ms)', async () => {
-  const origFetch = globalThis.fetch;
-  // Send 15 tiny JSON chunks synchronously in the same tick
   const fullJson = JSON.stringify({
     word: 'serendipity',
     phonetic: '/ˌser.ənˈdɪp.ə.ti/',
@@ -2329,18 +1821,12 @@ test('R-12b: startDictionaryLookup throttles streaming parsePartialDictionaryJso
     examples: [{ en: 'It was pure serendipity.', zh: '这纯属机缘巧合。' }]
   });
   const chunks = [];
-  for (let i = 0; i < fullJson.length; i += 10) {
-    chunks.push(fullJson.slice(i, i + 10));
-  }
-  globalThis.fetch = createSseFetchMock(chunks);
+  for (let i = 0; i < fullJson.length; i += 10) chunks.push(fullJson.slice(i, i + 10));
 
-  try {
+  await withGlobals({ fetch: createSseFetchMock(chunks) }, async () => {
     const cm = createMockCm6View('Pure serendipity led us here.', 5, 16);
     const view = new FakeMarkdownView({ mode: 'source', cm });
-    const { controller, calls } = createControllerHarness({
-      activeView: view,
-      settings: { llmApiKey: 'sk-test' }
-    });
+    const { controller, calls } = createControllerHarness({ activeView: view, settings: { llmApiKey: 'sk-test' } });
 
     await controller.startDictionaryLookup();
     const streamingUpdates = calls.uiUpdateDictCard.filter((u) => u.isStreaming === true);
@@ -2352,38 +1838,11 @@ test('R-12b: startDictionaryLookup throttles streaming parsePartialDictionaryJso
       streamingUpdates.length <= 2,
       `Rapid same-tick chunks should be throttled (~50ms), expected <=2 streaming updates, got ${streamingUpdates.length}`
     );
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+  });
 });
 
 test('R-08 & R-14c: Command Palette, editor-menu, Reading View contextmenu parity & Escape precedence', async () => {
-  const origDoc = globalThis.document;
-  const origWin = globalThis.window;
-
-  const fakeHead = { appendChild: () => {} };
-  globalThis.document = {
-    head: fakeHead,
-    body: { classList: { contains: () => true }, appendChild: () => {}, contains: () => false },
-    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
-    getElementById: () => null,
-    createElement: (tag) => ({
-      id: '',
-      tagName: String(tag || 'DIV').toUpperCase(),
-      style: {},
-      textContent: '',
-      remove: () => {},
-      attachShadow: () => ({ appendChild: () => {} })
-    }),
-    addEventListener: () => {},
-    removeEventListener: () => {}
-  };
-  globalThis.window = {
-    getSelection: () => ({ isCollapsed: true, rangeCount: 0, toString: () => '' }),
-    addEventListener: () => {},
-    removeEventListener: () => {}
-  };
-
+  const env = installDomGlobals({ dark: true });
   const { default: ObsidianReaderPlugin } = loadTsModule('../src/main.ts');
   const workspaceHandlers = new Map();
   let activeView = null;
@@ -2498,8 +1957,7 @@ test('R-08 & R-14c: Command Palette, editor-menu, Reading View contextmenu parit
 
     plugin.onunload();
   } finally {
-    globalThis.document = origDoc;
-    globalThis.window = origWin;
+    env.restore();
   }
 });
 
@@ -2721,5 +2179,981 @@ test('P3-4: dictParseTimer is an instance field cleared synchronously by cancelD
     if (releaseSecondRead) releaseSecondRead();
     globalThis.clearTimeout = origClearTimeout;
     globalThis.fetch = origFetch;
+  }
+});
+
+test('P1-7: CM6 doc edits during playback remap remaining sentence offsets & activeRangeEnd, and tryContinueReading reads live CM6 doc', () => {
+  const initialDoc = '第一句内容。第二句内容。第三句内容。';
+  let liveDoc = initialDoc;
+  const cm = createMockCm6View(initialDoc, 0, 12);
+  cm.state.doc.toString = () => liveDoc;
+
+  const view = new FakeMarkdownView({ mode: 'source', cm, file: { path: 'notes/live.md' } });
+  const { controller, calls } = createControllerHarness({
+    activeView: view,
+    settings: { continueReading: true }
+  });
+
+  controller.startReadFromSelection(false);
+  assert.equal(controller.activeFilePath, 'notes/live.md', 'session must record activeFilePath');
+  assert.equal(controller.sentences.length, 2);
+  assert.equal(typeof controller.handleCm6DocChange, 'function', 'controller must expose handleCm6DocChange');
+
+  // Simulate inserting 10 chars at offset 0 during playback of sentence 0
+  const prefix = '前置标题新增内容！\n';
+  liveDoc = prefix + '第一句内容。第二句内容。第四句已编辑后续。';
+  const shift = prefix.length;
+  controller.handleCm6DocChange(cm, {
+    mapPos(pos) {
+      return pos + shift;
+    }
+  });
+
+  // Finish sentence 0 -> sentence 1 should highlight shifted range
+  calls.edgeSpeak[0].cbs.onEnd();
+  const secondSentenceCall = calls.cm6HighlightSentence[1];
+  assert.equal(secondSentenceCall.range.from, 6 + shift, 'second sentence docStart must be shifted');
+  assert.equal(secondSentenceCall.range.to, 12 + shift, 'second sentence docEnd must be shifted');
+
+  // Word highlight in sentence 1 should also use shifted charMap
+  calls.edgeSpeak[1].cbs.onWord(0, 2);
+  const wordCall = calls.cm6HighlightWord[0];
+  assert.equal(wordCall.range.from, 6 + shift, 'word range must use remapped charMap');
+
+  // Finish sentence 1 -> tryContinueReading should read liveDoc (with 第四句已编辑后续), not stale snapshot
+  calls.edgeSpeak[1].cbs.onEnd();
+  assert.ok(
+    controller.sentences.some((s) => s.text.includes('第四句已编辑后续')),
+    'tryContinueReading must read live CM6 doc instead of stale activeNoteMarkdown'
+  );
+});
+
+test('P1-7: Preview playback skips DOM highlight/relocation when previewContainerEl is disconnected', () => {
+  let builderCalls = 0;
+  const detachedContainer = {
+    nodeType: 1,
+    isConnected: false,
+    childNodes: [],
+    contains: () => true
+  };
+  const view = new FakeMarkdownView({ mode: 'preview', file: { path: 'notes/a.md' } });
+  const { controller, calls } = createControllerHarness({
+    activeView: view
+  });
+
+  controller.beginPlaybackSession({
+    mode: 'preview',
+    filePath: 'notes/a.md',
+    previewContainer: detachedContainer,
+    alreadyAtEnd: true,
+    skippedStats: {},
+    sentences: [
+      {
+        text: '测试句子内容。',
+        mode: 'preview',
+        previewSentence: { text: '测试句子内容。', globalStart: 0, globalEnd: 7 },
+        previewBuildRanges: () => {
+          builderCalls += 1;
+          return [{ start: 0, end: 7 }];
+        }
+      }
+    ]
+  });
+
+  assert.equal(builderCalls, 0, 'must skip previewBuildRanges when previewContainer is disconnected');
+  assert.equal(calls.previewHighlightSentence.length, 0, 'must skip highlightSentence when disconnected');
+
+  calls.edgeSpeak[0].cbs.onWord(0, 2);
+  assert.equal(builderCalls, 0, 'onWord must also skip previewBuildRanges when previewContainer is disconnected');
+  assert.equal(calls.previewHighlightWord.length, 0, 'onWord must skip highlightWord when disconnected');
+});
+
+test('P1-7: same-leaf note switch (view.file.path changes while isConnected=true) skips CM6/Preview highlight, doc-change remap, and continuation', () => {
+  // 1. CM6 mode same-leaf note switch
+  const docText = '第一句正文。第二句正文。第三句后续。';
+  const cm = createMockCm6View(docText, 0, 12);
+  const cmView = new FakeMarkdownView({ mode: 'source', cm, file: { path: 'notes/a.md' } });
+  const { controller: cmCtrl, calls: cmCalls } = createControllerHarness({
+    activeView: cmView,
+    settings: { continueReading: true }
+  });
+
+  cmCtrl.startReadFromSelection(false);
+  assert.equal(cmCalls.cm6HighlightSentence.length, 1);
+  const origDocStart = cmCtrl.sentences[1].cm6Sentence.docStart;
+
+  // Same leaf switches to another note while view.dom.isConnected remains true
+  cmView.file = { path: 'notes/b.md' };
+  cmCtrl.handleCm6DocChange(cm, { mapPos: (p) => p + 50 });
+  assert.equal(
+    cmCtrl.sentences[1].cm6Sentence.docStart,
+    origDocStart,
+    'handleCm6DocChange must ignore edits after same-leaf note switch'
+  );
+
+  // Word highlight and next sentence must NOT dispatch to switched note
+  cmCalls.edgeSpeak[0].cbs.onWord(0, 2);
+  assert.equal(cmCalls.cm6HighlightWord.length, 0, 'onWord must skip CM6 highlight after same-leaf note switch');
+  cmCalls.edgeSpeak[0].cbs.onEnd();
+  assert.equal(cmCalls.cm6HighlightSentence.length, 1, 'next sentence must skip CM6 highlight after same-leaf note switch');
+
+  // Continuation must return false after same-leaf note switch
+  assert.equal(cmCtrl.tryContinueReading(), false, 'tryContinueReading must return false after same-leaf note switch');
+
+  // 2. Preview mode same-leaf note switch
+  let previewBuilderCalls = 0;
+  const connectedContainer = {
+    nodeType: 1,
+    isConnected: true,
+    childNodes: [],
+    contains: () => true
+  };
+  const previewView = new FakeMarkdownView({
+    mode: 'preview',
+    file: { path: 'notes/a.md' },
+    previewMode: { containerEl: connectedContainer }
+  });
+  const { controller: pvCtrl, calls: pvCalls } = createControllerHarness({
+    activeView: previewView,
+    settings: { continueReading: true }
+  });
+
+  pvCtrl.beginPlaybackSession({
+    mode: 'preview',
+    mdView: previewView,
+    filePath: 'notes/a.md',
+    previewContainer: connectedContainer,
+    previewEndNode: { nodeType: 3, isConnected: true },
+    previewEndOffset: 1,
+    alreadyAtEnd: false,
+    skippedStats: {},
+    sentences: [
+      {
+        text: '阅读第一句。',
+        mode: 'preview',
+        previewSentence: { text: '阅读第一句。', globalStart: 0, globalEnd: 6 },
+        previewBuildRanges: () => {
+          previewBuilderCalls += 1;
+          return [{ start: 0, end: 6 }];
+        }
+      },
+      {
+        text: '阅读第二句。',
+        mode: 'preview',
+        previewSentence: { text: '阅读第二句。', globalStart: 6, globalEnd: 12 },
+        previewBuildRanges: () => {
+          previewBuilderCalls += 1;
+          return [{ start: 6, end: 12 }];
+        }
+      }
+    ]
+  });
+  assert.equal(pvCalls.previewHighlightSentence.length, 1);
+  assert.equal(previewBuilderCalls, 1);
+
+  // Switch note in same leaf while container remains connected
+  previewView.file = { path: 'notes/b.md' };
+  pvCalls.edgeSpeak[0].cbs.onWord(0, 2);
+  assert.equal(pvCalls.previewHighlightWord.length, 0, 'Preview onWord must skip highlight after same-leaf note switch');
+  pvCalls.edgeSpeak[0].cbs.onEnd();
+  assert.equal(pvCalls.previewHighlightSentence.length, 1, 'Preview next sentence must skip highlight after same-leaf note switch');
+  assert.equal(previewBuilderCalls, 1, 'Preview range builder must not run after same-leaf note switch');
+  assert.equal(pvCtrl.tryContinueReading(), false, 'Preview tryContinueReading must return false after same-leaf note switch');
+});
+
+test('P1-9: main.ts registerWindowHandlers supports popout window-open events and cleans up styles on unload', async () => {
+  const { default: ObsidianReaderPlugin } = loadTsModule('../src/main.ts');
+  const workspaceHandlers = new Map();
+  const app = {
+    workspace: {
+      onLayoutReady: (cb) => cb(),
+      on: (evt, cb) => {
+        if (!workspaceHandlers.has(evt)) workspaceHandlers.set(evt, []);
+        workspaceHandlers.get(evt).push(cb);
+        return { evt, cb };
+      },
+      getActiveViewOfType: () => null,
+      iterateAllLeaves: () => {}
+    }
+  };
+
+  const env = installDomGlobals({ dark: false });
+
+  try {
+    const plugin = new ObsidianReaderPlugin(app);
+    await plugin.onload();
+
+    assert.ok(workspaceHandlers.has('window-open'), 'plugin must subscribe to workspace window-open event');
+
+    const popout = createStubDocument({ dark: true });
+    const popoutDoc = popout.document;
+    delete popoutDoc.addEventListener;
+    const popoutWin = popout.window;
+
+    for (const cb of workspaceHandlers.get('window-open')) cb({}, popoutWin);
+
+    assert.ok(
+      popout.head.querySelector('#obsidian-reader-highlight-styles'),
+      'popout window must receive fallback highlight styles'
+    );
+    assert.equal(popout.documentElement.getAttribute('data-cr-dark'), '1', 'popout window must sync data-cr-dark');
+    assert.ok(
+      plugin._domEvents.some((ev) => ev.target === popoutDoc && ev.event === 'mouseup'),
+      'popout window document must register mouseup via registerDomEvent'
+    );
+    assert.ok(
+      plugin._domEvents.some((ev) => ev.target === popoutDoc && ev.event === 'contextmenu'),
+      'popout window document must register contextmenu via registerDomEvent'
+    );
+
+    plugin.onunload();
+    assert.equal(popout.head.children.length, 0, 'onunload must remove injected styles from popout windows too');
+  } finally {
+    env.restore();
+  }
+});
+
+test('P2-5: createSerialSaver({ coalesce: true }) coalesces intermediate snapshots and flushes on onunload', async () => {
+  const { createSerialSaver } = loadTsModule('../src/settings-helpers.ts');
+  const writes = [];
+  let releaseFirst;
+  const saver = createSerialSaver(
+    async (payload) => {
+      if (payload === 1) {
+        await new Promise((r) => {
+          releaseFirst = r;
+        });
+      }
+      writes.push(payload);
+    },
+    { coalesce: true }
+  );
+
+  assert.equal(typeof saver.flush, 'function', 'createSerialSaver must expose flush()');
+
+  const p1 = saver.enqueue(1);
+  const p2 = saver.enqueue(2);
+  const p3 = saver.enqueue(3);
+  const p4 = saver.enqueue(4);
+
+  releaseFirst();
+  await Promise.all([p1, p2, p3, p4]);
+  await saver.flush();
+
+  assert.deepEqual(writes, [1, 4], 'coalesce mode must skip intermediate snapshots (2, 3) and write latest (4)');
+});
+
+test('P2-8: controller.probeEdgeConnection and main.ts probeEdge forward AbortSignal', async () => {
+  let receivedOpts = null;
+  const { controller, deps } = createControllerHarness();
+  deps.edgeDirectClient.probeConnection = async (opts) => {
+    receivedOpts = opts;
+    return { ok: true, latencyMs: 12 };
+  };
+  const ac = new AbortController();
+  const res = await controller.probeEdgeConnection(ac.signal);
+  assert.equal(res.ok, true);
+  assert.equal(receivedOpts.signal, ac.signal, 'controller.probeEdgeConnection must forward AbortSignal');
+});
+
+test('P2-12: Reading View full-note AI task reads mdView.getViewData() / mdView.data when mdView.editor is null', async () => {
+  let capturedBody = null;
+  const sseMock = createSseFetchMock(['这是摘要结果。']);
+  await withGlobals(
+    {
+      fetch: async (_url, opts) => {
+        capturedBody = JSON.parse(opts.body);
+        return sseMock();
+      }
+    },
+    async () => {
+      const view = new FakeMarkdownView({ mode: 'preview' });
+      view.editor = null;
+      view.getViewData = () => '这是一篇处于纯阅读视图下的完整笔记正文内容，用于测试整篇 AI 摘要。';
+
+      const { controller } = createControllerHarness({
+        activeView: view,
+        settings: { llmApiKey: 'sk-test' }
+      });
+
+      await controller.startLlmTask('summary', false);
+      assert.ok(capturedBody, 'LLM request must be dispatched even when mdView.editor is null');
+      assert.ok(
+        JSON.stringify(capturedBody.messages).includes('纯阅读视图下的完整笔记正文内容'),
+        'full-note AI task must extract content from mdView.getViewData()'
+      );
+    }
+  );
+});
+
+test('P2-20: startLlmTask catches unexpected top-level setup errors with console.error and Notice', async () => {
+  notices.length = 0;
+  const origError = console.error;
+  const errorLogs = [];
+  console.error = (...args) => errorLogs.push(args);
+
+  try {
+    const view = new FakeMarkdownView({ mode: 'source' });
+    view.editor = {
+      getValue() {
+        throw new Error('unexpected editor crash');
+      },
+      getSelection() {
+        return '';
+      }
+    };
+    const { controller } = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: 'sk-test' }
+    });
+
+    await assert.doesNotReject(() => controller.startLlmTask('summary', false));
+    assert.ok(
+      errorLogs.some((args) => String(args[0] || '').includes('[ObsidianReader]')),
+      'startLlmTask top-level catch must log via console.error'
+    );
+    assert.ok(notices.length > 0, 'startLlmTask top-level catch must show Notice');
+  } finally {
+    console.error = origError;
+  }
+});
+
+test('P1-11: controller Edge circuit breaker uses ChromeReaderDefaults.getEdgeBackoffDelay', () => {
+  const { ChromeReaderDefaults } = loadTsModule('../src/shared-bridge.ts');
+  const docText = '测试退避延迟句子。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, calls } = createControllerHarness({
+    activeView: view,
+    settings: { ttsEngine: 'edge-direct' }
+  });
+
+  let calledWith = null;
+  const origFn = ChromeReaderDefaults.getEdgeBackoffDelay;
+  ChromeReaderDefaults.getEdgeBackoffDelay = (count) => {
+    calledWith = count;
+    return 45_000;
+  };
+  try {
+    const before = Date.now();
+    controller.startReadFromSelection(false);
+    calls.edgeSpeak[0].cbs.onError({ message: 'ws failed', offline: true });
+    assert.equal(calledWith, 1, 'controller must pass 1-based fail count to ChromeReaderDefaults.getEdgeBackoffDelay');
+    assert.ok(controller.edgeFallbackUntil >= before + 44_000, 'edgeFallbackUntil must use returned backoff delay');
+  } finally {
+    ChromeReaderDefaults.getEdgeBackoffDelay = origFn;
+  }
+});
+
+test('R2 P1-1: first Edge offline failure applies 30s real backoff delay (no off-by-one 0ms)', () => {
+  const docText = '首句熔断测试。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, calls } = createControllerHarness({
+    activeView: view,
+    settings: { ttsEngine: 'edge-direct' }
+  });
+
+  const before = Date.now();
+  controller.startReadFromSelection(false);
+  calls.edgeSpeak[0].cbs.onError({ message: 'network down', offline: true });
+
+  assert.equal(controller.edgeFailCount, 1);
+  assert.ok(
+    controller.edgeFallbackUntil >= before + 29_000,
+    `expected >= 30s backoff on first failure, got ${controller.edgeFallbackUntil - before}ms`
+  );
+  controller.dispose();
+});
+
+test('R2 P1-2: zh->en translate system TTS passes lang=en-US and selects English system voice', () => {
+  const { controller, calls } = createControllerHarness({
+    settings: { ttsEngine: 'system', voiceName: 'Tingting' },
+    systemVoices: [
+      { voiceName: 'Tingting', label: 'Tingting (zh-CN)', lang: 'zh-CN' },
+      { voiceName: 'Samantha', label: 'Samantha (en-US)', lang: 'en-US' }
+    ]
+  });
+
+  controller.isActive = true;
+  controller.activeMode = 'summary';
+  controller.activeTtsLang = 'en';
+  controller.sentences = [{ text: 'Hello world from translation.', mode: 'summary' }];
+  controller.currentIndex = 0;
+  controller.isPlaying = true;
+
+  controller.playCurrentSentence(controller.sessionSeq);
+  assert.equal(calls.systemSpeak.length, 1);
+  assert.equal(calls.systemSpeak[0].opts.lang, 'en-US');
+  assert.equal(calls.systemSpeak[0].opts.voiceName, 'Samantha');
+  controller.dispose();
+});
+
+test('R2 P1-5 & P2-7: handleCm6DocChange remaps prior sentences, skips unaffected < minFrom, and updates charMap in place', () => {
+  const docText = 'First sentence. Second sentence. Third sentence.';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller } = createControllerHarness({ activeView: view });
+
+  controller.startReadFromSelection(false);
+  assert.ok(controller.sentences.length >= 3);
+  controller.currentIndex = 1;
+
+  const s0 = controller.sentences[0].cm6Sentence;
+  const s1 = controller.sentences[1].cm6Sentence;
+  const s2 = controller.sentences[2].cm6Sentence;
+  const s0StartBefore = s0.docStart;
+  const s0EndBefore = s0.docEnd;
+  const s1CharMapRef = s1.charMap;
+  const s2CharMapRef = s2.charMap;
+  const s1StartBefore = s1.docStart;
+  const s2StartBefore = s2.docStart;
+
+  // Edit after s0 (starting at s1.docStart): s0 should be skipped, s1 & s2 shifted +4 in place
+  let mapPosCallsOnS0 = 0;
+  const changesAfterS0 = {
+    iterChangedRanges(fn) {
+      fn(s1StartBefore, s1StartBefore, s1StartBefore, s1StartBefore + 4);
+    },
+    mapPos(pos) {
+      if (pos <= s0EndBefore) mapPosCallsOnS0 += 1;
+      return pos >= s1StartBefore ? pos + 4 : pos;
+    }
+  };
+  controller.handleCm6DocChange(cm, changesAfterS0);
+  assert.equal(mapPosCallsOnS0, 0, 'sentences strictly before minFrom must be skipped');
+  assert.equal(s0.docStart, s0StartBefore);
+  assert.equal(s1.docStart, s1StartBefore + 4);
+  assert.equal(s2.docStart, s2StartBefore + 4);
+  assert.strictEqual(s1.charMap, s1CharMapRef, 'charMap must be mutated in place without reallocation');
+  assert.strictEqual(s2.charMap, s2CharMapRef, 'charMap must be mutated in place without reallocation');
+
+  // Edit at position 0 (before currentIndex=1): s0 (prior sentence) MUST also be remapped
+  const changesAtZero = {
+    iterChangedRanges(fn) {
+      fn(0, 0, 0, 3);
+    },
+    mapPos(pos) {
+      return pos + 3;
+    }
+  };
+  controller.handleCm6DocChange(cm, changesAtZero);
+  assert.equal(s0.docStart, s0StartBefore + 3, 'prior sentence 0..currentIndex-1 must be remapped');
+  controller.dispose();
+});
+
+test('R2 P2-10: startLlmTask uses onThinking, enforces 2048 min tokens for translate, and toasts on truncated', async () => {
+  const { ChromeReaderLlmClient } = loadTsModule('../src/shared-bridge.ts');
+  const origTranslate = ChromeReaderLlmClient.translateStreamWithOpenAI;
+  let capturedOpts = null;
+
+  ChromeReaderLlmClient.translateStreamWithOpenAI = async (opts) => {
+    capturedOpts = opts;
+    if (typeof opts.onThinking === 'function') {
+      opts.onThinking();
+    }
+    opts.onDelta('Translated output sentence.');
+    return { summary: 'Translated output sentence.', model: 'test-model', truncated: true };
+  };
+
+  try {
+    const view = new FakeMarkdownView({
+      mode: 'source',
+      fullText: '这是一段需要翻译的中文测试内容。'
+    });
+    const { controller, calls } = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: 'sk-test', llmMaxTokens: 512 }
+    });
+
+    await controller.startLlmTask('translate', false);
+
+    assert.equal(typeof capturedOpts.onThinking, 'function', 'must pass onThinking callback');
+    assert.equal(capturedOpts.onReasoningDelta, undefined, 'must not pass deprecated onReasoningDelta');
+    assert.ok(
+      calls.summaryLoading.some((m) => String(m).includes('思考')),
+      'onThinking must trigger summary loading status'
+    );
+    assert.ok(
+      capturedOpts.maxTokens >= 2048,
+      `translate maxTokens must be at least 2048, got ${capturedOpts.maxTokens}`
+    );
+    assert.ok(
+      calls.toasts.some((t) => String(t).includes('截断')),
+      'truncated response must show toast notification'
+    );
+    controller.dispose();
+  } finally {
+    ChromeReaderLlmClient.translateStreamWithOpenAI = origTranslate;
+  }
+});
+
+test('R2 P1-7: ObsidianReaderPlugin cleans up popout window resources on window-close', async () => {
+  const { default: ObsidianReaderPlugin } = loadTsModule('../src/main.ts');
+  const workspaceHandlers = new Map();
+  const app = {
+    workspace: {
+      onLayoutReady(cb) {
+        cb();
+      },
+      on(name, cb) {
+        if (!workspaceHandlers.has(name)) workspaceHandlers.set(name, []);
+        workspaceHandlers.get(name).push(cb);
+        return { name, cb };
+      },
+      iterateAllLeaves() {},
+      getActiveViewOfType() {
+        return null;
+      }
+    }
+  };
+
+  const plugin = new ObsidianReaderPlugin(app);
+  await plugin.onload();
+
+  // Create a mock popout window + document
+  const popout = createStubDocument({ dark: false });
+  const popWin = popout.window;
+  const popListeners = popout.docListeners;
+
+  const openHandlers = workspaceHandlers.get('window-open') || [];
+  assert.ok(openHandlers.length > 0, 'window-open listener must be registered');
+  for (const h of openHandlers) h({}, popWin);
+
+  const mountedStyle = popout.head.children[0];
+  assert.equal(popout.head.children.length, 1, 'fallback highlight style must be mounted in popout doc');
+  assert.ok(popListeners.get('mouseup')?.size >= 1, 'mouseup listener must be bound on popout doc');
+
+  const closeHandlers = workspaceHandlers.get('window-close') || [];
+  assert.ok(closeHandlers.length > 0, 'window-close listener must be registered');
+  for (const h of closeHandlers) h({}, popWin);
+
+  assert.equal(mountedStyle.removed, true, 'popout highlight <style> must be removed on window-close');
+  for (const [evType, set] of popListeners.entries()) {
+    assert.equal(set.size, 0, `popout DOM listener "${evType}" must be unbound on window-close`);
+  }
+  assert.equal(popout.documentElement.getAttribute('data-cr-theme'), null, 'popout data-cr-theme must be cleaned on window-close');
+
+  plugin.onunload();
+});
+
+test('R2 P1-11: Reading View selection floating button, startReadFromPreviewTarget, and empty/error states', () => {
+  notices.length = 0;
+  const prevWin = globalThis.window;
+  const targetPara = {
+    nodeType: 1,
+    tagName: 'P',
+    textContent: 'First preview sentence. Second preview sentence.',
+    className: '',
+    matches: () => false,
+    closest: () => null,
+    contains: () => true,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 10, top: 20, right: 120, bottom: 40, width: 110, height: 20 })
+  };
+  const previewContainer = {
+    nodeType: 1,
+    tagName: 'DIV',
+    isConnected: true,
+    className: 'markdown-preview-sizer',
+    children: [targetPara],
+    contains: (node) => node === targetPara || node === previewContainer,
+    querySelector: (sel) => (sel === '.markdown-preview-sizer' ? previewContainer : null),
+    querySelectorAll: () => [targetPara],
+    ownerDocument: null
+  };
+
+  let mockRange = {
+    commonAncestorContainer: targetPara,
+    cloneRange() {
+      return this;
+    },
+    getBoundingClientRect: () => ({ left: 10, top: 20, right: 120, bottom: 40, width: 110, height: 20 })
+  };
+  let mockSelText = 'Hello world';
+  const mockWin = {
+    getSelection: () => ({
+      isCollapsed: !mockSelText,
+      rangeCount: mockSelText ? 1 : 0,
+      toString: () => mockSelText,
+      getRangeAt: () => mockRange
+    })
+  };
+  const textNode = {
+    nodeType: 3,
+    nodeValue: targetPara.textContent,
+    textContent: targetPara.textContent,
+    parentElement: targetPara,
+    parentNode: targetPara
+  };
+  const mockRangeFactory = () => ({
+    commonAncestorContainer: previewContainer,
+    startContainer: textNode,
+    endContainer: textNode,
+    startOffset: 0,
+    endOffset: textNode.nodeValue.length,
+    setStartBefore(n) {
+      this.startNode = n;
+    },
+    setEndAfter(n) {
+      this.endNode = n;
+    },
+    selectNodeContents(n) {
+      this.startNode = n;
+      this.endNode = n;
+    },
+    intersectsNode: () => true,
+    cloneRange() {
+      return this;
+    },
+    toString: () => targetPara.textContent
+  });
+  previewContainer.ownerDocument = {
+    defaultView: mockWin,
+    createRange: mockRangeFactory,
+    createTreeWalker: () => {
+      let yielded = false;
+      return {
+        nextNode() {
+          if (yielded) return null;
+          yielded = true;
+          return textNode;
+        }
+      };
+    }
+  };
+  const prevDoc = globalThis.document;
+  const prevNodeFilter = globalThis.NodeFilter;
+  globalThis.document = previewContainer.ownerDocument;
+  globalThis.NodeFilter = { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
+  globalThis.window = mockWin;
+
+  try {
+    const view = new FakeMarkdownView({
+      mode: 'preview',
+      previewMode: { containerEl: previewContainer }
+    });
+    const shownBtns = [];
+    const { controller } = createControllerHarness({
+      activeView: view,
+      settings: { ttsEngine: 'system', showSelectionButton: true }
+    });
+    controller.ui.showSelectionButton = (x, y, opts) => shownBtns.push({ x, y, opts });
+
+    // Valid Reading View selection shows floating button
+    controller.handleDocumentSelectionChange();
+    assert.equal(shownBtns.length, 1);
+    assert.equal(shownBtns[0].opts.showDictionary, true);
+
+    // Zero-size rect hides floating button
+    mockRange = {
+      commonAncestorContainer: targetPara,
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 })
+    };
+    controller.handleDocumentSelectionChange();
+    assert.equal(shownBtns.length, 1);
+
+    // Selection outside previewContainer hides floating button
+    mockRange = {
+      commonAncestorContainer: { nodeType: 1 },
+      getBoundingClientRect: () => ({ left: 1, top: 1, right: 20, bottom: 20, width: 19, height: 19 })
+    };
+    controller.handleDocumentSelectionChange();
+    assert.equal(shownBtns.length, 1);
+
+    // Too-short selection (<2 chars) hides floating button
+    mockSelText = 'a';
+    controller.handleDocumentSelectionChange();
+    assert.equal(shownBtns.length, 1);
+
+    // startReadFromPreviewTarget with valid target
+    controller.startReadFromPreviewTarget(targetPara);
+    assert.equal(controller.isRunning(), true);
+    assert.equal(controller.activeMode, 'preview');
+
+    // centerNow in preview mode
+    controller.centerNow();
+
+    // Missing preview container shows Notice
+    const brokenView = new FakeMarkdownView({ mode: 'preview', previewMode: { containerEl: null } });
+    const { controller: brokenCtrl } = createControllerHarness({ activeView: brokenView });
+    notices.length = 0;
+    brokenCtrl.startReadFromPreviewTarget(targetPara);
+    assert.ok(notices.some((n) => String(n).includes('无法读取')));
+
+    controller.dispose();
+    brokenCtrl.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+    if (prevNodeFilter === undefined) delete globalThis.NodeFilter;
+    else globalThis.NodeFilter = prevNodeFilter;
+    globalThis.window = prevWin;
+  }
+});
+
+test('R2 P1-11: handleVoiceChange, handleSettingPatch while playing, previewCurrentVoice, togglePause/restoreLastSummary/centerNow/stop', async () => {
+  notices.length = 0;
+  const docText = '第一句测试。第二句测试。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const savedPatches = [];
+  const { controller, calls } = createControllerHarness({
+    activeView: view,
+    settings: { ttsEngine: 'edge-direct', edgeVoiceName: 'zh-CN-XiaoxiaoNeural' },
+    onSaveSettings: async (patch) => {
+      savedPatches.push(patch);
+    }
+  });
+
+  // restoreLastSummary with no archive shows Notice
+  controller.restoreLastSummary();
+  assert.ok(notices.some((n) => String(n).includes('暂无可恢复')));
+
+  // togglePause when inactive starts reading
+  controller.togglePause();
+  assert.equal(controller.isRunning(), true);
+  assert.equal(calls.edgeSpeak.length, 1);
+
+  // centerNow in cm6 mode
+  controller.centerNow();
+
+  // handleVoiceChange and handleSettingPatch while playing
+  controller.handleVoiceChange('zh-CN-YunxiNeural');
+  assert.equal(controller.settings.edgeVoiceName, 'zh-CN-YunxiNeural');
+  assert.ok(calls.edgeSpeak.length >= 2, 'changing voice while playing must restart current sentence');
+
+  controller.handleSettingPatch({
+    autoCenter: false,
+    highlightTheme: 'mint',
+    volume: 0.75,
+    rate: 1.25
+  });
+  assert.equal(controller.settings.autoCenter, false);
+  assert.equal(controller.settings.highlightTheme, 'mint');
+  assert.equal(controller.settings.volume, 0.75);
+  assert.equal(controller.settings.rate, 1.25);
+
+  // previewCurrentVoice in edge-direct mode (resolve onEnd)
+  const edgePreviewPromise = controller.previewCurrentVoice();
+  const lastEdgeCall = calls.edgeSpeak[calls.edgeSpeak.length - 1];
+  lastEdgeCall.cbs.onEnd();
+  await edgePreviewPromise;
+
+  // previewCurrentVoice in system mode (resolve onEnd)
+  controller.settings.ttsEngine = 'system';
+  const sysPreviewPromise = controller.previewCurrentVoice();
+  const lastSysCall = calls.systemSpeak[calls.systemSpeak.length - 1];
+  lastSysCall.cbs.onEnd();
+  await sysPreviewPromise;
+
+  // stop() aborts active llmAbortController
+  const fakeAbort = new AbortController();
+  controller.llmAbortController = fakeAbort;
+  controller.stop();
+  assert.equal(fakeAbort.signal.aborted, true);
+  assert.equal(controller.isRunning(), false);
+
+  controller.dispose();
+});
+
+test('R2 P1-11: startDictionaryLookup handles empty word, invalid JSON, and stream error', async () => {
+  const { ChromeReaderLlmClient } = loadTsModule('../src/shared-bridge.ts');
+  const origDict = ChromeReaderLlmClient.lookupDictionaryStreamWithOpenAI;
+
+  try {
+    const view = new FakeMarkdownView({ mode: 'source', selectionText: '' });
+    const dictCards = [];
+    const { controller, calls } = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: 'sk-test' }
+    });
+    controller.ui.updateDictionaryCard = (payload) => dictCards.push(payload);
+
+    // Empty word shows toast
+    await controller.startDictionaryLookup();
+    assert.ok(calls.toasts.some((t) => String(t).includes('英文单词')));
+
+    // Invalid JSON (null dictionary) updates card with error
+    ChromeReaderLlmClient.lookupDictionaryStreamWithOpenAI = async () => ({
+      dictionary: null,
+      raw: 'not json',
+      model: 'test'
+    });
+    await controller.startDictionaryLookup('ephemeral');
+    assert.ok(dictCards.some((c) => c.error && c.error.includes('JSON')));
+
+    // Stream throws error updates card with error message
+    ChromeReaderLlmClient.lookupDictionaryStreamWithOpenAI = async () => {
+      throw new Error('rate limit 429');
+    };
+    await controller.startDictionaryLookup('ephemeral');
+    assert.ok(dictCards.some((c) => c.error && c.error.includes('429')));
+
+    controller.dispose();
+  } finally {
+    ChromeReaderLlmClient.lookupDictionaryStreamWithOpenAI = origDict;
+  }
+});
+
+test('R2 P1-11: startReadFromSelection in preview mode (pending range, empty, full fallback) and selection/preview guards', async () => {
+  notices.length = 0;
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevNodeFilter = globalThis.NodeFilter;
+  globalThis.NodeFilter = { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
+
+  let paraText = 'Preview full text sentence.';
+  const targetPara = {
+    nodeType: 1,
+    tagName: 'P',
+    get textContent() {
+      return paraText;
+    },
+    className: '',
+    matches: () => false,
+    closest: () => null,
+    contains: () => true,
+    querySelectorAll: () => []
+  };
+  const textNode = {
+    nodeType: 3,
+    get nodeValue() {
+      return paraText;
+    },
+    get textContent() {
+      return paraText;
+    },
+    parentElement: targetPara,
+    parentNode: targetPara
+  };
+  const previewContainer = {
+    nodeType: 1,
+    tagName: 'DIV',
+    isConnected: true,
+    className: 'markdown-preview-sizer',
+    children: [targetPara],
+    contains: (n) => n === targetPara || n === previewContainer || n === textNode,
+    querySelector: (sel) => (sel === '.markdown-preview-sizer' ? previewContainer : null),
+    querySelectorAll: () => [targetPara],
+    ownerDocument: null
+  };
+  const makeRange = () => ({
+    commonAncestorContainer: previewContainer,
+    startContainer: textNode,
+    endContainer: textNode,
+    startOffset: 0,
+    endOffset: paraText.length,
+    setStartBefore() {},
+    setEndAfter() {},
+    selectNodeContents() {},
+    intersectsNode: () => true,
+    cloneRange() {
+      return this;
+    },
+    toString: () => paraText
+  });
+  const mockWin = {
+    getSelection: () => ({
+      isCollapsed: true,
+      rangeCount: 0,
+      toString: () => '',
+      removeAllRanges() {
+        throw new Error('detached');
+      }
+    })
+  };
+  previewContainer.ownerDocument = {
+    defaultView: mockWin,
+    createRange: makeRange,
+    createTreeWalker: () => {
+      let yielded = false;
+      return {
+        nextNode() {
+          if (yielded || !paraText) return null;
+          yielded = true;
+          return textNode;
+        }
+      };
+    }
+  };
+  globalThis.document = previewContainer.ownerDocument;
+  globalThis.window = mockWin;
+
+  try {
+    // 1. Preview mode startReadFromSelection: savedPendingDomRange
+    const view = new FakeMarkdownView({
+      mode: 'preview',
+      previewMode: { containerEl: previewContainer }
+    });
+    const { controller, calls } = createControllerHarness({
+      activeView: view,
+      settings: { ttsEngine: 'system', showSelectionButton: false }
+    });
+
+    // showSelectionButton=false returns early
+    controller.handleDocumentSelectionChange();
+
+    // Capture pending preview range and startReadFromSelection(false) -> uses savedPendingDomRange
+    controller.capturePreviewSelectionSnapshot(makeRange(), paraText, view.file.path);
+    controller.startReadFromSelection(false);
+    assert.equal(controller.isRunning(), true);
+    controller.stop();
+
+    // Empty selection + fromCursorIfEmpty=false -> Notice
+    notices.length = 0;
+    controller.startReadFromSelection(false);
+    assert.ok(notices.some((n) => String(n).includes('请先选中')));
+
+    // Empty selection + fromCursorIfEmpty=true -> full preview fallback
+    controller.startReadFromSelection(true);
+    assert.equal(controller.isRunning(), true);
+    controller.stop();
+
+    // Empty preview text -> Notice
+    paraText = '';
+    notices.length = 0;
+    controller.startReadFromSelection(true);
+    assert.ok(notices.some((n) => String(n).includes('没有可朗读')));
+
+    // previewCurrentVoice system onError shows Notice
+    notices.length = 0;
+    const previewP = controller.previewCurrentVoice();
+    calls.systemSpeak[calls.systemSpeak.length - 1].cbs.onError({ message: 'synth error' });
+    await previewP;
+    assert.ok(notices.some((n) => String(n).includes('音色试听失败')));
+
+    // Missing previewContainer in startReadFromSelection
+    const brokenView = new FakeMarkdownView({ mode: 'preview', previewMode: { containerEl: null } });
+    const { controller: brokenCtrl } = createControllerHarness({
+      activeView: brokenView,
+      settings: { showSelectionButton: true }
+    });
+    notices.length = 0;
+    brokenCtrl.startReadFromSelection(true);
+    assert.ok(notices.some((n) => String(n).includes('无法读取')));
+
+    // handleDocumentSelectionChange guards: no active view, source mode without cmView, short selection (<2)
+    const { controller: noViewCtrl } = createControllerHarness({ activeView: null });
+    noViewCtrl.handleDocumentSelectionChange();
+
+    const noCmView = new FakeMarkdownView({ mode: 'source', cm: null });
+    const { controller: noCmCtrl } = createControllerHarness({ activeView: noCmView });
+    noCmCtrl.handleDocumentSelectionChange();
+
+    const shortCm = createMockCm6View('a', 0, 1);
+    const shortView = new FakeMarkdownView({ mode: 'source', cm: shortCm });
+    const { controller: shortCtrl } = createControllerHarness({ activeView: shortView });
+    shortCtrl.handleDocumentSelectionChange();
+
+    controller.dispose();
+    brokenCtrl.dispose();
+    noViewCtrl.dispose();
+    noCmCtrl.dispose();
+    shortCtrl.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+    if (prevNodeFilter === undefined) delete globalThis.NodeFilter;
+    else globalThis.NodeFilter = prevNodeFilter;
+    globalThis.window = prevWin;
   }
 });

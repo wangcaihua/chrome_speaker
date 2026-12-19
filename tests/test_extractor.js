@@ -1,229 +1,12 @@
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { NODE_FILTER, createTreeWalker, createDomEnvironment } = require('./helpers/dom-mock.js');
 
-// Lightweight DOM mock for extractor tests
-const NODE_FILTER = {
-  SHOW_ELEMENT: 1,
-  SHOW_TEXT: 4,
-  FILTER_ACCEPT: 1,
-  FILTER_REJECT: 2,
-  FILTER_SKIP: 3
-};
-
-function matchesSingleSelector(el, sel) {
-  const s = sel.trim();
-  if (!s || !el || el.nodeType !== 1) return false;
-  if (s.startsWith('#')) return el.id === s.slice(1);
-  if (s.startsWith('.')) return (el.className || '').split(/\s+/).includes(s.slice(1));
-  const attrEq = s.match(/^\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/);
-  if (attrEq) return el.getAttribute(attrEq[1]) === attrEq[2];
-  const attrContains = s.match(/^\[([a-zA-Z0-9_-]+)\*="([^"]+)"\]$/);
-  if (attrContains) {
-    const val = el.getAttribute(attrContains[1]) || '';
-    return val.includes(attrContains[2]);
-  }
-  const tagDot = s.match(/^([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)$/);
-  if (tagDot) {
-    return (
-      (el.tagName || '').toUpperCase() === tagDot[1].toUpperCase() &&
-      (el.className || '').split(/\s+/).includes(tagDot[2])
-    );
-  }
-  return (el.tagName || '').toUpperCase() === s.toUpperCase();
-}
-
-class MockNode {
-  constructor(nodeType) {
-    this.nodeType = nodeType;
-    this.parentNode = null;
-    this.childNodes = [];
-    this._disconnected = false;
-  }
-  get parentElement() {
-    return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
-  }
-  get isConnected() {
-    if (this._disconnected) return false;
-    let cur = this;
-    while (cur) {
-      if (cur === globalThis.document.documentElement || cur === globalThis.document.body) {
-        return true;
-      }
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-}
-
-class MockElement extends MockNode {
-  constructor(tagName, opts = {}) {
-    super(1);
-    this.tagName = tagName.toUpperCase();
-    this.id = opts.id || '';
-    this.className = opts.className || '';
-    this.hidden = Boolean(opts.hidden);
-    this._attrs = Object.assign({}, opts.attrs || {});
-    if (this.className) this._attrs.class = this.className;
-    if (this.id) this._attrs.id = this.id;
-    this._rect = opts.rect || { top: 0, left: 0, width: 100, height: 20 };
-    this._closestCalls = 0;
-  }
-  get textContent() {
-    return this.childNodes
-      .map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent))
-      .join('');
-  }
-  appendChild(child) {
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  getAttribute(name) {
-    return name in this._attrs ? this._attrs[name] : null;
-  }
-  matches(selectorList) {
-    return selectorList.split(',').some((s) => matchesSingleSelector(this, s));
-  }
-  closest(selectorList) {
-    this._closestCalls += 1;
-    let cur = this;
-    while (cur && cur.nodeType === 1) {
-      if (cur.matches(selectorList)) return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-  getBoundingClientRect() {
-    return this._rect;
-  }
-}
-
-class MockTextNode extends MockNode {
-  constructor(value) {
-    super(3);
-    this.nodeValue = value;
-  }
-}
-
-function getAllNodesInOrder(root) {
-  const out = [];
-  function walk(n) {
-    out.push(n);
-    for (const c of n.childNodes) walk(c);
-  }
-  walk(root);
-  return out;
-}
-
-function getAncestors(node) {
-  const list = [];
-  let cur = node;
-  while (cur) {
-    list.push(cur);
-    cur = cur.parentNode;
-  }
-  return list;
-}
-
-class MockRange {
-  constructor() {
-    this.startContainer = null;
-    this.startOffset = 0;
-    this.endContainer = null;
-    this.endOffset = 0;
-  }
-  get collapsed() {
-    return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
-  }
-  get commonAncestorContainer() {
-    if (this.startContainer === this.endContainer) return this.startContainer;
-    const startAnc = new Set(getAncestors(this.startContainer));
-    let cur = this.endContainer;
-    while (cur) {
-      if (startAnc.has(cur)) return cur;
-      cur = cur.parentNode;
-    }
-    return globalThis.document.body;
-  }
-  setStart(node, offset) {
-    this.startContainer = node;
-    this.startOffset = offset;
-  }
-  setEnd(node, offset) {
-    this.endContainer = node;
-    this.endOffset = offset;
-  }
-  intersectsNode(node) {
-    const root = globalThis.document.documentElement;
-    const order = getAllNodesInOrder(root);
-    const nodeIdx = order.indexOf(node);
-    let startIdx = order.indexOf(this.startContainer);
-    if (this.startContainer && this.startContainer.nodeType === 1 && this.startOffset > 0) {
-      const sub = getAllNodesInOrder(this.startContainer);
-      if (this.startOffset >= this.startContainer.childNodes.length) {
-        startIdx = order.indexOf(sub[sub.length - 1]) + 1;
-      } else {
-        startIdx = order.indexOf(this.startContainer.childNodes[this.startOffset]);
-      }
-    }
-    let endIdx = order.indexOf(this.endContainer);
-    if (this.endContainer && this.endContainer.nodeType === 1 && this.endOffset > 0) {
-      const lastChild = this.endContainer.childNodes[Math.min(this.endOffset - 1, this.endContainer.childNodes.length - 1)];
-      if (lastChild) {
-        const sub = getAllNodesInOrder(lastChild);
-        endIdx = order.indexOf(sub[sub.length - 1]);
-      }
-    }
-    if (nodeIdx === -1 || startIdx === -1 || endIdx === -1) return false;
-    return nodeIdx >= startIdx && nodeIdx <= endIdx;
-  }
-  getBoundingClientRect() {
-    const el =
-      this.startContainer && this.startContainer.nodeType === 3
-        ? this.startContainer.parentElement
-        : this.startContainer;
-    return el && el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0, left: 0, width: 10, height: 10 };
-  }
-}
-
-function createTreeWalker(root, whatToShow, filter) {
-  const results = [];
-  const acceptFn =
-    typeof filter === 'function'
-      ? filter
-      : filter && typeof filter.acceptNode === 'function'
-        ? filter.acceptNode.bind(filter)
-        : null;
-
-  function visit(node) {
-    for (const child of node.childNodes) {
-      const bit = child.nodeType === 1 ? NODE_FILTER.SHOW_ELEMENT : child.nodeType === 3 ? NODE_FILTER.SHOW_TEXT : 0;
-      const matchesMask = (whatToShow & bit) !== 0;
-      let decision = NODE_FILTER.FILTER_ACCEPT;
-      if (matchesMask) {
-        if (acceptFn) {
-          decision = acceptFn(child);
-        }
-        if (decision === NODE_FILTER.FILTER_ACCEPT) {
-          results.push(child);
-        } else if (decision === NODE_FILTER.FILTER_REJECT) {
-          continue; // skip entire subtree!
-        }
-      }
-      if (child.childNodes && child.childNodes.length > 0) {
-        visit(child);
-      }
-    }
-  }
-  visit(root);
-  let idx = -1;
-  return {
-    nextNode() {
-      idx += 1;
-      return idx < results.length ? results[idx] : null;
-    }
-  };
-}
+const { MockElement, MockTextNode, MockRange, h } = createDomEnvironment({
+  useGlobalDoc: true,
+  copyRect: false,
+  defaultRect: { top: 0, left: 0, width: 100, height: 20 }
+});
 
 function setupMockDom() {
   const html = new MockElement('HTML');
@@ -237,18 +20,6 @@ function setupMockDom() {
     createRange: () => new MockRange()
   };
   return { html, body };
-}
-
-function h(tag, opts, ...children) {
-  const el = new MockElement(tag, opts);
-  for (const ch of children) {
-    if (typeof ch === 'string') {
-      el.appendChild(new MockTextNode(ch));
-    } else if (ch) {
-      el.appendChild(ch);
-    }
-  }
-  return el;
 }
 
 describe('extractor module (P1-14, P1-13, P1-7, P1-8, P1-9, P2-1)', () => {
@@ -807,5 +578,30 @@ describe('extractor module (P1-14, P1-13, P1-7, P1-8, P1-9, P2-1)', () => {
     assert.ok(res, 'Expected extractAfterPosition to find sibling block under .page-block-children');
     assert.equal(res.sentences.length, 1);
     assert.equal(res.sentences[0].text, '第二块后续正文。');
+  });
+
+  it('P1-5: relocateSentenceSegments supports optional root container to scope live DOM scan', () => {
+    const outsideP = h('p', {}, '完全相同的重复目标句子。');
+    const outsideText = outsideP.childNodes[0];
+    const outsideContainer = h('div', { className: 'sidebar-note' }, outsideP);
+
+    const previewP = h('p', {}, '完全相同的重复目标句子。');
+    const previewText = previewP.childNodes[0];
+    const previewContainer = h('div', { className: 'markdown-preview-view' }, previewP);
+
+    document.body.appendChild(outsideContainer);
+    document.body.appendChild(previewContainer);
+
+    const sentence = { text: '完全相同的重复目标句子。', globalStart: 0, globalEnd: 12 };
+
+    // Without root: scans document.body, matches first occurrence (outsideText)
+    const bodySegs = extractor.relocateSentenceSegments(sentence);
+    assert.equal(bodySegs.length, 1);
+    assert.equal(bodySegs[0].node, outsideText);
+
+    // With root = previewContainer: scans only inside previewContainer, matches previewText
+    const scopedSegs = extractor.relocateSentenceSegments(sentence, { root: previewContainer });
+    assert.equal(scopedSegs.length, 1);
+    assert.equal(scopedSegs[0].node, previewText);
   });
 });

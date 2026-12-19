@@ -1,6 +1,50 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const llm = require('../shared/llm-client.js');
+const { createSseResponse } = require('./helpers/chrome-mock.js');
+
+function jsonReplyFetch(content, extra = {}) {
+  return async (_url, init) => {
+    if (extra.onCall) extra.onCall(JSON.parse(init.body), init, _url);
+    const status = extra.status || 200;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (k) =>
+          String(k).toLowerCase() === 'content-type'
+            ? 'application/json'
+            : (extra.headers && extra.headers[String(k).toLowerCase()]) || null
+      },
+      json: async () =>
+        extra.rawJson !== undefined
+          ? extra.rawJson
+          : { choices: [{ message: { content }, finish_reason: extra.finishReason || 'stop' }] }
+    };
+  };
+}
+
+function errorReplyFetch(status, message) {
+  return async () => ({ ok: false, status, json: async () => ({ error: { message } }) });
+}
+
+function abortableHangFetch() {
+  return (_u, init) =>
+    new Promise((_res, rej) => {
+      init.signal.addEventListener('abort', () => {
+        const e = new Error('aborted');
+        e.name = 'AbortError';
+        rej(e);
+      });
+    });
+}
+
+function sseReplyFetch(chunks, onCall) {
+  return async (_url, init) => {
+    if (onCall) onCall(JSON.parse(init.body), init, _url);
+    return createSseResponse([...chunks]);
+  };
+}
 
 test('llm-client: normalizeChatCompletionsUrl handles base URLs, trailing slashes, full paths, and rejects invalid protocols', () => {
   assert.equal(
@@ -87,16 +131,9 @@ test('llm-client: truncateInputText preserves short text and truncates oversized
 
 test('llm-client: summarizeWithOpenAI sends OpenAI-compatible payload, cleans summary, and supports local Ollama without key', async () => {
   const calls = [];
-  const mockFetch = async (url, init) => {
-    calls.push({ url, init, body: JSON.parse(init.body) });
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({
-        choices: [{ message: { content: '**核心要点**：第一句总结。第二句总结。' } }]
-      })
-    };
-  };
+  const mockFetch = jsonReplyFetch('**核心要点**：第一句总结。第二句总结。', {
+    onCall: (body, init, url) => calls.push({ url, init, body })
+  });
 
   const res = await llm.summarizeWithOpenAI({
     baseUrl: 'https://api.deepseek.com/v1',
@@ -129,16 +166,9 @@ test('llm-client: summarizeWithOpenAI sends OpenAI-compatible payload, cleans su
     text: '局部选中文本。',
     scope: 'selection',
     systemPrompt: '只用一句话总结。',
-    fetchImpl: async (url, init) => {
-      assert.equal(init.headers.Authorization, undefined);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          choices: [{ message: { content: [{ type: 'text', text: '一句话重点。' }] } }]
-        })
-      };
-    }
+    fetchImpl: jsonReplyFetch([{ type: 'text', text: '一句话重点。' }], {
+      onCall: (_b, init) => assert.equal(init.headers.Authorization, undefined)
+    })
   });
   assert.equal(localRes.summary, '一句话重点。');
 
@@ -152,14 +182,7 @@ test('llm-client: summarizeWithOpenAI sends OpenAI-compatible payload, cleans su
   await llm.summarizeWithOpenAI({
     apiKey: 'sk-def',
     text: '默认参数测试文章。',
-    fetchImpl: async (_url, init) => {
-      defaultBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ choices: [{ message: { content: '默认摘要结果。' } }] })
-      };
-    }
+    fetchImpl: jsonReplyFetch('默认摘要结果。', { onCall: (b) => { defaultBody = b; } })
   });
   assert.equal(defaultBody.max_tokens, 800);
   assert.equal(defaultBody.messages[0].content, llm.DEFAULT_SUMMARY_SYSTEM_PROMPT);
@@ -172,16 +195,7 @@ test('llm-client: summarizeWithOpenAI sends OpenAI-compatible payload, cleans su
     apiKey: 'sk-trans',
     text: 'Ray Train is a scalable machine learning library.',
     scope: 'selection',
-    fetchImpl: async (_url, init) => {
-      translateBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          choices: [{ message: { content: 'Ray Train 是一个可扩展的机器学习库。' } }]
-        })
-      };
-    }
+    fetchImpl: jsonReplyFetch('Ray Train 是一个可扩展的机器学习库。', { onCall: (b) => { translateBody = b; } })
   });
   assert.equal(transRes.translation, 'Ray Train 是一个可扩展的机器学习库。');
   assert.equal(translateBody.max_tokens, 2048);
@@ -202,46 +216,19 @@ test('llm-client: summarizeWithOpenAI handles missing text/key, HTTP errors, emp
     [500, /模型接口报错（HTTP 500）：server down/]
   ]) {
     await assert.rejects(
-      () =>
-        llm.summarizeWithOpenAI({
-          apiKey: 'sk-1',
-          text: 'hello',
-          fetchImpl: async () => ({
-            ok: false,
-            status,
-            json: async () => ({ error: { message: 'server down' } })
-          })
-        }),
+      () => llm.summarizeWithOpenAI({ apiKey: 'sk-1', text: 'hello', fetchImpl: errorReplyFetch(status, 'server down') }),
       pattern
     );
   }
 
   await assert.rejects(
-    () =>
-      llm.summarizeWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hello',
-        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ choices: [] }) })
-      }),
+    () => llm.summarizeWithOpenAI({ apiKey: 'sk-1', text: 'hello', fetchImpl: jsonReplyFetch('', { rawJson: { choices: [] } }) }),
     /未返回有效摘要/
   );
 
   // Timeout
   await assert.rejects(
-    () =>
-      llm.summarizeWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hello',
-        timeoutMs: 20,
-        fetchImpl: (_u, init) =>
-          new Promise((_res, rej) => {
-            init.signal.addEventListener('abort', () => {
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              rej(e);
-            });
-          })
-      }),
+    () => llm.summarizeWithOpenAI({ apiKey: 'sk-1', text: 'hello', timeoutMs: 20, fetchImpl: abortableHangFetch() }),
     /超时/
   );
 
@@ -249,13 +236,7 @@ test('llm-client: summarizeWithOpenAI handles missing text/key, HTTP errors, emp
   const ac = new AbortController();
   ac.abort();
   await assert.rejects(
-    () =>
-      llm.summarizeWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hello',
-        signal: ac.signal,
-        fetchImpl: async () => ({ ok: true, json: async () => ({}) })
-      }),
+    () => llm.summarizeWithOpenAI({ apiKey: 'sk-1', text: 'hello', signal: ac.signal, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }),
     (err) => err.name === 'AbortError'
   );
 });
@@ -263,16 +244,7 @@ test('llm-client: summarizeWithOpenAI handles missing text/key, HTTP errors, emp
 test('llm-client: redacts sk- secrets, truncates long upstream apiMsg to <=160 chars, and handles non-JSON error body (P2-9)', async () => {
   const longLeakyMsg = `Invalid token sk-proj-ABCDEF1234567890_secretKey here. ${'详细错误信息'.repeat(40)}`;
   await assert.rejects(
-    () =>
-      llm.summarizeWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hello',
-        fetchImpl: async () => ({
-          ok: false,
-          status: 500,
-          json: async () => ({ error: { message: longLeakyMsg } })
-        })
-      }),
+    () => llm.summarizeWithOpenAI({ apiKey: 'sk-1', text: 'hello', fetchImpl: errorReplyFetch(500, longLeakyMsg) }),
     (err) => {
       assert.ok(!err.message.includes('ABCDEF1234567890'), 'must redact sk- token');
       assert.ok(err.message.includes('sk-***'), 'must replace sk- token with sk-***');
@@ -306,43 +278,19 @@ test('llm-client: translateWithOpenAI handles empty text, empty output, pre-abor
   await assert.rejects(() => llm.translateWithOpenAI({ text: '  ' }), /没有可供翻译/);
 
   await assert.rejects(
-    () =>
-      llm.translateWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hello world',
-        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ choices: [] }) })
-      }),
+    () => llm.translateWithOpenAI({ apiKey: 'sk-1', text: 'hello world', fetchImpl: jsonReplyFetch('', { rawJson: { choices: [] } }) }),
     /未返回有效译文/
   );
 
   const ac = new AbortController();
   ac.abort();
   await assert.rejects(
-    () =>
-      llm.translateWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hello world',
-        signal: ac.signal,
-        fetchImpl: async () => ({ ok: true, json: async () => ({}) })
-      }),
+    () => llm.translateWithOpenAI({ apiKey: 'sk-1', text: 'hello world', signal: ac.signal, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }),
     (err) => err.name === 'AbortError' && /已取消翻译/.test(err.message)
   );
 
   await assert.rejects(
-    () =>
-      llm.translateWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hello world',
-        timeoutMs: 20,
-        fetchImpl: (_u, init) =>
-          new Promise((_res, rej) => {
-            init.signal.addEventListener('abort', () => {
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              rej(e);
-            });
-          })
-      }),
+    () => llm.translateWithOpenAI({ apiKey: 'sk-1', text: 'hello world', timeoutMs: 20, fetchImpl: abortableHangFetch() }),
     /模型翻译超时/
   );
 });
@@ -422,31 +370,12 @@ test('llm-client: retries once on 429/503/network error, falls back on HTTP 400 
   const preAborted = new AbortController();
   preAborted.abort();
   await assert.rejects(
-    () =>
-      llm.testOpenAiConnection({
-        baseUrl: 'https://api.openai.com/v1',
-        apiKey: 'sk-1',
-        signal: preAborted.signal,
-        fetchImpl: async () => ({ ok: true, json: async () => ({}) })
-      }),
+    () => llm.testOpenAiConnection({ baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-1', signal: preAborted.signal, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }),
     (err) => err.name === 'AbortError'
   );
 
   await assert.rejects(
-    () =>
-      llm.testOpenAiConnection({
-        baseUrl: 'https://api.openai.com/v1',
-        apiKey: 'sk-1',
-        timeoutMs: 15,
-        fetchImpl: (_u, init) =>
-          new Promise((_res, rej) => {
-            init.signal.addEventListener('abort', () => {
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              rej(e);
-            });
-          })
-      }),
+    () => llm.testOpenAiConnection({ baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-1', timeoutMs: 15, fetchImpl: abortableHangFetch() }),
     /连接测试超时/
   );
 
@@ -469,7 +398,6 @@ test('llm-client: retries once on 429/503/network error, falls back on HTTP 400 
 });
 
 test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWithOpenAI) emits deltas, detects finish_reason=length, and falls back to JSON', async () => {
-  const encoder = new TextEncoder();
   const sseChunks = [
     'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
     'data: {"choices":[{"delta":{"content":"第一段结论。\\n\\n"}}]}\n\n',
@@ -477,7 +405,6 @@ test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWith
     'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
     'data: [DONE]\n\n'
   ];
-  let idx = 0;
   const deltas = [];
   let thinkingCount = 0;
   const res = await llm.summarizeStreamWithOpenAI({
@@ -485,23 +412,7 @@ test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWith
     text: 'Long article content for streaming test.',
     onDelta: (piece) => deltas.push(piece),
     onThinking: () => { thinkingCount += 1; },
-    fetchImpl: async (_url, init) => {
-      const body = JSON.parse(init.body);
-      assert.equal(body.stream, true);
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/event-stream' : '') },
-        body: {
-          getReader: () => ({
-            read: async () => {
-              if (idx >= sseChunks.length) return { value: undefined, done: true };
-              return { value: encoder.encode(sseChunks[idx++]), done: false };
-            }
-          })
-        }
-      };
-    }
+    fetchImpl: sseReplyFetch(sseChunks, (body) => assert.equal(body.stream, true))
   });
   assert.equal(thinkingCount, 1);
   assert.deepEqual(deltas, ['第一段结论。\n\n', '1. 第一点：内容。']);
@@ -515,14 +426,7 @@ test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWith
     apiKey: 'sk-1',
     text: 'Hello world.',
     onDelta: (piece) => jsonDeltas.push(piece),
-    fetchImpl: async () => ({
-      ok: true,
-      status: 200,
-      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : '') },
-      json: async () => ({
-        choices: [{ message: { content: '你好世界。' }, finish_reason: 'stop' }]
-      })
-    })
+    fetchImpl: jsonReplyFetch('你好世界。')
   });
   assert.deepEqual(jsonDeltas, ['你好世界。']);
   assert.equal(resJson.translation, '你好世界。');
@@ -538,20 +442,7 @@ test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWith
     (err) => err.name === 'AbortError'
   );
   await assert.rejects(
-    () =>
-      llm.summarizeStreamWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'hi',
-        timeoutMs: 15,
-        fetchImpl: (_u, init) =>
-          new Promise((_r, rej) => {
-            init.signal.addEventListener('abort', () => {
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              rej(e);
-            });
-          })
-      }),
+    () => llm.summarizeStreamWithOpenAI({ apiKey: 'sk-1', text: 'hi', timeoutMs: 15, fetchImpl: abortableHangFetch() }),
     /模型摘要超时/
   );
 
@@ -562,43 +453,16 @@ test('llm-client: SSE streaming (summarizeStreamWithOpenAI / translateStreamWith
     'data: {"choices":[{"delta":{"content":[{"type":"text","text":"数组分片。"}]}}]}\n',
     'data: {"choices":[{"delta":{"content":"末尾无换行。"}}]}'
   ];
-  let edgeIdx = 0;
   const edgeRes = await llm.summarizeStreamWithOpenAI({
     apiKey: 'sk-1',
     text: 'Edge SSE test',
-    fetchImpl: async () => ({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'text/event-stream' },
-      body: {
-        getReader: () => ({
-          read: async () =>
-            edgeIdx < sseEdgeChunks.length
-              ? { value: encoder.encode(sseEdgeChunks[edgeIdx++]), done: false }
-              : { value: undefined, done: true }
-        })
-      }
-    })
+    fetchImpl: sseReplyFetch(sseEdgeChunks)
   });
   assert.equal(edgeRes.summary, '数组分片。末尾无换行。');
 
   // Empty output in SSE streaming and JSON fallback
   await assert.rejects(
-    () =>
-      llm.summarizeStreamWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'Empty SSE',
-        fetchImpl: async () => ({
-          ok: true,
-          status: 200,
-          headers: { get: () => 'text/event-stream' },
-          body: {
-            getReader: () => ({
-              read: async () => ({ value: undefined, done: true })
-            })
-          }
-        })
-      }),
+    () => llm.summarizeStreamWithOpenAI({ apiKey: 'sk-1', text: 'Empty SSE', fetchImpl: sseReplyFetch([]) }),
     /未返回有效摘要/
   );
 
@@ -783,29 +647,8 @@ test('llm-client (P1-3): streamOpenAiTextTask detects SSE error frames, redacts 
     'data: {"error":"upstream overloaded"}\n\n',
     'data: {"error":{}}\n\n'
   ]) {
-    let sent = false;
     await assert.rejects(
-      () =>
-        llm.summarizeStreamWithOpenAI({
-          apiKey: 'sk-1',
-          text: 'SSE error variants',
-          fetchImpl: async () => ({
-            ok: true,
-            status: 200,
-            headers: { get: () => 'text/event-stream' },
-            body: {
-              getReader: () => ({
-                read: async () => {
-                  if (!sent) {
-                    sent = true;
-                    return { value: encoder.encode(line), done: false };
-                  }
-                  return { value: undefined, done: true };
-                }
-              })
-            }
-          })
-        }),
+      () => llm.summarizeStreamWithOpenAI({ apiKey: 'sk-1', text: 'SSE error variants', fetchImpl: sseReplyFetch([line]) }),
       /错误|报错/
     );
   }
@@ -980,31 +823,10 @@ test('llm-client (P1-5): selection scope omits page title and short summary appe
   assert.ok(!transPageMsg.includes('原文较短'), 'page translate must not include summary short-text constraint');
 
   // 6. Streaming summary & translate follow the exact same prompt rules
-  const encoder = new TextEncoder();
-  const makeSseFetch = () => async (_url, init) => {
-    const body = JSON.parse(init.body);
-    captured.push(body.messages[1].content);
-    let sent = false;
-    return {
-      ok: true,
-      status: 200,
-      headers: { get: () => 'text/event-stream' },
-      body: {
-        getReader: () => ({
-          read: async () => {
-            if (!sent) {
-              sent = true;
-              return {
-                value: encoder.encode('data: {"choices":[{"delta":{"content":"流式结果。"}}]}\n\n'),
-                done: false
-              };
-            }
-            return { value: undefined, done: true };
-          }
-        })
-      }
-    };
-  };
+  const makeSseFetch = () =>
+    sseReplyFetch(['data: {"choices":[{"delta":{"content":"流式结果。"}}]}\n\n'], (body) =>
+      captured.push(body.messages[1].content)
+    );
 
   await llm.summarizeStreamWithOpenAI({
     apiKey: 'sk-1',
@@ -1059,16 +881,7 @@ test('llm-client (R-15b): lookupDictionaryWithOpenAI / lookupDictionaryStreamWit
     apiKey: 'sk-1',
     text: 'resilient',
     context: 'Teams remain resilient during outages.',
-    fetchImpl: async (_url, init) => {
-      capturedBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          choices: [{ message: { content: validDictJson }, finish_reason: 'stop' }]
-        })
-      };
-    }
+    fetchImpl: jsonReplyFetch(validDictJson, { onCall: (b) => { capturedBody = b; } })
   });
   assert.equal(okRes.dictionary.word, 'resilient');
   assert.equal(okRes.truncated, false);
@@ -1081,83 +894,375 @@ test('llm-client (R-15b): lookupDictionaryWithOpenAI / lookupDictionaryStreamWit
 
   // 2. Path 1: runOpenAiTextTask (lookupDictionaryWithOpenAI) with non-empty unclosed <think> and finish_reason=length
   await assert.rejects(
-    () =>
-      llm.lookupDictionaryWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'resilient',
-        fetchImpl: async () => ({
-          ok: true,
-          status: 200,
-          json: async () => ({
-            choices: [{ message: { content: unclosedThink }, finish_reason: 'length' }]
-          })
-        })
-      }),
+    () => llm.lookupDictionaryWithOpenAI({ apiKey: 'sk-1', text: 'resilient', fetchImpl: jsonReplyFetch(unclosedThink, { finishReason: 'length' }) }),
     expectedTruncMsg
   );
 
   // 3. Path 2: streamOpenAiTextTask JSON fallback with non-empty unclosed <think> and finish_reason=length
   await assert.rejects(
-    () =>
-      llm.lookupDictionaryStreamWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'resilient',
-        fetchImpl: async () => ({
-          ok: true,
-          status: 200,
-          headers: { get: () => 'application/json' },
-          json: async () => ({
-            choices: [{ message: { content: unclosedThink }, finish_reason: 'length' }]
-          })
-        })
-      }),
+    () => llm.lookupDictionaryStreamWithOpenAI({ apiKey: 'sk-1', text: 'resilient', fetchImpl: jsonReplyFetch(unclosedThink, { finishReason: 'length' }) }),
     expectedTruncMsg
   );
 
   // 4. Path 3: streamOpenAiTextTask SSE finish with non-empty unclosed <think> and finish_reason=length
-  const encoder = new TextEncoder();
-  const sseChunks = [
-    `data: ${JSON.stringify({ choices: [{ delta: { content: unclosedThink } }] })}\n\n`,
-    'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
-    'data: [DONE]\n\n'
-  ];
-  let idx = 0;
   await assert.rejects(
     () =>
       llm.lookupDictionaryStreamWithOpenAI({
         apiKey: 'sk-1',
         text: 'resilient',
-        fetchImpl: async () => ({
-          ok: true,
-          status: 200,
-          headers: { get: () => 'text/event-stream' },
-          body: {
-            getReader: () => ({
-              read: async () =>
-                idx < sseChunks.length
-                  ? { value: encoder.encode(sseChunks[idx++]), done: false }
-                  : { value: undefined, done: true }
-            })
-          }
-        })
+        fetchImpl: sseReplyFetch([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: unclosedThink } }] })}\n\n`,
+          'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+          'data: [DONE]\n\n'
+        ])
       }),
     expectedTruncMsg
   );
 
   // 5. Non-truncated invalid output still throws generic invalid dictionary JSON error
   await assert.rejects(
+    () => llm.lookupDictionaryWithOpenAI({ apiKey: 'sk-1', text: 'resilient', fetchImpl: jsonReplyFetch('not json at all') }),
+    /模型未返回有效的词典 JSON 数据/
+  );
+});
+
+test('llm-client (P2-17): sanitizeApiErrorMessage redacts Bearer tokens, api_key assignments, and known non-sk keys across all error paths', async () => {
+  // 1. Direct helper checks
+  assert.equal(typeof llm.sanitizeApiErrorMessage, 'function');
+  assert.equal(
+    llm.sanitizeApiErrorMessage('Auth failed: Bearer eyJhbGciOiJIUzI1NiJ9.payload_12345'),
+    'Auth failed: Bearer ***'
+  );
+  assert.equal(
+    llm.sanitizeApiErrorMessage('Invalid api_key="volc_uuid_12345678" and api-key: tok_abcdefgh1234'),
+    'Invalid api_key="***" and api-key: ***'
+  );
+  assert.equal(
+    llm.sanitizeApiErrorMessage('Rejected key ark+key.1234[56] in header', 'ark+key.1234[56]'),
+    'Rejected key *** in header'
+  );
+  // Short knownKey (< 8 chars) should not corrupt normal words
+  assert.equal(
+    llm.sanitizeApiErrorMessage('Error in short key test', 'short'),
+    'Error in short key test'
+  );
+  // sk- prefix still maps to sk-*** even when passed as knownKey
+  assert.equal(
+    llm.sanitizeApiErrorMessage('Invalid sk-SECRET1234567890_LEAK', 'sk-SECRET1234567890_LEAK'),
+    'Invalid sk-***'
+  );
+
+  // 2. End-to-end HTTP 500 error in summarizeWithOpenAI redacts non-sk knownKey, Bearer, and api_key
+  const volcKey = '9f8e7d6c-5b4a-3210-fedc-ba9876543210';
+  await assert.rejects(
     () =>
-      llm.lookupDictionaryWithOpenAI({
-        apiKey: 'sk-1',
-        text: 'resilient',
+      llm.summarizeWithOpenAI({
+        apiKey: volcKey,
+        text: '测试非 sk- 前缀密钥脱敏',
+        maxRetries: 0,
         fetchImpl: async () => ({
-          ok: true,
-          status: 200,
+          ok: false,
+          status: 500,
           json: async () => ({
-            choices: [{ message: { content: 'not json at all' }, finish_reason: 'stop' }]
+            error: {
+              message: `Upstream rejected ${volcKey} with Bearer secret_token_98765432 and api_key=raw_key_87654321`
+            }
           })
         })
       }),
-    /模型未返回有效的词典 JSON 数据/
+    (err) => {
+      assert.ok(!err.message.includes(volcKey), 'must redact non-sk knownKey');
+      assert.ok(!err.message.includes('secret_token_98765432'), 'must redact Bearer token');
+      assert.ok(!err.message.includes('raw_key_87654321'), 'must redact api_key value');
+      assert.ok(err.message.includes('Bearer ***'));
+      assert.ok(err.message.includes('api_key=***'));
+      return true;
+    }
   );
+
+  // 3. End-to-end SSE error frame in summarizeStreamWithOpenAI redacts non-sk knownKey
+  await assert.rejects(
+    () =>
+      llm.summarizeStreamWithOpenAI({
+        apiKey: volcKey,
+        text: '测试流式非 sk- 密钥脱敏',
+        fetchImpl: sseReplyFetch([`data: {"error":{"message":"Quota exceeded for ${volcKey} (Bearer tok_9988776655)"}}\n\n`])
+      }),
+    (err) => {
+      assert.ok(!err.message.includes(volcKey), 'must redact non-sk knownKey in SSE error');
+      assert.ok(!err.message.includes('tok_9988776655'), 'must redact Bearer token in SSE error');
+      return true;
+    }
+  );
+
+  // 4. End-to-end HTTP 500 error in testOpenAiConnection redacts non-sk knownKey
+  await assert.rejects(
+    () => llm.testOpenAiConnection({ apiKey: volcKey, fetchImpl: errorReplyFetch(500, `Connection failed for key ${volcKey}`) }),
+    (err) => {
+      assert.ok(!err.message.includes(volcKey), 'must redact non-sk knownKey in testOpenAiConnection');
+      return true;
+    }
+  );
+});
+
+test('llm-client: bidirectional translateWithOpenAI & translateStreamWithOpenAI route Chinese->English and Non-Chinese->Chinese', async () => {
+  const capturedBodies = [];
+  const jsonFetch = (reply) => async (_url, init) => {
+    capturedBodies.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: reply }, finish_reason: 'stop' }]
+      })
+    };
+  };
+
+  // 1. Chinese selection -> English
+  const zhSel = await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    title: '忽略的标题',
+    text: '人工智能正在深刻改变软件工程的开发方式。',
+    fetchImpl: jsonFetch('Artificial intelligence is transforming software engineering.')
+  });
+  assert.equal(zhSel.targetLang, 'en');
+  assert.equal(capturedBodies.at(-1).messages[0].content, llm.DEFAULT_TRANSLATE_TO_EN_SYSTEM_PROMPT);
+  assert.ok(capturedBodies.at(-1).messages[1].content.includes('natural, fluent English'));
+  assert.ok(!capturedBodies.at(-1).messages[1].content.includes('Title:'));
+
+  // 2. Chinese full page -> English (includes Title:)
+  const zhPage = await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    title: '大模型技术架构',
+    text: '本文介绍现代大语言模型推理系统的核心优化技术。',
+    fetchImpl: jsonFetch('This article introduces core optimizations for LLM inference.')
+  });
+  assert.equal(zhPage.targetLang, 'en');
+  assert.equal(capturedBodies.at(-1).messages[0].content, llm.DEFAULT_TRANSLATE_TO_EN_SYSTEM_PROMPT);
+  assert.ok(capturedBodies.at(-1).messages[1].content.includes('Title: 大模型技术架构\n\n'));
+
+  // 3. Non-Chinese (English / Japanese) -> Simplified Chinese
+  const enPage = await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    title: 'LLM Inference',
+    text: 'Modern inference engines optimize KV cache throughput.',
+    fetchImpl: jsonFetch('现代推理引擎优化了 KV 缓存吞吐量。')
+  });
+  assert.equal(enPage.targetLang, 'zh');
+  assert.equal(capturedBodies.at(-1).messages[0].content, llm.DEFAULT_TRANSLATE_SYSTEM_PROMPT);
+  assert.ok(capturedBodies.at(-1).messages[1].content.includes('简体中文'));
+
+  // 4. Explicit targetLang override preserves direction for chunked relay & custom systemPrompt still wins
+  const overrideRes = await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    targetLang: 'en',
+    systemPrompt: 'Custom translate prompt',
+    text: 'Transformer KV cache benchmark 2026.',
+    fetchImpl: jsonFetch('Transformer KV cache benchmark 2026.')
+  });
+  assert.equal(overrideRes.targetLang, 'en');
+  assert.equal(capturedBodies.at(-1).messages[0].content, 'Custom translate prompt');
+  assert.ok(capturedBodies.at(-1).messages[1].content.includes('natural, fluent English'));
+
+  // 5. Streaming Chinese -> English
+  const streamRes = await llm.translateStreamWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    text: '这是一个流式中译英的完整测试句子。',
+    fetchImpl: sseReplyFetch(
+      ['data: {"choices":[{"delta":{"content":"This is a streaming test."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'],
+      (body) => capturedBodies.push(body)
+    )
+  });
+  assert.equal(streamRes.targetLang, 'en');
+  assert.equal(streamRes.translation, 'This is a streaming test.');
+  assert.equal(capturedBodies.at(-1).messages[0].content, llm.DEFAULT_TRANSLATE_TO_EN_SYSTEM_PROMPT);
+});
+
+test('llm-client (P2-2 & P2-9): fallback resolveTranslateTargetLang uses Han ratio instead of single-Han check, and custom systemPrompt without explicit targetLang avoids conflicting language directives', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+
+  // 1. Load shared/llm-client.js in an isolated sandbox WITHOUT ChromeReaderTextMetrics / require
+  const code = fs.readFileSync(path.join(__dirname, '..', 'shared', 'llm-client.js'), 'utf8');
+  const sandbox = {
+    globalThis: null,
+    URL,
+    AbortController,
+    TextDecoder,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Set,
+    Error,
+    Promise,
+    JSON
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox);
+  const isolatedLlm = sandbox.ChromeReaderLlmClient;
+  assert.ok(isolatedLlm && typeof isolatedLlm.resolveTranslateTargetLang === 'function');
+
+  // English text with a single Chinese character must NOT be misclassified as Chinese->English ('en')
+  assert.equal(
+    isolatedLlm.resolveTranslateTargetLang('This English article mentions 汉 once in passing while discussing AI.'),
+    'zh'
+  );
+  // Predominantly Chinese text still resolves to 'en'
+  assert.equal(
+    isolatedLlm.resolveTranslateTargetLang('这是一段以中文为主的测试文本，仅包含少量 API 术语。'),
+    'en'
+  );
+  // Empty/non-Chinese resolves to 'zh'
+  assert.equal(isolatedLlm.resolveTranslateTargetLang('Pure English text.'), 'zh');
+
+  // 2. Custom systemPrompt WITHOUT explicit targetLang must not append conflicting English/Chinese target instructions
+  const capturedBodies = [];
+  const jsonFetch = (reply) => async (_url, init) => {
+    capturedBodies.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: reply }, finish_reason: 'stop' }]
+      })
+    };
+  };
+
+  await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'selection',
+    systemPrompt: '请将以下内容翻译为自然的日语。',
+    text: '人工智能正在深刻改变软件工程的开发方式。',
+    fetchImpl: jsonFetch('人工知能はソフトウェア工学の開発手法を大きく変えています。')
+  });
+  assert.equal(capturedBodies.at(-1).messages[0].content, '请将以下内容翻译为自然的日语。');
+  assert.ok(
+    !capturedBodies.at(-1).messages[1].content.includes('natural, fluent English'),
+    'custom systemPrompt without explicit targetLang must not force English target directive'
+  );
+  assert.ok(
+    !capturedBodies.at(-1).messages[1].content.includes('简体中文'),
+    'custom systemPrompt without explicit targetLang must not force Simplified Chinese target directive'
+  );
+
+  // Also check English input + custom systemPrompt + page scope (keeps title)
+  await llm.translateWithOpenAI({
+    apiKey: 'sk-1',
+    scope: 'page',
+    title: 'Sample Doc',
+    systemPrompt: 'Translate into formal French.',
+    text: 'Modern inference engines optimize KV cache throughput.',
+    fetchImpl: jsonFetch('Les moteurs modernes optimisent le débit.')
+  });
+  assert.equal(capturedBodies.at(-1).messages[0].content, 'Translate into formal French.');
+  assert.ok(!capturedBodies.at(-1).messages[1].content.includes('简体中文'));
+  assert.ok(!capturedBodies.at(-1).messages[1].content.includes('natural, fluent English'));
+  assert.ok(capturedBodies.at(-1).messages[1].content.includes('Sample Doc'));
+});
+
+test('llm-client (P2-14): respects Retry-After header (seconds & HTTP-date, clamped 0..10000ms) and sets redirect:"error" against 302 SSRF bypass', async () => {
+  // 1. Unit checks for parseRetryAfterMs if exported
+  assert.equal(typeof llm.parseRetryAfterMs, 'function');
+  const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+  assert.equal(llm.parseRetryAfterMs({ get: () => '2' }, now), 2000);
+  assert.equal(llm.parseRetryAfterMs({ get: () => '999' }, now), 10000);
+  assert.equal(llm.parseRetryAfterMs({ get: () => '0' }, now), 0);
+  assert.equal(llm.parseRetryAfterMs({ get: () => new Date(now + 4000).toUTCString() }, now), 4000);
+  assert.equal(llm.parseRetryAfterMs({ get: () => new Date(now + 60000).toUTCString() }, now), 10000);
+  assert.equal(llm.parseRetryAfterMs({ get: () => new Date(now - 5000).toUTCString() }, now), 0);
+  assert.equal(llm.parseRetryAfterMs({ get: () => 'not-a-date' }, now), 0);
+  assert.equal(llm.parseRetryAfterMs(null, now), 0);
+
+  // 2. End-to-end 429 with numeric Retry-After delays at least Retry-After seconds (floor)
+  let attempts = 0;
+  let capturedInit = null;
+  const startedAt = Date.now();
+  const res = await llm.summarizeWithOpenAI({
+    apiKey: 'sk-1',
+    text: 'Retry-After 测试内容',
+    maxRetries: 1,
+    retryDelayMs: 5,
+    fetchImpl: async (_url, init) => {
+      capturedInit = init;
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          ok: false,
+          status: 429,
+          headers: { get: (k) => (String(k).toLowerCase() === 'retry-after' ? '0.06' : null) },
+          json: async () => ({ error: { message: 'rate limited' } })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: '重试成功。' } }] })
+      };
+    }
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(res.summary, '重试成功。');
+  assert.equal(attempts, 2);
+  assert.ok(elapsed >= 50, `expected Retry-After delay >= 50ms, got ${elapsed}ms`);
+  assert.equal(capturedInit.redirect, 'error', 'doFetch must pass redirect: "error"');
+
+  // 3. Redirect rejection (TypeError with redirect message) fails fast without retrying and returns clear error
+  let redirectAttempts = 0;
+  await assert.rejects(
+    () =>
+      llm.summarizeWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'Redirect SSRF test',
+        maxRetries: 2,
+        retryDelayMs: 5,
+        fetchImpl: async () => {
+          redirectAttempts += 1;
+          const err = new TypeError('Failed to fetch: redirect mode is set to error');
+          throw err;
+        }
+      }),
+    /重定向/
+  );
+  assert.equal(redirectAttempts, 1, 'redirect errors must fail fast without retrying');
+
+  // 4. 3xx / opaqueredirect response fails fast with clear redirect error
+  let status302Attempts = 0;
+  await assert.rejects(
+    () =>
+      llm.summarizeWithOpenAI({
+        apiKey: 'sk-1',
+        text: 'Redirect 302 test',
+        maxRetries: 2,
+        retryDelayMs: 5,
+        fetchImpl: async () => {
+          status302Attempts += 1;
+          return {
+            ok: false,
+            status: 302,
+            type: 'opaqueredirect',
+            json: async () => null
+          };
+        }
+      }),
+    /重定向/
+  );
+  assert.equal(status302Attempts, 1, '302 redirect response must fail fast without retrying');
+});
+
+test('llm-client (P1-8): cleanSummaryForTts strips bare URLs without swallowing trailing Chinese full-width punctuation', () => {
+  const input = '详见“https://example.com/a”与《https://example.com/b》和【https://example.com/c】（https://example.com/d），以及‘https://example.com/e’！';
+  const cleaned = llm.cleanSummaryForTts(input);
+  assert.ok(!cleaned.includes('https://example.com'));
+  assert.ok(cleaned.includes('详见“ ”与《 》和【 】（ ）'), `unexpected cleaned output: ${cleaned}`);
+  assert.ok(cleaned.includes('以及‘ ’！'), `unexpected cleaned output: ${cleaned}`);
 });

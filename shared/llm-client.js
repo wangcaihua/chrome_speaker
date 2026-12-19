@@ -6,6 +6,7 @@
     globalScope.ChromeReaderTextMetrics ||
     defaults ||
     (typeof require === 'function' ? require('./text-metrics.js') : null);
+
   const DEFAULT_LLM_BASE_URL = 'https://api.openai.com/v1';
   const DEFAULT_LLM_MODEL = 'gpt-4o-mini';
   const DEFAULT_SUMMARY_TIMEOUT_MS = 45000;
@@ -55,6 +56,20 @@
 2. **纯文本无 Markdown**：严禁输出任何 Markdown 标记（如 \`#\`、\`**\`、\`-\`、\`*\`、代码块）、URL 链接或 Emoji；将符号转化为适合朗读的表达（例如用“超过百分之五十”替代 \`>50%\`）。
 3. **直接输出译文正文**：不要添加“以下是译文：”等任何前缀、注释或结尾客套话。`;
 
+  const DEFAULT_TRANSLATE_TO_EN_SYSTEM_PROMPT = `You are a senior Chinese-to-English technical and editorial translator specializing in accurate, natural, and idiomatic English well-suited for text-to-speech playback.
+
+Translate the user-provided Chinese content faithfully and completely into natural English, strictly following these rules:
+
+### Translation Principles
+1. **Faithful and Complete (No Summarization)**: Translate every piece of information, detail, number, causal relationship, and example paragraph by paragraph. Do not omit, summarize, or add personal commentary.
+2. **Natural and Idiomatic**: Restructure sentences to follow natural English syntax and flow so they read smoothly and sound effortless when spoken aloud.
+3. **Accurate Terminology**: Keep standard proper nouns, product names, and technical terms consistent throughout.
+
+### Formatting & TTS Rules
+1. **Preserve Paragraph Structure**: Keep the original paragraph breaks (separated by newlines) for easy reading and sentence-by-sentence playback.
+2. **Plain Text Only (No Markdown)**: Never output Markdown syntax (such as \`#\`, \`**\`, \`-\`, \`*\`, or code fences), raw URLs, or emojis. Convert symbols into natural spoken expressions where appropriate (e.g., "over fifty percent" instead of \`>50%\`).
+3. **Output Translation Only**: Output the translated English text directly without any preamble, notes, or closing remarks.`;
+
   const DEFAULT_DICTIONARY_SYSTEM_PROMPT = `你是一位精准、极简的英汉学习词典引擎。请严格输出单个合法 JSON 对象，禁止输出任何 Markdown 代码块标记（如 \`\`\`json）、前言或解释文字。
 
 ### 输出 JSON 结构（必须严格按以下键名与顺序输出）
@@ -87,34 +102,37 @@
 2. **例句适配 TTS**：\`examples[].en\` 必须为纯净英文句子和正常英文标点，严禁包含序号、星号、括号注释或任何中文字符。
 3. **合法 JSON**：仅使用双引号，严禁尾部逗号，所有字段必须存在（无内容时用空字符串 \`""\` 或空数组 \`[]\`，不要省略字段）。`;
 
-  function isLocalHostname(hostname) {
+  const isLocalHostname = (h) => h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+
+  function isBlockedHostname(hostname) {
+    const bare = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
     return (
-      hostname === '127.0.0.1' ||
-      hostname === 'localhost' ||
-      hostname === '::1' ||
-      hostname === '[::1]'
+      !bare ||
+      bare === '0.0.0.0' ||
+      bare === '::' ||
+      bare === '::ffff:0:0' ||
+      bare.startsWith('169.254.') ||
+      /^fe[89ab][0-9a-f]:/i.test(bare) ||
+      /^::ffff:a9fe:[0-9a-f]{1,4}$/i.test(bare) ||
+      bare === 'metadata.google.internal' ||
+      bare === 'metadata.goog'
     );
   }
 
-  function isBlockedHostname(hostname) {
-    const bare = String(hostname || '')
-      .toLowerCase()
-      .replace(/^\[|\]$/g, '');
-    if (!bare) return true;
-    if (bare === '0.0.0.0' || bare === '::' || bare === '::ffff:0:0') return true;
-    if (bare.startsWith('169.254.')) return true;
-    if (/^fe[89ab][0-9a-f]:/i.test(bare)) return true;
-    if (/^::ffff:a9fe:[0-9a-f]{1,4}$/i.test(bare)) return true;
-    if (bare === 'metadata.google.internal' || bare === 'metadata.goog') return true;
-    return false;
+  function isLocalEndpoint(urlStr) {
+    try {
+      const u = new URL(urlStr);
+      return (u.protocol === 'http:' || u.protocol === 'https:') && isLocalHostname(u.hostname);
+    } catch {
+      return false;
+    }
   }
 
   function normalizeChatCompletionsUrl(rawUrl) {
     const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
-    const candidate = trimmed || DEFAULT_LLM_BASE_URL;
     let parsed;
     try {
-      parsed = new URL(candidate);
+      parsed = new URL(trimmed || DEFAULT_LLM_BASE_URL);
     } catch {
       throw new Error('模型 API URL 格式无效，请检查配置');
     }
@@ -131,91 +149,103 @@
       throw new Error('远程模型 API URL 必须使用 https:// 协议（仅本地 localhost / 127.0.0.1 / ::1 允许 http://）');
     }
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    if (/\/chat\/completions$/i.test(cleanPath)) {
-      return `${parsed.origin}${cleanPath}${parsed.search}`;
-    }
-    return `${parsed.origin}${cleanPath}/chat/completions${parsed.search}`;
+    const suffix = /\/chat\/completions$/i.test(cleanPath) ? '' : '/chat/completions';
+    return `${parsed.origin}${cleanPath}${suffix}${parsed.search}`;
   }
 
   function cleanSummaryForTts(rawText) {
+    if (defaults && typeof defaults.cleanSummaryForTts === 'function') {
+      return defaults.cleanSummaryForTts(rawText);
+    }
     if (typeof rawText !== 'string') return '';
     return rawText
-      .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/```[\s\S]*$/g, ' ')
-      .replace(/`([^`]+)`/g, '$1')
-      .replace(/^#{1,6}\s+/gm, '')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/__([^_]+)__/g, '$1')
-      .replace(/^\s*[-*•]\s+/gm, '')
-      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
-      .replace(/\*([^*\n]+)\*/g, '$1')
-      .replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, '$1$2')
-      .replace(/https?:\/\/[^\s\u3002\uFF0C\uFF01\uFF1F\uFF1B\uFF1A\u3001\uFF09]+/gi, ' ')
-      .replace(/[ \t]+/g, ' ')
-      .replace(/\n{2,}/g, '\n')
-      .trim();
+      .replace(/```[\s\S]*?```/g, ' ').replace(/```[\s\S]*$/g, ' ').replace(/`([^`]+)`/g, '$1')
+      .replace(/^#{1,6}\s+/gm, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/__([^_]+)__/g, '$1')
+      .replace(/^\s*[-*•]\s+/gm, '').replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+      .replace(/\*([^*\n]+)\*/g, '$1').replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, '$1$2')
+      .replace(/https?:\/\/[^\s，。！？；：、“”‘’（）【】《》]+/gi, ' ')
+      .replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
   }
 
-  function sanitizeApiErrorMessage(rawMsg) {
+  function sanitizeApiErrorMessage(rawMsg, knownKey = '') {
     if (typeof rawMsg !== 'string') return '';
-    const redacted = rawMsg
+    let redacted = rawMsg
       .replace(/sk-[A-Za-z0-9_-]{8,}/g, 'sk-***')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (redacted.length <= 160) return redacted;
-    return `${redacted.slice(0, 157)}...`;
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ***')
+      .replace(/(api[_-]?key["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***');
+    const cleanKnown = typeof knownKey === 'string' ? knownKey.trim() : '';
+    if (cleanKnown.length >= 8 && redacted.includes(cleanKnown)) {
+      redacted = redacted.split(cleanKnown).join('***');
+    }
+    redacted = redacted.replace(/\s+/g, ' ').trim();
+    return redacted.length <= 160 ? redacted : `${redacted.slice(0, 157)}...`;
   }
 
   function truncateInputText(text, maxChars = DEFAULT_MAX_INPUT_CHARS) {
     const clean = typeof text === 'string' ? text.trim() : '';
-    if (!clean) return '';
-    if (clean.length <= maxChars) return clean;
+    if (!clean || clean.length <= maxChars) return clean;
     return `${clean.slice(0, maxChars)}\n\n[注：原文较长，以上为前 ${maxChars} 字内容]`;
   }
 
-  function extractMessageContent(data) {
-    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
-    const msg = choice && choice.message ? choice.message : null;
-    if (!msg) return '';
-    if (typeof msg.content === 'string') return msg.content;
-    if (Array.isArray(msg.content)) {
-      return msg.content
-        .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
-        .join('');
+  function flattenContent(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      return content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
     }
     return '';
   }
 
-  function isLocalEndpoint(urlStr) {
-    try {
-      const u = new URL(urlStr);
-      return isLocalHostname(u.hostname);
-    } catch {
-      return false;
-    }
-  }
+  const firstChoice = (data) => (data && Array.isArray(data.choices) ? data.choices[0] : null);
+  const extractMessageContent = (data) => flattenContent(firstChoice(data)?.message?.content);
+  const extractDeltaContent = (data) => flattenContent(firstChoice(data)?.delta?.content);
+  const extractFinishReason = (data) => {
+    const fr = firstChoice(data)?.finish_reason;
+    return typeof fr === 'string' ? fr : '';
+  };
 
   const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+  const MAX_RETRY_AFTER_MS = 10000;
+  const REDIRECT_ERROR_MESSAGE =
+    '模型 API 请求被拒绝：不允许 HTTP 重定向，请直接填写最终的 API Base URL';
+
+  function parseRetryAfterMs(headers, nowMs = Date.now()) {
+    const raw = headers && typeof headers.get === 'function' ? headers.get('retry-after') : null;
+    if (raw === null || raw === undefined) return 0;
+    const str = String(raw).trim();
+    if (!str) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(str)) {
+      const ms = Math.round(Number(str) * 1000);
+      return Number.isFinite(ms) ? Math.max(0, Math.min(MAX_RETRY_AFTER_MS, ms)) : 0;
+    }
+    const parsedDate = Date.parse(str);
+    return Number.isFinite(parsedDate) ? Math.max(0, Math.min(MAX_RETRY_AFTER_MS, parsedDate - nowMs)) : 0;
+  }
+
+  function isRedirectError(err) {
+    if (!err) return false;
+    if (err.code === 'ERR_REDIRECT') return true;
+    const msg = typeof err.message === 'string' ? err.message : '';
+    const causeMsg = err.cause && typeof err.cause.message === 'string' ? err.cause.message : '';
+    return /redirect/i.test(msg) || /redirect/i.test(causeMsg);
+  }
+
+  const makeAbortError = (msg = 'aborted') => Object.assign(new Error(msg), { name: 'AbortError' });
 
   function sleepWithAbort(ms, signal) {
     if (!ms || ms <= 0) return Promise.resolve();
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) {
-        const err = new Error('aborted');
-        err.name = 'AbortError';
-        reject(err);
+        reject(makeAbortError());
         return;
       }
+      const onAbort = () => {
+        clearTimeout(t);
+        reject(makeAbortError());
+      };
       const t = setTimeout(() => {
         if (signal) signal.removeEventListener('abort', onAbort);
         resolve();
       }, ms);
-      const onAbort = () => {
-        clearTimeout(t);
-        const err = new Error('aborted');
-        err.name = 'AbortError';
-        reject(err);
-      };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
   }
@@ -224,31 +254,9 @@
     if (status === 401 || status === 403) {
       return new Error(`API Key 鉴权失败（HTTP ${status}），请检查密钥与权限`);
     }
-    if (status === 404) {
-      return new Error('接口或模型不存在（HTTP 404），请检查 Base URL 与 Model');
-    }
-    if (status === 429) {
-      return new Error('模型 API 请求频率或额度超限（HTTP 429），请稍后再试');
-    }
+    if (status === 404) return new Error('接口或模型不存在（HTTP 404），请检查 Base URL 与 Model');
+    if (status === 429) return new Error('模型 API 请求频率或额度超限（HTTP 429），请稍后再试');
     return new Error(apiMsg ? `模型接口报错（HTTP ${status}）：${apiMsg}` : `模型接口报错（HTTP ${status}）`);
-  }
-
-  function extractFinishReason(data) {
-    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
-    return choice && typeof choice.finish_reason === 'string' ? choice.finish_reason : '';
-  }
-
-  function extractDeltaContent(data) {
-    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
-    const delta = choice && choice.delta ? choice.delta : null;
-    if (!delta) return '';
-    if (typeof delta.content === 'string') return delta.content;
-    if (Array.isArray(delta.content)) {
-      return delta.content
-        .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
-        .join('');
-    }
-    return '';
   }
 
   async function fetchChatCompletionResponse({
@@ -257,102 +265,109 @@
     headers,
     payload,
     signal,
+    apiKey = '',
     maxRetries = 1,
     retryDelayMs = 600
   }) {
     let omitTemperature = false;
     let attempt = 0;
+    const nextJitter = () => (retryDelayMs > 0 ? Math.round(retryDelayMs * (0.85 + Math.random() * 0.3)) : 0);
 
     while (true) {
-      const reqPayload = omitTemperature
-        ? { ...payload, temperature: undefined }
-        : payload;
+      const reqPayload = omitTemperature ? { ...payload, temperature: undefined } : payload;
       let res;
       try {
         res = await doFetch(endpoint, {
           method: 'POST',
           headers,
           body: JSON.stringify(reqPayload),
+          redirect: 'error',
           signal
         });
       } catch (err) {
         if (err && err.name === 'AbortError') throw err;
+        if (isRedirectError(err)) throw new Error(REDIRECT_ERROR_MESSAGE);
         if (attempt < maxRetries) {
           attempt += 1;
-          const jitter = retryDelayMs > 0 ? Math.round(retryDelayMs * (0.85 + Math.random() * 0.3)) : 0;
-          await sleepWithAbort(jitter, signal);
+          await sleepWithAbort(nextJitter(), signal);
           continue;
         }
         throw err;
       }
 
-      if (res.ok) {
-        return res;
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        throw new Error(REDIRECT_ERROR_MESSAGE);
       }
+      if (res.ok) return res;
 
       let body = null;
-      try {
-        body = await res.json();
-      } catch {
-        body = null;
-      }
+      try { body = await res.json(); } catch { body = null; }
+      const apiMsg = sanitizeApiErrorMessage(body?.error?.message || '', apiKey);
 
-      const apiMsg = sanitizeApiErrorMessage(
-        body && body.error && body.error.message ? body.error.message : ''
-      );
-
-      // Compatibility fallback: reasoning models (e.g. o1/o3/gpt-5) reject custom temperature with HTTP 400
-      if (
-        res.status === 400 &&
-        !omitTemperature &&
-        reqPayload.temperature !== undefined &&
-        /temperature/i.test(apiMsg)
-      ) {
+      if (res.status === 400 && !omitTemperature && reqPayload.temperature !== undefined && /temperature/i.test(apiMsg)) {
         omitTemperature = true;
         continue;
       }
-
       if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
         attempt += 1;
-        const jitter = retryDelayMs > 0 ? Math.round(retryDelayMs * (0.85 + Math.random() * 0.3)) : 0;
-        await sleepWithAbort(jitter, signal);
+        const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers) : 0;
+        await sleepWithAbort(Math.max(nextJitter(), retryAfterMs), signal);
         continue;
       }
-
       throw formatHttpError(res.status, apiMsg);
     }
   }
 
   async function postChatCompletionWithResilience(opts) {
     const res = await fetchChatCompletionResponse(opts);
-    try {
-      return await res.json();
-    } catch {
-      return null;
-    }
+    try { return await res.json(); } catch { return null; }
   }
 
-  function buildUserMessage({ isTranslate, isDictionary, scope, title, trimmedText, context = '' }) {
+  function resolveTranslateTargetLang(text, opts) {
+    if (textMetrics && typeof textMetrics.resolveTranslateTargetLang === 'function') {
+      return textMetrics.resolveTranslateTargetLang(text, opts);
+    }
+    if (textMetrics && typeof textMetrics.analyzeTextMetrics === 'function') {
+      const m = textMetrics.analyzeTextMetrics(text, { maxScanChars: 4096, maxLexicalUnits: 1024, ...opts });
+      return !m.isForeign && m.hanCount > 0 ? 'en' : 'zh';
+    }
+    const raw = String(text || '').slice(0, 4096);
+    const hanCount = (raw.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g) || []).length;
+    if (hanCount === 0) return 'zh';
+    const foreignWords = (raw.match(/[A-Za-z\u00c0-\u024f\u0370-\u06ff]+/g) || []).length;
+    return hanCount >= foreignWords ? 'en' : 'zh';
+  }
+
+  function buildUserMessage({
+    isTranslate,
+    isDictionary,
+    scope,
+    title,
+    trimmedText,
+    context = '',
+    targetLang = 'zh',
+    respectCustomPrompt = false
+  }) {
     if (isDictionary) {
       const cleanWord = String(trimmedText || '').trim().slice(0, 120);
       const cleanContext = String(context || '').trim().slice(0, 400);
-      if (cleanContext) {
-        return `查询词：${cleanWord}\n所在原句：${cleanContext}`;
-      }
-      return `查询词：${cleanWord}`;
+      return cleanContext ? `查询词：${cleanWord}\n所在原句：${cleanContext}` : `查询词：${cleanWord}`;
     }
     const isPage = scope === 'page';
     const scopeLabel = isPage ? '以下网页全文' : '以下选中内容';
     const titlePrefix = isPage && title && title.trim() ? `标题：${title.trim()}\n\n` : '';
     if (isTranslate) {
+      if (respectCustomPrompt) return `请按系统指令处理${scopeLabel}：\n\n${titlePrefix}${trimmedText}`;
+      if (targetLang === 'en') {
+        const enScope = isPage ? 'the following full webpage' : 'the following selected text';
+        const enTitle = isPage && title && title.trim() ? `Title: ${title.trim()}\n\n` : '';
+        return `Translate ${enScope} completely into natural, fluent English suitable for text-to-speech playback (do not summarize, preserve paragraph structure, output only the translated text):\n\n${enTitle}${trimmedText}`;
+      }
       return `请将${scopeLabel}完整翻译为自然流畅的简体中文（不做总结、保留段落结构，直接输出适合语音朗读的译文正文）：\n\n${titlePrefix}${trimmedText}`;
     }
     const unitLen =
       textMetrics && typeof textMetrics.countTextUnits === 'function'
-        ? textMetrics.countTextUnits(trimmedText, {
-            maxScanChars: 4096,
-            maxLexicalUnits: SHORT_SUMMARY_THRESHOLD_CHARS
-          })
+        ? textMetrics.countTextUnits(trimmedText, { maxScanChars: 4096, maxLexicalUnits: SHORT_SUMMARY_THRESHOLD_CHARS })
         : trimmedText.length;
     const shortHint = unitLen < SHORT_SUMMARY_THRESHOLD_CHARS ? SHORT_SUMMARY_CONSTRAINT : '';
     return `请为${scopeLabel}提炼核心重点，无论原文是什么语言，请务必用流畅的简体中文直接输出适合语音朗读的正文${shortHint}：\n\n${titlePrefix}${trimmedText}`;
@@ -363,15 +378,44 @@
       return defaults.parsePartialDictionaryJson(rawText, { isFinal: true });
     }
     try {
-      const stripped = String(rawText || '')
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```\s*$/i, '')
-        .trim();
+      const stripped = String(rawText || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
       return JSON.parse(stripped);
     } catch {
       return null;
     }
+  }
+
+  function prepareRequestTransport({ baseUrl, apiKey, model, fetchImpl, signal, abortMessage }) {
+    const endpoint = normalizeChatCompletionsUrl(baseUrl);
+    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!cleanKey && !isLocalEndpoint(endpoint)) {
+      throw new Error('请先在插件弹窗中配置 API Key');
+    }
+    const finalModel = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
+    const doFetch =
+      fetchImpl || (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
+    if (typeof doFetch !== 'function') throw new Error('当前环境不支持网络请求');
+
+    const controller = new AbortController();
+    const onOuterAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) throw makeAbortError(abortMessage);
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const headers = { 'Content-Type': 'application/json' };
+    if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+
+    return {
+      endpoint,
+      cleanKey,
+      finalModel,
+      doFetch,
+      headers,
+      controller,
+      detachAbort: () => {
+        if (signal) signal.removeEventListener('abort', onOuterAbort);
+      }
+    };
   }
 
   function prepareOpenAiTaskContext({
@@ -383,6 +427,7 @@
     context = '',
     title = '',
     scope = 'selection',
+    targetLang,
     systemPrompt = '',
     temperature,
     maxTokens,
@@ -395,53 +440,44 @@
     const trimmedText = truncateInputText(text);
     if (!trimmedText) {
       throw new Error(
-        isDictionary
-          ? '没有可供查询的单词或短语'
-          : isTranslate
-            ? '没有可供翻译的文本内容'
-            : '没有可供总结的文本内容'
+        isDictionary ? '没有可供查询的单词或短语' : isTranslate ? '没有可供翻译的文本内容' : '没有可供总结的文本内容'
       );
     }
 
-    const endpoint = normalizeChatCompletionsUrl(baseUrl);
-    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
-    if (!cleanKey && !isLocalEndpoint(endpoint)) {
-      throw new Error('请先在插件弹窗中配置 API Key');
-    }
+    const transport = prepareRequestTransport({
+      baseUrl,
+      apiKey,
+      model,
+      fetchImpl,
+      signal,
+      abortMessage: isDictionary ? '已取消查词' : isTranslate ? '已取消翻译' : '已取消总结'
+    });
 
-    const finalModel =
-      typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
+    const hasExplicitTargetLang = targetLang === 'en' || targetLang === 'zh';
+    const effectiveTargetLang = isTranslate
+      ? hasExplicitTargetLang ? targetLang : resolveTranslateTargetLang(trimmedText)
+      : '';
     const defaultPrompt = isDictionary
       ? DEFAULT_DICTIONARY_SYSTEM_PROMPT
       : isTranslate
-        ? DEFAULT_TRANSLATE_SYSTEM_PROMPT
+        ? effectiveTargetLang === 'en' ? DEFAULT_TRANSLATE_TO_EN_SYSTEM_PROMPT : DEFAULT_TRANSLATE_SYSTEM_PROMPT
         : DEFAULT_SUMMARY_SYSTEM_PROMPT;
-    const finalPrompt =
-      typeof systemPrompt === 'string' && systemPrompt.trim()
-        ? systemPrompt.trim()
-        : defaultPrompt;
+    const hasCustomSystemPrompt = typeof systemPrompt === 'string' && Boolean(systemPrompt.trim());
+    const finalPrompt = hasCustomSystemPrompt ? systemPrompt.trim() : defaultPrompt;
 
     const defaultTemp = isDictionary ? 0.2 : 0.3;
     const tempNum = temperature === undefined ? defaultTemp : Number(temperature);
     const safeTemp = Number.isFinite(tempNum) ? Math.max(0, Math.min(2, tempNum)) : defaultTemp;
     const defaultMaxTok = isDictionary
       ? DEFAULT_DICTIONARY_MAX_TOKENS
-      : isTranslate
-        ? DEFAULT_TRANSLATE_MAX_TOKENS
-        : 800;
+      : isTranslate ? DEFAULT_TRANSLATE_MAX_TOKENS : 800;
     const maxTokNum = Number(maxTokens);
     const safeMaxTokens =
-      Number.isFinite(maxTokNum) && maxTokNum >= 64
-        ? Math.min(8192, Math.round(maxTokNum))
-        : defaultMaxTok;
+      Number.isFinite(maxTokNum) && maxTokNum >= 64 ? Math.min(8192, Math.round(maxTokNum)) : defaultMaxTok;
     const effectiveTimeoutMs =
       typeof timeoutMs === 'number' && timeoutMs > 0
         ? timeoutMs
-        : isDictionary
-          ? DEFAULT_DICTIONARY_TIMEOUT_MS
-          : isTranslate
-            ? DEFAULT_TRANSLATE_TIMEOUT_MS
-            : DEFAULT_SUMMARY_TIMEOUT_MS;
+        : isDictionary ? DEFAULT_DICTIONARY_TIMEOUT_MS : isTranslate ? DEFAULT_TRANSLATE_TIMEOUT_MS : DEFAULT_SUMMARY_TIMEOUT_MS;
 
     const userMessage = buildUserMessage({
       isTranslate,
@@ -449,50 +485,25 @@
       scope,
       title,
       trimmedText,
-      context
+      context,
+      targetLang: effectiveTargetLang,
+      respectCustomPrompt: isTranslate && hasCustomSystemPrompt && !hasExplicitTargetLang
     });
 
-    const doFetch =
-      fetchImpl ||
-      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
-    if (typeof doFetch !== 'function') {
-      throw new Error('当前环境不支持网络请求');
-    }
-
-    const controller = new AbortController();
-    const onOuterAbort = () => controller.abort();
-    if (signal) {
-      if (signal.aborted) {
-        const err = new Error(isDictionary ? '已取消查词' : isTranslate ? '已取消翻译' : '已取消总结');
-        err.name = 'AbortError';
-        throw err;
-      }
-      signal.addEventListener('abort', onOuterAbort, { once: true });
-    }
-
-    const headers = { 'Content-Type': 'application/json' };
-    if (cleanKey) {
-      headers.Authorization = `Bearer ${cleanKey}`;
-    }
-
     return {
+      ...transport,
       isTranslate,
       isDictionary,
-      endpoint,
-      headers,
-      finalModel,
+      effectiveTargetLang,
       finalPrompt,
       safeTemp,
       safeMaxTokens,
       effectiveTimeoutMs,
-      userMessage,
-      doFetch,
-      controller,
-      onOuterAbort
+      userMessage
     };
   }
 
-  function finalizeOpenAiTaskOutput({ isDictionary, isTranslate, rawContent, finalModel, truncated }) {
+  function finalizeOpenAiTaskOutput({ isDictionary, isTranslate, targetLang, rawContent, finalModel, truncated }) {
     if (isDictionary) {
       const rawTrimmed = String(rawContent || '').trim();
       const dictionary = parseDictionaryResult(rawTrimmed);
@@ -509,115 +520,74 @@
       throw new Error(isTranslate ? '模型未返回有效译文内容' : '模型未返回有效摘要内容');
     }
     return isTranslate
-      ? { translation: output, summary: output, model: finalModel, truncated }
+      ? { translation: output, summary: output, targetLang: targetLang || 'zh', model: finalModel, truncated }
       : { summary: output, model: finalModel, truncated };
   }
 
-  async function runOpenAiTextTask(opts = {}) {
-    const { maxRetries = 1, retryDelayMs = 600, signal } = opts;
-    const {
-      isTranslate,
-      isDictionary,
-      endpoint,
-      headers,
-      finalModel,
-      finalPrompt,
-      safeTemp,
-      safeMaxTokens,
-      effectiveTimeoutMs,
-      userMessage,
-      doFetch,
-      controller,
-      onOuterAbort
-    } = prepareOpenAiTaskContext(opts);
+  const formatTimeoutError = (isDictionary, isTranslate, ms, isTotal = false) => {
+    const suffix = isTotal ? '总时长超时' : '超时';
+    const label = (isDictionary ? '模型查词' : isTranslate ? '模型翻译' : '模型摘要') + suffix;
+    return new Error(`${label}（>${Math.round(ms / 1000)}s），请检查网络或切换更快模型`);
+  };
 
+  async function runOpenAiTextTask(opts = {}) {
+    const { maxRetries = 1, retryDelayMs = 600 } = opts;
+    const ctx = prepareOpenAiTaskContext(opts);
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      controller.abort();
-    }, effectiveTimeoutMs);
+      ctx.controller.abort();
+    }, ctx.effectiveTimeoutMs);
 
     try {
       const body = await postChatCompletionWithResilience({
-        doFetch,
-        endpoint,
-        headers,
+        doFetch: ctx.doFetch,
+        endpoint: ctx.endpoint,
+        headers: ctx.headers,
+        apiKey: ctx.cleanKey,
         payload: {
-          model: finalModel,
+          model: ctx.finalModel,
           messages: [
-            { role: 'system', content: finalPrompt },
-            { role: 'user', content: userMessage }
+            { role: 'system', content: ctx.finalPrompt },
+            { role: 'user', content: ctx.userMessage }
           ],
-          temperature: safeTemp,
-          max_tokens: safeMaxTokens
+          temperature: ctx.safeTemp,
+          max_tokens: ctx.safeMaxTokens
         },
-        signal: controller.signal,
+        signal: ctx.controller.signal,
         maxRetries,
         retryDelayMs
       });
 
-      const rawContent = extractMessageContent(body);
-      const truncated = extractFinishReason(body) === 'length';
       return finalizeOpenAiTaskOutput({
-        isDictionary,
-        isTranslate,
-        rawContent,
-        finalModel,
-        truncated
+        isDictionary: ctx.isDictionary,
+        isTranslate: ctx.isTranslate,
+        targetLang: ctx.effectiveTargetLang,
+        rawContent: extractMessageContent(body),
+        finalModel: ctx.finalModel,
+        truncated: extractFinishReason(body) === 'length'
       });
     } catch (err) {
-      if (timedOut) {
-        const label = isDictionary ? '模型查词超时' : isTranslate ? '模型翻译超时' : '模型摘要超时';
-        throw new Error(`${label}（>${Math.round(effectiveTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
-      }
-      if (err && err.name === 'AbortError') {
-        throw err;
-      }
+      if (timedOut) throw formatTimeoutError(ctx.isDictionary, ctx.isTranslate, ctx.effectiveTimeoutMs);
       throw err;
     } finally {
       clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onOuterAbort);
+      ctx.detachAbort();
     }
   }
 
   async function streamOpenAiTextTask(opts = {}) {
-    const {
-      totalTimeoutMs,
-      maxBufferChars,
-      maxRetries = 1,
-      retryDelayMs = 600,
-      onDelta,
-      onThinking,
-      signal
-    } = opts;
-    const {
-      isTranslate,
-      isDictionary,
-      endpoint,
-      headers,
-      finalModel,
-      finalPrompt,
-      safeTemp,
-      safeMaxTokens,
-      effectiveTimeoutMs,
-      userMessage,
-      doFetch,
-      controller,
-      onOuterAbort
-    } = prepareOpenAiTaskContext(opts);
+    const { totalTimeoutMs, maxBufferChars, maxRetries = 1, retryDelayMs = 600, onDelta, onThinking } = opts;
+    const ctx = prepareOpenAiTaskContext(opts);
 
     const effectiveTotalTimeoutMs =
       typeof totalTimeoutMs === 'number' && totalTimeoutMs > 0
         ? totalTimeoutMs
-        : isDictionary
+        : ctx.isDictionary
           ? DEFAULT_DICTIONARY_TOTAL_TIMEOUT_MS
-          : isTranslate
-            ? DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS
-            : DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS;
+          : ctx.isTranslate ? DEFAULT_TRANSLATE_TOTAL_TIMEOUT_MS : DEFAULT_SUMMARY_TOTAL_TIMEOUT_MS;
     const effectiveMaxBufferChars =
-      typeof maxBufferChars === 'number' && maxBufferChars > 0
-        ? maxBufferChars
-        : DEFAULT_MAX_SSE_BUFFER_CHARS;
+      typeof maxBufferChars === 'number' && maxBufferChars > 0 ? maxBufferChars : DEFAULT_MAX_SSE_BUFFER_CHARS;
 
     let timedOut = false;
     let totalTimedOut = false;
@@ -626,12 +596,12 @@
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timedOut = true;
-        controller.abort();
-      }, effectiveTimeoutMs);
+        ctx.controller.abort();
+      }, ctx.effectiveTimeoutMs);
     };
     const totalTimer = setTimeout(() => {
       totalTimedOut = true;
-      controller.abort();
+      ctx.controller.abort();
     }, effectiveTotalTimeoutMs);
     resetIdleTimer();
 
@@ -639,20 +609,21 @@
     let streamCompleted = false;
     try {
       const res = await fetchChatCompletionResponse({
-        doFetch,
-        endpoint,
-        headers,
+        doFetch: ctx.doFetch,
+        endpoint: ctx.endpoint,
+        headers: ctx.headers,
+        apiKey: ctx.cleanKey,
         payload: {
-          model: finalModel,
+          model: ctx.finalModel,
           stream: true,
           messages: [
-            { role: 'system', content: finalPrompt },
-            { role: 'user', content: userMessage }
+            { role: 'system', content: ctx.finalPrompt },
+            { role: 'user', content: ctx.userMessage }
           ],
-          temperature: safeTemp,
-          max_tokens: safeMaxTokens
+          temperature: ctx.safeTemp,
+          max_tokens: ctx.safeMaxTokens
         },
-        signal: controller.signal,
+        signal: ctx.controller.signal,
         maxRetries,
         retryDelayMs
       });
@@ -663,17 +634,15 @@
           : '';
       const hasReader = Boolean(res.body && typeof res.body.getReader === 'function');
 
-      // Fallback when server ignores stream:true and replies with plain JSON
       if (!hasReader || contentType.includes('application/json')) {
         const body = await res.json();
-        const rawContent = extractMessageContent(body);
-        const truncated = extractFinishReason(body) === 'length';
         const result = finalizeOpenAiTaskOutput({
-          isDictionary,
-          isTranslate,
-          rawContent,
-          finalModel,
-          truncated
+          isDictionary: ctx.isDictionary,
+          isTranslate: ctx.isTranslate,
+          targetLang: ctx.effectiveTargetLang,
+          rawContent: extractMessageContent(body),
+          finalModel: ctx.finalModel,
+          truncated: extractFinishReason(body) === 'length'
         });
         if (typeof onDelta === 'function') onDelta(result.summary, result.summary);
         return result;
@@ -688,45 +657,30 @@
 
       const processLine = (line) => {
         const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith(':')) return;
-        if (!trimmed.startsWith('data:')) return;
+        if (!trimmed || trimmed.startsWith(':') || !trimmed.startsWith('data:')) return;
         const dataStr = trimmed.slice(5).trim();
         if (!dataStr || dataStr === '[DONE]') return;
         let parsed = null;
-        try {
-          parsed = JSON.parse(dataStr);
-        } catch {
-          return;
-        }
+        try { parsed = JSON.parse(dataStr); } catch { return; }
         if (parsed && parsed.error) {
           const rawErrMsg =
             typeof parsed.error === 'string'
               ? parsed.error
-              : typeof parsed.error.message === 'string'
-                ? parsed.error.message
-                : '';
-          const safeMsg = sanitizeApiErrorMessage(rawErrMsg);
-          controller.abort();
+              : typeof parsed.error.message === 'string' ? parsed.error.message : '';
+          const safeMsg = sanitizeApiErrorMessage(rawErrMsg, ctx.cleanKey);
+          ctx.controller.abort();
           throw new Error(safeMsg ? `模型流式接口报错：${safeMsg}` : '模型流式接口返回错误');
         }
-        if (extractFinishReason(parsed) === 'length') {
-          truncated = true;
-        }
+        if (extractFinishReason(parsed) === 'length') truncated = true;
         const piece = extractDeltaContent(parsed);
         if (piece) {
           rawAccumulated += piece;
-          if (typeof onDelta === 'function') {
-            onDelta(piece, rawAccumulated);
-          }
+          if (typeof onDelta === 'function') onDelta(piece, rawAccumulated);
         } else if (
           !thinkingNotified &&
           !rawAccumulated &&
           typeof onThinking === 'function' &&
-          parsed &&
-          Array.isArray(parsed.choices) &&
-          parsed.choices[0] &&
-          parsed.choices[0].delta &&
-          parsed.choices[0].delta.reasoning_content
+          firstChoice(parsed)?.delta?.reasoning_content
         ) {
           thinkingNotified = true;
           onThinking();
@@ -742,47 +696,34 @@
         resetIdleTimer();
         sseBuffer += decoder.decode(value, { stream: true });
         if (sseBuffer.length > effectiveMaxBufferChars) {
-          controller.abort();
+          ctx.controller.abort();
           throw new Error('流式响应缓冲区超限，已中止请求');
         }
         const lines = sseBuffer.split(/\r?\n/);
         sseBuffer = lines.pop() || '';
-        for (const line of lines) {
-          processLine(line);
-        }
+        for (const line of lines) processLine(line);
       }
       sseBuffer += decoder.decode();
       if (sseBuffer.trim()) {
-        for (const line of sseBuffer.split(/\r?\n/)) {
-          processLine(line);
-        }
+        for (const line of sseBuffer.split(/\r?\n/)) processLine(line);
       }
 
       return finalizeOpenAiTaskOutput({
-        isDictionary,
-        isTranslate,
+        isDictionary: ctx.isDictionary,
+        isTranslate: ctx.isTranslate,
+        targetLang: ctx.effectiveTargetLang,
         rawContent: rawAccumulated,
-        finalModel,
+        finalModel: ctx.finalModel,
         truncated
       });
     } catch (err) {
-      if (totalTimedOut) {
-        const label = isDictionary
-          ? '模型查词总时长超时'
-          : isTranslate
-            ? '模型翻译总时长超时'
-            : '模型摘要总时长超时';
-        throw new Error(`${label}（>${Math.round(effectiveTotalTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
-      }
-      if (timedOut) {
-        const label = isDictionary ? '模型查词超时' : isTranslate ? '模型翻译超时' : '模型摘要超时';
-        throw new Error(`${label}（>${Math.round(effectiveTimeoutMs / 1000)}s），请检查网络或切换更快模型`);
-      }
+      if (totalTimedOut) throw formatTimeoutError(ctx.isDictionary, ctx.isTranslate, effectiveTotalTimeoutMs, true);
+      if (timedOut) throw formatTimeoutError(ctx.isDictionary, ctx.isTranslate, ctx.effectiveTimeoutMs);
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
       clearTimeout(totalTimer);
-      if (signal) signal.removeEventListener('abort', onOuterAbort);
+      ctx.detachAbort();
       if (reader && !streamCompleted && typeof reader.cancel === 'function') {
         Promise.resolve(reader.cancel()).catch(() => {});
       }
@@ -797,54 +738,37 @@
     fetchImpl,
     signal
   } = {}) {
-    const endpoint = normalizeChatCompletionsUrl(baseUrl);
-    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
-    if (!cleanKey && !isLocalEndpoint(endpoint)) {
-      throw new Error('请先在插件弹窗中配置 API Key');
-    }
-    const finalModel = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_LLM_MODEL;
-    const doFetch =
-      fetchImpl ||
-      (typeof globalScope.fetch === 'function' ? globalScope.fetch.bind(globalScope) : null);
-    if (typeof doFetch !== 'function') {
-      throw new Error('当前环境不支持网络请求');
-    }
-
-    const controller = new AbortController();
-    const onOuterAbort = () => controller.abort();
-    if (signal) {
-      if (signal.aborted) {
-        const err = new Error('已取消测试');
-        err.name = 'AbortError';
-        throw err;
-      }
-      signal.addEventListener('abort', onOuterAbort, { once: true });
-    }
-
+    const ctx = prepareRequestTransport({
+      baseUrl,
+      apiKey,
+      model,
+      fetchImpl,
+      signal,
+      abortMessage: '已取消测试'
+    });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      controller.abort();
+      ctx.controller.abort();
     }, timeoutMs);
 
     const startedAt = Date.now();
     try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
       await postChatCompletionWithResilience({
-        doFetch,
-        endpoint,
-        headers,
+        doFetch: ctx.doFetch,
+        endpoint: ctx.endpoint,
+        headers: ctx.headers,
+        apiKey: ctx.cleanKey,
         payload: {
-          model: finalModel,
+          model: ctx.finalModel,
           messages: [{ role: 'user', content: 'ping' }],
           max_tokens: 8
         },
-        signal: controller.signal,
+        signal: ctx.controller.signal,
         maxRetries: 0,
         retryDelayMs: 0
       });
-      return { ok: true, model: finalModel, latencyMs: Math.max(0, Date.now() - startedAt) };
+      return { ok: true, model: ctx.finalModel, latencyMs: Math.max(0, Date.now() - startedAt) };
     } catch (err) {
       if (timedOut) {
         throw new Error(`连接测试超时（>${Math.round(timeoutMs / 1000)}s），请检查网络或 Base URL`);
@@ -852,33 +776,16 @@
       throw err;
     } finally {
       clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onOuterAbort);
+      ctx.detachAbort();
     }
   }
 
-  function summarizeWithOpenAI(opts = {}) {
-    return runOpenAiTextTask({ ...opts, task: 'summary' });
-  }
-
-  function translateWithOpenAI(opts = {}) {
-    return runOpenAiTextTask({ ...opts, task: 'translate' });
-  }
-
-  function summarizeStreamWithOpenAI(opts = {}) {
-    return streamOpenAiTextTask({ ...opts, task: 'summary' });
-  }
-
-  function translateStreamWithOpenAI(opts = {}) {
-    return streamOpenAiTextTask({ ...opts, task: 'translate' });
-  }
-
-  function lookupDictionaryWithOpenAI(opts = {}) {
-    return runOpenAiTextTask({ ...opts, task: 'dictionary' });
-  }
-
-  function lookupDictionaryStreamWithOpenAI(opts = {}) {
-    return streamOpenAiTextTask({ ...opts, task: 'dictionary' });
-  }
+  const summarizeWithOpenAI = (opts = {}) => runOpenAiTextTask({ ...opts, task: 'summary' });
+  const translateWithOpenAI = (opts = {}) => runOpenAiTextTask({ ...opts, task: 'translate' });
+  const summarizeStreamWithOpenAI = (opts = {}) => streamOpenAiTextTask({ ...opts, task: 'summary' });
+  const translateStreamWithOpenAI = (opts = {}) => streamOpenAiTextTask({ ...opts, task: 'translate' });
+  const lookupDictionaryWithOpenAI = (opts = {}) => runOpenAiTextTask({ ...opts, task: 'dictionary' });
+  const lookupDictionaryStreamWithOpenAI = (opts = {}) => streamOpenAiTextTask({ ...opts, task: 'dictionary' });
 
   const exportsObj = {
     DEFAULT_LLM_BASE_URL,
@@ -895,9 +802,14 @@
     DEFAULT_MAX_INPUT_CHARS,
     DEFAULT_SUMMARY_SYSTEM_PROMPT,
     DEFAULT_TRANSLATE_SYSTEM_PROMPT,
+    DEFAULT_TRANSLATE_TO_EN_SYSTEM_PROMPT,
     DEFAULT_DICTIONARY_SYSTEM_PROMPT,
+    isLocalEndpoint,
+    resolveTranslateTargetLang,
+    parseRetryAfterMs,
     normalizeChatCompletionsUrl,
     cleanSummaryForTts,
+    sanitizeApiErrorMessage,
     truncateInputText,
     parsePartialDictionaryJson: parseDictionaryResult,
     summarizeWithOpenAI,

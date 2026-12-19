@@ -2,13 +2,34 @@ const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 
 const defaults = require('../shared/defaults.js');
+const { createFakePort } = require('./helpers/chrome-mock.js');
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const toBase64 = (bytes) => Buffer.from(bytes).toString('base64');
 
-function toBase64(bytes) {
-  return Buffer.from(bytes).toString('base64');
+function withWindowSpvHarness(runFn) {
+  const winListeners = {};
+  const prevWin = global.window;
+  const prevDoc = global.document;
+  global.window = {
+    addEventListener: (evt, fn) => (winListeners[evt] = winListeners[evt] || []).push(fn),
+    removeEventListener: (evt, fn) => {
+      if (winListeners[evt]) winListeners[evt] = winListeners[evt].filter((f) => f !== fn);
+    }
+  };
+  global.document = undefined;
+  const emitBingCsp = () => {
+    for (const fn of [...(winListeners.securitypolicyviolation || [])]) {
+      fn({
+        violatedDirective: 'connect-src',
+        blockedURI: 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+      });
+    }
+  };
+  return Promise.resolve(runFn({ winListeners, emitBingCsp })).finally(() => {
+    global.window = prevWin;
+    global.document = prevDoc;
+  });
 }
 
 function createMockEnv(opts = {}) {
@@ -49,52 +70,26 @@ function createMockEnv(opts = {}) {
 
   class MockAudioBufferSourceNode {
     constructor() {
-      this.buffer = null;
-      this.onended = null;
-      this.connectedTo = null;
-      this.started = false;
-      this.stopped = false;
-      this.disconnected = false;
+      Object.assign(this, { buffer: null, onended: null, connectedTo: null, started: false, stopped: false, disconnected: false });
     }
-    connect(dest) {
-      this.connectedTo = dest;
-    }
-    start() {
-      this.started = true;
-    }
-    stop() {
-      this.stopped = true;
-    }
-    disconnect() {
-      this.disconnected = true;
-    }
-    triggerEnded() {
-      if (this.onended) this.onended();
-    }
+    connect(dest) { this.connectedTo = dest; }
+    start() { this.started = true; }
+    stop() { this.stopped = true; }
+    disconnect() { this.disconnected = true; }
+    triggerEnded() { if (this.onended) this.onended(); }
   }
 
   class MockAudioContext {
     constructor() {
-      if (throwOnAudioCtxCtor) {
-        throw new Error('AudioContext blocked');
-      }
-      this.state = audioCtxInitialState;
-      this.currentTime = 0;
-      this.destination = { kind: 'destination' };
-      this.suspendedCalls = 0;
-      this.closedCalls = 0;
-      this.resumedCalls = 0;
-      this._decodePromiseHook = null;
+      if (throwOnAudioCtxCtor) throw new Error('AudioContext blocked');
+      Object.assign(this, {
+        state: audioCtxInitialState, currentTime: 0, destination: { kind: 'destination' },
+        suspendedCalls: 0, closedCalls: 0, resumedCalls: 0, _decodePromiseHook: null
+      });
       createdAudioCtxs.push(this);
     }
     createGain() {
-      return {
-        gain: { value: 1 },
-        connectedTo: null,
-        connect(dest) {
-          this.connectedTo = dest;
-        }
-      };
+      return { gain: { value: 1 }, connectedTo: null, connect(dest) { this.connectedTo = dest; } };
     }
     createBufferSource() {
       const src = new MockAudioBufferSourceNode();
@@ -103,205 +98,116 @@ function createMockEnv(opts = {}) {
     }
     async resume() {
       this.resumedCalls += 1;
-      if (audioCtxResumeResult === 'hang') {
-        return new Promise(() => {});
-      }
-      if (audioCtxResumeResult === 'reject') {
-        throw new Error('resume failed');
-      }
+      if (audioCtxResumeResult === 'hang') return new Promise(() => {});
+      if (audioCtxResumeResult === 'reject') throw new Error('resume failed');
       this.state = audioCtxResumeResult;
     }
     async suspend() {
       this.suspendedCalls += 1;
-      if (audioCtxSuspendReject) {
-        throw new Error('suspend failed');
-      }
+      if (audioCtxSuspendReject) throw new Error('suspend failed');
       this.state = 'suspended';
     }
     async close() {
       this.closedCalls += 1;
-      if (audioCtxCloseReject) {
-        throw new Error('close failed');
-      }
+      if (audioCtxCloseReject) throw new Error('close failed');
       this.state = 'closed';
     }
     async decodeAudioData(arrayBuffer) {
-      if (detachedBuffers.has(arrayBuffer)) {
-        throw new TypeError('Cannot decode detached ArrayBuffer');
-      }
+      if (detachedBuffers.has(arrayBuffer)) throw new TypeError('Cannot decode detached ArrayBuffer');
       detachedBuffers.add(arrayBuffer);
       decodeCalls.push(arrayBuffer);
-      if (this._decodePromiseHook) {
-        return this._decodePromiseHook(arrayBuffer);
-      }
-      return { duration: 1.5, byteLength: arrayBuffer.byteLength };
+      return this._decodePromiseHook ? this._decodePromiseHook(arrayBuffer) : { duration: 1.5, byteLength: arrayBuffer.byteLength };
     }
   }
 
   class MockSourceBuffer {
     constructor() {
-      this.mode = 'segments';
-      this.updating = false;
-      this.appended = [];
-      this.listeners = new Map();
-      this.throwOnAppend = null;
-      this.autoUpdateEnd = true;
+      Object.assign(this, { mode: 'segments', updating: false, appended: [], listeners: new Map(), throwOnAppend: null, autoUpdateEnd: true });
     }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
     }
-    emit(type) {
-      for (const fn of this.listeners.get(type) || []) {
-        fn();
-      }
-    }
+    emit(type) { for (const fn of this.listeners.get(type) || []) fn(); }
     appendBuffer(chunk) {
       if (this.throwOnAppend) {
-        const err = this.throwOnAppend;
-        if (typeof err === 'function') err(chunk, this);
-        else throw err;
+        if (typeof this.throwOnAppend === 'function') this.throwOnAppend(chunk, this);
+        else throw this.throwOnAppend;
       }
       this.appended.push(chunk);
       this.updating = true;
-      if (this.autoUpdateEnd) {
-        this.updating = false;
-        this.emit('updateend');
-      }
+      if (this.autoUpdateEnd) this.finishUpdate();
     }
-    finishUpdate() {
-      this.updating = false;
-      this.emit('updateend');
-    }
+    finishUpdate() { this.updating = false; this.emit('updateend'); }
   }
 
   class MockMediaSource {
     constructor() {
-      if (throwOnMediaSourceCtor) {
-        throw new Error('MediaSource ctor failed');
-      }
-      this.readyState = 'closed';
-      this.listeners = new Map();
-      this.sourceBuffers = [];
-      this.endOfStreamCalls = 0;
-      this.throwOnAddSourceBuffer = null;
-      this.throwOnEndOfStream = null;
+      if (throwOnMediaSourceCtor) throw new Error('MediaSource ctor failed');
+      Object.assign(this, { readyState: 'closed', listeners: new Map(), sourceBuffers: [], endOfStreamCalls: 0, throwOnAddSourceBuffer: null, throwOnEndOfStream: null });
       createdMediaSources.push(this);
     }
-    static isTypeSupported(mime) {
-      return mseSupported && mime === 'audio/mpeg';
-    }
+    static isTypeSupported(mime) { return mseSupported && mime === 'audio/mpeg'; }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
     }
     triggerSourceOpen() {
       this.readyState = 'open';
-      for (const fn of this.listeners.get('sourceopen') || []) {
-        fn();
-      }
+      for (const fn of this.listeners.get('sourceopen') || []) fn();
     }
     addSourceBuffer(mime) {
-      if (this.throwOnAddSourceBuffer) {
-        throw this.throwOnAddSourceBuffer;
-      }
-      const sb = new MockSourceBuffer();
-      sb.mime = mime;
+      if (this.throwOnAddSourceBuffer) throw this.throwOnAddSourceBuffer;
+      const sb = Object.assign(new MockSourceBuffer(), { mime });
       this.sourceBuffers.push(sb);
       return sb;
     }
     endOfStream() {
       this.endOfStreamCalls += 1;
-      if (this.throwOnEndOfStream) {
-        throw this.throwOnEndOfStream;
-      }
+      if (this.throwOnEndOfStream) throw this.throwOnEndOfStream;
       this.readyState = 'ended';
     }
   }
 
   class MockAudio {
     constructor(src = '') {
-      this.src = src;
-      this.volume = 1;
-      this.currentTime = 0;
-      this.onended = null;
-      this.onerror = null;
-      this.paused = true;
-      this.pauseCalls = 0;
-      this.playCalls = 0;
-      this._playBehavior = null;
+      Object.assign(this, { src, volume: 1, currentTime: 0, onended: null, onerror: null, paused: true, pauseCalls: 0, playCalls: 0, _playBehavior: null });
       createdAudios.push(this);
     }
     play() {
       this.playCalls += 1;
       this.paused = false;
-      if (typeof this._playBehavior === 'function') {
-        return this._playBehavior(this);
-      }
-      if (this._playBehavior === 'reject') {
-        return Promise.reject(new Error('Autoplay blocked'));
-      }
-      return Promise.resolve();
+      if (typeof this._playBehavior === 'function') return this._playBehavior(this);
+      return this._playBehavior === 'reject' ? Promise.reject(new Error('Autoplay blocked')) : Promise.resolve();
     }
-    pause() {
-      this.paused = true;
-      this.pauseCalls += 1;
-    }
-    triggerEnded() {
-      if (this.onended) this.onended();
-    }
-    triggerError(err = new Error('Media decode error')) {
-      if (this.onerror) this.onerror(err);
-    }
+    pause() { this.paused = true; this.pauseCalls += 1; }
+    triggerEnded() { if (this.onended) this.onended(); }
+    triggerError(err = new Error('Media decode error')) { if (this.onerror) this.onerror(err); }
   }
 
   class MockDirectStream {
     constructor(params) {
       this.params = params;
       this.finished = false;
-      this._resolve = null;
-      this._reject = null;
       this.promise = new Promise((resolve, reject) => {
         this._resolve = resolve;
         this._reject = reject;
       });
       if (params.signal) {
-        params.signal.addEventListener(
-          'abort',
-          () => {
-            if (!this.finished) {
-              this.finished = true;
-              const err = new Error('Aborted');
-              err.name = 'AbortError';
-              this._reject(err);
-            }
-          },
-          { once: true }
-        );
+        params.signal.addEventListener('abort', () => this.fail(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
       }
     }
-    get aborted() {
-      return Boolean(this.params.signal && this.params.signal.aborted);
-    }
+    get aborted() { return Boolean(this.params.signal && this.params.signal.aborted); }
     emitMessage(msg) {
       if (this.aborted) return;
       this.params.onEvent(msg);
-      if (msg && (msg.type === 'done' || msg.type === 'error') && !this.finished) {
-        this.finished = true;
-        this._resolve();
-      }
+      if (msg && (msg.type === 'done' || msg.type === 'error')) this.finishWithoutTerminal();
     }
     finishWithoutTerminal() {
-      if (!this.finished) {
-        this.finished = true;
-        this._resolve();
-      }
+      if (!this.finished) { this.finished = true; this._resolve(); }
     }
     fail(err) {
-      if (!this.finished) {
-        this.finished = true;
-        this._reject(err);
-      }
+      if (!this.finished) { this.finished = true; this._reject(err); }
     }
   }
 
@@ -355,37 +261,7 @@ function createMockEnv(opts = {}) {
 
   if (enableRuntimeConnect) {
     mockChrome.runtime.connect = ({ name } = {}) => {
-      const msgListeners = [];
-      const discListeners = [];
-      const posted = [];
-      const port = {
-        name,
-        posted,
-        disconnected: false,
-        onMessage: {
-          addListener(fn) {
-            msgListeners.push(fn);
-          }
-        },
-        onDisconnect: {
-          addListener(fn) {
-            discListeners.push(fn);
-          }
-        },
-        postMessage(msg) {
-          posted.push(msg);
-        },
-        disconnect() {
-          this.disconnected = true;
-        },
-        emitMessage(msg) {
-          for (const fn of [...msgListeners]) fn(msg);
-        },
-        emitDisconnect() {
-          this.disconnected = true;
-          for (const fn of [...discListeners]) fn();
-        }
-      };
+      const port = createFakePort(name);
       connectedPorts.push(port);
       return port;
     };
@@ -393,84 +269,45 @@ function createMockEnv(opts = {}) {
 
   const mockURL = {
     createObjectURL() {
-      blobUrlSeq += 1;
-      const url = `blob:mock-${blobUrlSeq}`;
+      const url = `blob:mock-${++blobUrlSeq}`;
       createdBlobUrls.push(url);
       return url;
     },
-    revokeObjectURL(url) {
-      revokedBlobUrls.push(url);
-    }
+    revokeObjectURL: (url) => revokedBlobUrls.push(url)
   };
 
-  const originals = {
-    ChromeReaderDefaults: globalThis.ChromeReaderDefaults,
-    ChromeReaderEdgeDirect: globalThis.ChromeReaderEdgeDirect,
-    AudioContext: globalThis.AudioContext,
-    webkitAudioContext: globalThis.webkitAudioContext,
-    window: globalThis.window,
-    MediaSource: globalThis.MediaSource,
-    Audio: globalThis.Audio,
-    URL: globalThis.URL,
-    chrome: globalThis.chrome,
-    requestAnimationFrame: globalThis.requestAnimationFrame,
-    cancelAnimationFrame: globalThis.cancelAnimationFrame,
-    warn: console.warn,
-    debug: console.debug
-  };
+  const GLOBAL_KEYS = [
+    'ChromeReaderDefaults', 'ChromeReaderEdgeDirect', 'AudioContext', 'webkitAudioContext',
+    'window', 'MediaSource', 'Audio', 'URL', 'chrome', 'requestAnimationFrame', 'cancelAnimationFrame'
+  ];
+  const savedGlobals = Object.fromEntries(GLOBAL_KEYS.map((k) => [k, globalThis[k]]));
+  const origWarn = console.warn;
+  const origDebug = console.debug;
 
   globalThis.ChromeReaderDefaults = defaults;
-  globalThis.ChromeReaderEdgeDirect = directClientUnavailable
-    ? undefined
-    : { createDirectEdgeClient: () => mockDirectClient };
+  globalThis.ChromeReaderEdgeDirect = directClientUnavailable ? undefined : { createDirectEdgeClient: () => mockDirectClient };
   globalThis.AudioContext = audioCtxUnavailable ? undefined : MockAudioContext;
   globalThis.webkitAudioContext = undefined;
-  globalThis.window = {
-    AudioContext: audioCtxUnavailable ? undefined : MockAudioContext,
-    webkitAudioContext: undefined
-  };
+  globalThis.window = { AudioContext: audioCtxUnavailable ? undefined : MockAudioContext, webkitAudioContext: undefined };
   globalThis.MediaSource = MockMediaSource;
   globalThis.Audio = MockAudio;
   globalThis.URL = mockURL;
   globalThis.chrome = mockChrome;
-  globalThis.requestAnimationFrame = (cb) => {
-    rafSeq += 1;
-    rafCallbacks.set(rafSeq, cb);
-    return rafSeq;
-  };
-  globalThis.cancelAnimationFrame = (id) => {
-    cancelledRafs.push(id);
-    rafCallbacks.delete(id);
-  };
-  console.warn = (...args) => {
-    warnings.push(args);
-  };
-  console.debug = (...args) => {
-    debugs.push(args);
-  };
+  globalThis.requestAnimationFrame = (cb) => { rafCallbacks.set(++rafSeq, cb); return rafSeq; };
+  globalThis.cancelAnimationFrame = (id) => { cancelledRafs.push(id); rafCallbacks.delete(id); };
+  console.warn = (...args) => warnings.push(args);
+  console.debug = (...args) => debugs.push(args);
 
   function flushRaf() {
     const entries = Array.from(rafCallbacks.entries());
     rafCallbacks.clear();
-    for (const [, cb] of entries) {
-      cb();
-    }
+    for (const [, cb] of entries) cb();
   }
 
   function restore() {
-    globalThis.ChromeReaderDefaults = originals.ChromeReaderDefaults;
-    globalThis.ChromeReaderEdgeDirect = originals.ChromeReaderEdgeDirect;
-    globalThis.AudioContext = originals.AudioContext;
-    globalThis.webkitAudioContext = originals.webkitAudioContext;
-    globalThis.window = originals.window;
-    globalThis.MediaSource = originals.MediaSource;
-    globalThis.Audio = originals.Audio;
-    globalThis.URL = originals.URL;
-    globalThis.chrome = originals.chrome;
-    globalThis.requestAnimationFrame = originals.requestAnimationFrame;
-    globalThis.cancelAnimationFrame = originals.cancelAnimationFrame;
-    console.warn = originals.warn;
-    console.debug = originals.debug;
+    for (const k of GLOBAL_KEYS) globalThis[k] = savedGlobals[k];
+    console.warn = origWarn;
+    console.debug = origDebug;
   }
 
   return {
@@ -514,6 +351,8 @@ function loadPlayerClass() {
   return globalThis.ChromeReaderEdgePlayer;
 }
 
+const createPlayer = (opts) => new (loadPlayerClass())(opts);
+
 describe('EdgeAudioPlayer - module export & lifecycle', () => {
   let env;
 
@@ -535,8 +374,7 @@ describe('EdgeAudioPlayer - module export & lifecycle', () => {
 
   it('P1-6: suspend() suspends running AudioContext and dispose() closes AudioContext & clears cache', async () => {
     env = createMockEnv();
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     player.unlock(0.7);
     assert.equal(env.createdAudioCtxs.length, 1);
@@ -564,8 +402,7 @@ describe('EdgeAudioPlayer - module export & lifecycle', () => {
 
   it('P1-6 & P2-12 & P2-10: suspend/dispose/unlock log console.debug on errors instead of console.warn', async () => {
     env = createMockEnv({ audioCtxSuspendReject: true, audioCtxCloseReject: true });
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.unlock(0.5);
 
     player.suspend();
@@ -598,8 +435,7 @@ describe('EdgeAudioPlayer - prefetch cache & Web Audio playback', () => {
   });
 
   it('P3-3: prefetch() skips blank text, evicts oldest past maxPrefetchEntries, and clearPrefetchCache() empties map', () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     player.prefetch('   ', { engine: 'edge-direct', voice: 'v1' });
     assert.equal(env.synthesizeCalls.length, 0);
@@ -629,8 +465,7 @@ describe('EdgeAudioPlayer - prefetch cache & Web Audio playback', () => {
   });
 
   it('P1-10 & P2-9: prefetched speak() hits cache, avoids redundant buffer slice, syncs word boundaries, and disconnects source onended', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const audioBytes = new Uint8Array([10, 20, 30, 40, 50]);
     let resolveSynth;
     env.setSynthesizeHandler(
@@ -685,8 +520,7 @@ describe('EdgeAudioPlayer - prefetch cache & Web Audio playback', () => {
   });
 
   it('P0-1: _playDecodedBytes always passes an independent ArrayBuffer copy so original bytes.buffer is never detached', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.unlock(1.0);
 
     const fullBytes = new Uint8Array([1, 2, 3, 4]);
@@ -704,8 +538,7 @@ describe('EdgeAudioPlayer - prefetch cache & Web Audio playback', () => {
   });
 
   it('handles _fetchSynthesis errors (unavailable client, structured error, generic reject) and removes failed entry from cache', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const opts = { engine: 'edge-direct', voice: 'v1' };
 
     // 1. structured non-offline error from directClient.synthesize
@@ -763,8 +596,7 @@ describe('EdgeAudioPlayer - prefetch cache & Web Audio playback', () => {
   it('falls back to HTMLAudioElement when AudioContext is unavailable and binds onerror & revokes Blob URL', async () => {
     env.restore();
     env = createMockEnv({ audioCtxUnavailable: true });
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     let errFired = null;
     await player._playDecodedBytes(
@@ -1336,8 +1168,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     };
     globalThis.ChromeReaderEdgeDirect = { createDirectEdgeClient: () => mockClient };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const words = [];
     let ended = false;
 
@@ -1386,8 +1217,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     };
     globalThis.ChromeReaderEdgeDirect = { createDirectEdgeClient: () => mockClient };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const opts = { engine: 'edge-direct', voice: 'v1', rate: 1, pitch: 1 };
 
     player.prefetch('in-flight sentence', opts);
@@ -1420,8 +1250,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     };
     globalThis.ChromeReaderEdgeDirect = { createDirectEdgeClient: () => mockClient };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const client = player._getDirectClient();
     assert.equal(client, mockClient);
 
@@ -1519,8 +1348,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
       }
     };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const port = player._createDirectStreamPort(mockClient);
 
     const events = [];
@@ -1551,8 +1379,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
   });
 
   it('P2-16: unlock(), setVolume(), and _playDecodedBytes() clamp gainNode.gain.value to [0, 1] and handle non-finite values', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     player.unlock(2.5);
     assert.equal(player.gainNode.gain.value, 1, 'unlock(2.5) must clamp to 1');
@@ -1590,8 +1417,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     };
     globalThis.ChromeReaderEdgeDirect = { createDirectEdgeClient: () => mockClient };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     // 1. Streaming path
     let streamErr = null;
@@ -1637,8 +1463,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     };
 
     try {
-      const EdgeAudioPlayer = loadPlayerClass();
-      const player = new EdgeAudioPlayer();
+      const player = createPlayer();
       player.unlock(0.5);
       // Force state back to suspended to exercise _playDecodedBytes resume race
       env.createdAudioCtxs[0].state = 'suspended';
@@ -1666,8 +1491,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     };
     globalThis.ChromeReaderEdgeDirect = { createDirectEdgeClient: () => mockClient };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const opts = { engine: 'edge-direct', voice: 'zh-CN-XiaoxiaoNeural', rate: 1, pitch: 1, volume: 0.9 };
 
     let errors = [];
@@ -1706,8 +1530,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
       }
     };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const client = player._getDirectClient();
     assert.equal(client, mockClient);
     assert.equal(capturedOpts.chromeApi, null);
@@ -1772,8 +1595,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
       }
     };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     // Session 1 starts HTMLAudio fallback and awaits audio1.play()
     const token1 = player.activeToken;
@@ -1822,8 +1644,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
     };
     globalThis.ChromeReaderEdgeDirect = { createDirectEdgeClient: () => mockClient };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const opts = { engine: 'edge-direct', voice: 'v1', rate: 1, pitch: 1 };
 
     for (let i = 0; i < 18; i++) {
@@ -1845,8 +1666,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
       }
     };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     const port = player._createDirectStreamPort(mockClient);
 
     const events = [];
@@ -1865,8 +1685,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
   });
 
   it('P2-6: _cacheKey normalizes whitespace, default voice, rate/pitch and prefetch passes includeBase64: false', () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     const k1 = player._cacheKey('  hello world  ', { voice: '', rate: 1, pitch: 1 });
     const k2 = player._cacheKey('hello world', { voice: 'zh-CN-XiaoxiaoNeural', rate: 1.0, pitch: '1.0' });
@@ -1891,8 +1710,7 @@ describe('EdgeAudioPlayer - edge-direct, caching, prefetch abort, binary stream 
       }
     };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     await assert.rejects(
       player._playDecodedBytes(player.activeToken, new Uint8Array([1, 2, 3]), [], 0.8, null, null),
@@ -1963,8 +1781,7 @@ describe('EdgeAudioPlayer - P1-4 local playback errors (offline: false)', () => 
   });
 
   it('P1-4: decodeAudioData failure in non-CSP mode falls back to HTMLAudioElement and plays', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.unlock(0.75);
     env.createdAudioCtxs[0]._decodePromiseHook = async () => {
       throw new Error('EncodingError: unable to decode');
@@ -2002,8 +1819,7 @@ describe('EdgeAudioPlayer - P1-4 local playback errors (offline: false)', () => 
       }
     };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.unlock(0.8);
     env.createdAudioCtxs[0]._decodePromiseHook = async () => {
       throw new Error('Unable to decode audio data');
@@ -2036,8 +1852,7 @@ describe('EdgeAudioPlayer - P1-4 local playback errors (offline: false)', () => 
       }
     };
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     let caught = null;
     try {
@@ -2054,8 +1869,7 @@ describe('EdgeAudioPlayer - P1-4 local playback errors (offline: false)', () => 
     env.restore();
     env = createMockEnv({ audioCtxUnavailable: true });
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     let errFired = null;
     await player._playDecodedBytes(
@@ -2075,8 +1889,7 @@ describe('EdgeAudioPlayer - P1-4 local playback errors (offline: false)', () => 
   });
 
   it('P1-4: decodeAudioData failure in CSP proxy mode does not fall back to HTMLAudioElement and throws AUDIO_DECODE_ERROR', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.useBackgroundProxy = true;
     player.unlock(0.8);
     env.createdAudioCtxs[0]._decodePromiseHook = async () => {
@@ -2111,8 +1924,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
   });
 
   it('P0-3: CSP_BLOCKED transparently switches to cr-edge-tts Port, remembers useBackgroundProxy, and plays via Web Audio', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     const words = [];
     let ended = false;
@@ -2195,8 +2007,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
   });
 
   it('P0-3: stop() and dispose() reliably disconnect active cr-edge-tts proxy Port without firing onError', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.useBackgroundProxy = true;
 
     let errFired = null;
@@ -2217,8 +2028,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
   });
 
   it('P0-3: proxy error message propagates code, message, and offline flag to onError; unexpected disconnect fires offline error', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.useBackgroundProxy = true;
 
     let err1 = null;
@@ -2250,8 +2060,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
     env.restore();
     env = createMockEnv({ enableRuntimeConnect: true, audioCtxUnavailable: true });
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.useBackgroundProxy = true;
 
     let ended = false;
@@ -2272,8 +2081,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
   });
 
   it('P0-3: prefetch switches to SW proxy on CSP_BLOCKED, reuses proxy for subsequent prefetches, and disconnects Port on abort', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     env.setSynthesizeHandler(async () => {
       const err = new Error('CSP blocked');
@@ -2319,8 +2127,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
     env.restore();
     env = createMockEnv({ enableRuntimeConnect: false });
 
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     let errFired = null;
     await player.speak('no runtime connect', { voice: 'v1' }, { onError: (e) => (errFired = e) });
@@ -2337,8 +2144,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
   });
 
   it('P0-3: _synthesizeViaBackgroundProxy handles pre-aborted signal, boundaries, proxy errors, unexpected disconnect, and mismatched requestId', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.useBackgroundProxy = true;
 
     // 1. Pre-aborted signal rejects with AbortError without opening a port
@@ -2388,8 +2194,7 @@ describe('EdgeAudioPlayer - P0-3 CSP fallback to SW Port cr-edge-tts proxy', () 
   });
 
   it('P0-3: direct stream error event with CSP_BLOCKED switches to proxy and forwards unexpected proxy disconnect', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     let errFired = null;
     await player.speak('csp event', { voice: 'v1' }, { onError: (e) => (errFired = e) });
@@ -2503,8 +2308,7 @@ describe('EdgeAudioPlayer - P1-1 proxy prefetch cache, exception safety & async 
   });
 
   it('P1-1: switchToProxy() catches chrome.runtime.connect and postMessage errors without hanging and emits onError', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
 
     // Case 1: chrome.runtime.connect throws synchronously
     env.mockChrome.runtime.connect = () => {
@@ -2526,17 +2330,9 @@ describe('EdgeAudioPlayer - P1-1 proxy prefetch cache, exception safety & async 
     // Case 2: proxyPort.postMessage throws synchronously
     let createdBrokenPort = null;
     env.mockChrome.runtime.connect = () => {
-      createdBrokenPort = {
-        disconnected: false,
-        onMessage: { addListener() {} },
-        onDisconnect: { addListener() {} },
-        postMessage() {
-          throw new Error('Attempting to use a disconnected port object');
-        },
-        disconnect() {
-          this.disconnected = true;
-        }
-      };
+      createdBrokenPort = createFakePort('cr-edge-tts', {
+        onPostMessage: () => { throw new Error('Attempting to use a disconnected port object'); }
+      });
       return createdBrokenPort;
     };
 
@@ -2552,23 +2348,14 @@ describe('EdgeAudioPlayer - P1-1 proxy prefetch cache, exception safety & async 
   });
 
   it('P1-1: _speakStreaming and _synthesizeViaBackgroundProxy catch port.postMessage throws, clean up port & abort listener, and report error', async () => {
-    const EdgeAudioPlayer = loadPlayerClass();
-    const player = new EdgeAudioPlayer();
+    const player = createPlayer();
     player.useBackgroundProxy = true;
 
     let brokenStreamPort = null;
     env.mockChrome.runtime.connect = () => {
-      brokenStreamPort = {
-        disconnected: false,
-        onMessage: { addListener() {} },
-        onDisconnect: { addListener() {} },
-        postMessage() {
-          throw new Error('Port closed before postMessage');
-        },
-        disconnect() {
-          this.disconnected = true;
-        }
-      };
+      brokenStreamPort = createFakePort('cr-edge-tts', {
+        onPostMessage: () => { throw new Error('Port closed before postMessage'); }
+      });
       return brokenStreamPort;
     };
 
@@ -2619,8 +2406,7 @@ describe('EdgeAudioPlayer - P1-1 proxy prefetch cache, exception safety & async 
     };
 
     try {
-      const EdgeAudioPlayer = loadPlayerClass();
-      const player = new EdgeAudioPlayer();
+      const player = createPlayer();
 
       let ended = false;
       let errFired = null;
@@ -2945,180 +2731,307 @@ describe('EdgeAudioPlayer - P1-1 proxy prefetch cache, exception safety & async 
     );
   });
 
-  it('TTFA-1: _createDirectStreamPort switches to proxy and aborts direct immediately on securitypolicyviolation', async () => {
-  const winListeners = {};
-  const prevWin = global.window;
-  const prevDoc = global.document;
-  global.window = {
-    addEventListener(evt, fn) {
-      (winListeners[evt] = winListeners[evt] || []).push(fn);
-    },
-    removeEventListener(evt, fn) {
-      if (winListeners[evt]) winListeners[evt] = winListeners[evt].filter((f) => f !== fn);
-    }
-  };
-  global.document = undefined;
+  it('TTFA-1: _createDirectStreamPort switches to proxy and aborts direct immediately on securitypolicyviolation', () =>
+    withWindowSpvHarness(async ({ emitBingCsp }) => {
+      let directSignal = null;
+      let proxyConnectCount = 0;
+      const directClient = {
+        synthesizeStream({ signal }) {
+          directSignal = signal;
+          return new Promise(() => {});
+        }
+      };
+      const mockChrome = {
+        runtime: {
+          connect({ name }) {
+            assert.equal(name, 'cr-edge-tts');
+            proxyConnectCount += 1;
+            const p = createFakePort(name, {
+              onPostMessage: (req, self) =>
+                queueMicrotask(() => {
+                  self.emitMessage({ type: 'audio', requestId: req.requestId, bytes: new Uint8Array([9, 8, 7]) });
+                  self.emitMessage({ type: 'done', requestId: req.requestId });
+                })
+            });
+            return p;
+          }
+        }
+      };
 
-  try {
-    let directSignal = null;
-    let proxyConnectCount = 0;
-    const directClient = {
-      synthesizeStream({ signal }) {
-        directSignal = signal;
-        // Simulate a slow direct attempt stuck in clock sync / retry
-        return new Promise(() => {});
-      }
-    };
+      const EdgeAudioPlayer = require('../content/edge-player.js');
+      const player = new EdgeAudioPlayer({ chromeApi: mockChrome });
+      const port = player._createDirectStreamPort(directClient);
+      const events = [];
+      const donePromise = new Promise((resolve) => {
+        port.onMessage.addListener((ev) => {
+          events.push(ev.type);
+          if (ev.type === 'done') resolve();
+        });
+      });
+
+      port.postMessage({ text: 'fast failover', voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 });
+      assert.ok(directSignal && !directSignal.aborted);
+      assert.equal(proxyConnectCount, 0);
+
+      emitBingCsp();
+
+      assert.equal(directSignal.aborted, true, 'CSP violation must immediately abort direct stream');
+      assert.equal(proxyConnectCount, 1, 'CSP violation must immediately switch to background proxy');
+      assert.equal(player.useBackgroundProxy, true);
+      await donePromise;
+      assert.ok(events.includes('proxy_fallback'));
+      assert.ok(events.includes('audio'));
+      assert.ok(events.includes('done'));
+    }));
+
+  it('TTFA-2: _fetchSynthesis (prefetch) fails over immediately on securitypolicyviolation and on WS_CONNECT_ERROR', () =>
+    withWindowSpvHarness(async ({ emitBingCsp }) => {
+      let proxyCalls = 0;
+      const mockChrome = {
+        runtime: {
+          connect({ name }) {
+            assert.equal(name, 'cr-edge-tts');
+            proxyCalls += 1;
+            return createFakePort(name, {
+              onPostMessage: (req, self) =>
+                queueMicrotask(() => {
+                  self.emitMessage({ type: 'audio', requestId: req.requestId, bytes: new Uint8Array([4, 5, 6]) });
+                  self.emitMessage({ type: 'done', requestId: req.requestId });
+                })
+            });
+          }
+        }
+      };
+
+      const EdgeAudioPlayer = require('../content/edge-player.js');
+      let directAbort1 = null;
+      const player1 = new EdgeAudioPlayer({ chromeApi: mockChrome });
+      player1._directClient = {
+        synthesize({ signal }) {
+          directAbort1 = signal;
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+      };
+
+      const p1 = player1._fetchSynthesis('resilient', { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 }, { prefetch: true });
+      assert.ok(directAbort1 && !directAbort1.aborted);
+      emitBingCsp();
+      const res1 = await p1;
+      assert.equal(directAbort1.aborted, true, 'CSP violation must abort pending direct prefetch');
+      assert.equal(player1.useBackgroundProxy, true);
+      assert.deepEqual(Array.from(res1.audioBytes), [4, 5, 6]);
+      assert.equal(proxyCalls, 1);
+
+      const player2 = new EdgeAudioPlayer({ chromeApi: mockChrome });
+      player2._directClient = {
+        synthesize: () => Promise.reject(Object.assign(new Error('WS failed'), { code: 'WS_CONNECT_ERROR', offline: true }))
+      };
+      const res2 = await player2._fetchSynthesis('ephemeral', { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 }, { prefetch: true });
+      assert.equal(player2.useBackgroundProxy, true);
+      assert.deepEqual(Array.from(res2.audioBytes), [4, 5, 6]);
+      assert.equal(proxyCalls, 2);
+    }));
+
+  it('P2-7: _synthesizeViaBackgroundProxy times out via proxyTimeoutMs watchdog, disconnects port, and clears timer on settle', async () => {
+    const EdgeAudioPlayer = require('../content/edge-player.js');
+    let disconnectCount = 0;
+    let msgListener = null;
+
     const mockChrome = {
       runtime: {
-        connect({ name }) {
-          assert.equal(name, 'cr-edge-tts');
-          proxyConnectCount += 1;
-          let onMsg = null;
-          return {
-            onMessage: { addListener: (fn) => (onMsg = fn) },
-            onDisconnect: { addListener() {} },
-            disconnect() {},
-            postMessage(req) {
-              queueMicrotask(() => {
-                onMsg({ type: 'audio', requestId: req.requestId, bytes: new Uint8Array([9, 8, 7]) });
-                onMsg({ type: 'done', requestId: req.requestId });
-              });
-            }
-          };
-        }
+        connect: () => ({
+          onMessage: { addListener: (fn) => { msgListener = fn; } },
+          onDisconnect: { addListener: () => {} },
+          postMessage: () => {},
+          disconnect: () => { disconnectCount += 1; }
+        })
       }
     };
 
-    const EdgeAudioPlayer = require('../content/edge-player.js');
-    const player = new EdgeAudioPlayer({ chromeApi: mockChrome });
-    const port = player._createDirectStreamPort(directClient);
-    const events = [];
-    const donePromise = new Promise((resolve) => {
-      port.onMessage.addListener((ev) => {
-        events.push(ev.type);
-        if (ev.type === 'done') resolve();
-      });
+    // Case 1: Port hangs -> proxyTimeoutMs fires, disconnects port, rejects with PROXY_TIMEOUT
+    const player = new EdgeAudioPlayer({ chromeApi: mockChrome, proxyTimeoutMs: 40 });
+    assert.equal(player.proxyTimeoutMs, 40);
+    await assert.rejects(
+      () =>
+        player._synthesizeViaBackgroundProxy({
+          text: 'hanging synthesis',
+          voice: 'en-US-JennyNeural',
+          rate: 1.0,
+          pitch: 1.0
+        }),
+      (err) => {
+        assert.equal(err.code, 'PROXY_TIMEOUT');
+        assert.equal(err.offline, true);
+        assert.match(err.message, /timed out/i);
+        return true;
+      }
+    );
+    assert.equal(disconnectCount, 1, 'Timeout must disconnect hung proxyPort');
+
+    // Case 2: Done arrives before timeout -> resolves cleanly and does not trigger timeout error
+    disconnectCount = 0;
+    const mockChromeFast = {
+      runtime: {
+        connect: () => ({
+          onMessage: { addListener: (fn) => { msgListener = fn; } },
+          onDisconnect: { addListener: () => {} },
+          postMessage: (req) => {
+            setTimeout(() => {
+              msgListener({ type: 'audio', requestId: req.requestId, bytes: new Uint8Array([9, 8]) });
+              msgListener({ type: 'done', requestId: req.requestId });
+            }, 5);
+          },
+          disconnect: () => { disconnectCount += 1; }
+        })
+      }
+    };
+    const playerFast = new EdgeAudioPlayer({ chromeApi: mockChromeFast, proxyTimeoutMs: 60 });
+    const res = await playerFast._synthesizeViaBackgroundProxy({
+      text: 'fast synthesis',
+      voice: 'en-US-JennyNeural',
+      rate: 1.0,
+      pitch: 1.0
     });
-
-    port.postMessage({ text: 'fast failover', voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 });
-    assert.ok(directSignal && !directSignal.aborted);
-    assert.equal(proxyConnectCount, 0);
-
-    // Fire CSP violation immediately (while directClient is still hanging in retry/clock-sync)
-    for (const fn of [...(winListeners.securitypolicyviolation || [])]) {
-      fn({
-        violatedDirective: 'connect-src',
-        blockedURI: 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
-      });
-    }
-
-    assert.equal(directSignal.aborted, true, 'CSP violation must immediately abort direct stream');
-    assert.equal(proxyConnectCount, 1, 'CSP violation must immediately switch to background proxy');
-    assert.equal(player.useBackgroundProxy, true);
-    await donePromise;
-    assert.ok(events.includes('proxy_fallback'));
-    assert.ok(events.includes('audio'));
-    assert.ok(events.includes('done'));
-  } finally {
-    global.window = prevWin;
-    global.document = prevDoc;
-  }
+    assert.deepEqual(Array.from(res.audioBytes), [9, 8]);
+    assert.equal(disconnectCount, 1);
+    await sleep(70); // ensure cleared timer does not fire after settle
   });
 
-  it('TTFA-2: _fetchSynthesis (prefetch) fails over immediately on securitypolicyviolation and on WS_CONNECT_ERROR', async () => {
-  const winListeners = {};
-  const prevWin = global.window;
-  const prevDoc = global.document;
-  global.window = {
-    addEventListener(evt, fn) {
-      (winListeners[evt] = winListeners[evt] || []).push(fn);
-    },
-    removeEventListener(evt, fn) {
-      if (winListeners[evt]) winListeners[evt] = winListeners[evt].filter((f) => f !== fn);
-    }
-  };
-  global.document = undefined;
-
-  try {
-    let proxyCalls = 0;
-    const mockChrome = {
-      runtime: {
-        connect({ name }) {
-          assert.equal(name, 'cr-edge-tts');
-          proxyCalls += 1;
-          let onMsg = null;
-          return {
-            onMessage: { addListener: (fn) => (onMsg = fn) },
-            onDisconnect: { addListener() {} },
-            disconnect() {},
-            postMessage(req) {
-              queueMicrotask(() => {
-                onMsg({ type: 'audio', requestId: req.requestId, bytes: new Uint8Array([4, 5, 6]) });
-                onMsg({ type: 'done', requestId: req.requestId });
-              });
-            }
-          };
-        }
-      }
-    };
-
-    // Case A: CSP violation arrives while directClient.synthesize is still pending
+  it('R2 P1-4: _speakStreaming background proxy enforces idle timeout, resets on audio/boundary, enforces total timeout, and clears timers on exit', async () => {
     const EdgeAudioPlayer = require('../content/edge-player.js');
-    let directAbort1 = null;
-    const player1 = new EdgeAudioPlayer({ chromeApi: mockChrome });
-    player1._directClient = {
-      synthesize({ signal }) {
-        directAbort1 = signal;
-        return new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => {
-            const err = new Error('Aborted');
-            err.name = 'AbortError';
-            reject(err);
-          });
-        });
+
+    // Case 1: Idle timeout fires when background proxy port stalls before done
+    let disconnectCount1 = 0;
+    const mockChromeIdle = {
+      runtime: {
+        connect: () => ({
+          onMessage: { addListener: () => {} },
+          onDisconnect: { addListener: () => {} },
+          postMessage: () => {},
+          disconnect: () => { disconnectCount1 += 1; }
+        })
       }
     };
+    const p1 = new EdgeAudioPlayer({
+      chromeApi: mockChromeIdle,
+      proxyStreamIdleTimeoutMs: 40,
+      proxyTimeoutMs: 200
+    });
+    assert.equal(p1.proxyStreamIdleTimeoutMs, 40);
+    p1.useBackgroundProxy = true;
+    const err1 = await new Promise((resolve) => {
+      p1.speak(
+        'stalled proxy stream',
+        { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 },
+        { onError: (e) => resolve(e) }
+      );
+    });
+    assert.equal(err1.offline, true);
+    assert.equal(err1.code, 'PROXY_TIMEOUT');
+    assert.match(err1.message, /idle|timeout|timed out/i);
+    assert.equal(disconnectCount1, 1, 'Idle timeout must disconnect stalled background proxy port');
 
-    const p1 = player1._fetchSynthesis(
-      'resilient',
-      { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 },
-      { prefetch: true }
-    );
-    assert.ok(directAbort1 && !directAbort1.aborted);
-    for (const fn of [...(winListeners.securitypolicyviolation || [])]) {
-      fn({
-        violatedDirective: 'connect-src',
-        blockedURI: 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
-      });
-    }
-    const res1 = await p1;
-    assert.equal(directAbort1.aborted, true, 'CSP violation must abort pending direct prefetch');
-    assert.equal(player1.useBackgroundProxy, true);
-    assert.deepEqual(Array.from(res1.audioBytes), [4, 5, 6]);
-    assert.equal(proxyCalls, 1);
-
-    // Case B: directClient.synthesize rejects with WS_CONNECT_ERROR -> falls back to proxy
-    const player2 = new EdgeAudioPlayer({ chromeApi: mockChrome });
-    player2._directClient = {
-      synthesize() {
-        const err = new Error('WS failed');
-        err.code = 'WS_CONNECT_ERROR';
-        err.offline = true;
-        return Promise.reject(err);
+    // Case 2: audio/boundary messages reset idle timer, but total proxyTimeoutMs still triggers
+    let disconnectCount2 = 0;
+    let msgListener2 = null;
+    let reqId2 = null;
+    const mockChromeTotal = {
+      runtime: {
+        connect: () => ({
+          onMessage: { addListener: (fn) => { msgListener2 = fn; } },
+          onDisconnect: { addListener: () => {} },
+          postMessage: (req) => { reqId2 = req.requestId; },
+          disconnect: () => { disconnectCount2 += 1; }
+        })
       }
     };
-    const res2 = await player2._fetchSynthesis(
-      'ephemeral',
+    const p2 = new EdgeAudioPlayer({
+      chromeApi: mockChromeTotal,
+      proxyStreamIdleTimeoutMs: 45,
+      proxyTimeoutMs: 110
+    });
+    p2.useBackgroundProxy = true;
+    let err2 = null;
+    const err2Promise = new Promise((resolve) => {
+      p2.speak(
+        'slow trickling stream',
+        { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 },
+        {
+          onError: (e) => {
+            err2 = e;
+            resolve(e);
+          }
+        }
+      );
+    });
+    // Send audio & boundary every 25ms (< 45ms idle timeout) so idle timer keeps resetting
+    const trickle = setInterval(() => {
+      if (msgListener2 && !err2) {
+        msgListener2({ type: 'audio', requestId: reqId2, bytes: new Uint8Array([1, 2]) });
+        msgListener2({ type: 'boundary', requestId: reqId2, offsetMs: 10, charIndex: 0, length: 4 });
+      }
+    }, 25);
+    const totalTimeoutErr = await err2Promise;
+    clearInterval(trickle);
+    assert.equal(totalTimeoutErr.offline, true);
+    assert.equal(totalTimeoutErr.code, 'PROXY_TIMEOUT');
+    assert.equal(disconnectCount2, 1, 'Total timeout must disconnect proxy port');
+
+    // Case 3: Normal done / error / onDisconnect / stop clear both timers (no late PROXY_TIMEOUT)
+    let msgListener3 = null;
+    let discListener3 = null;
+    const mockChromeClean = {
+      runtime: {
+        connect: () => ({
+          onMessage: { addListener: (fn) => { msgListener3 = fn; } },
+          onDisconnect: { addListener: (fn) => { discListener3 = fn; } },
+          postMessage: () => {},
+          disconnect: () => {}
+        })
+      }
+    };
+    const p3 = new EdgeAudioPlayer({
+      chromeApi: mockChromeClean,
+      proxyStreamIdleTimeoutMs: 30,
+      proxyTimeoutMs: 50
+    });
+    p3.useBackgroundProxy = true;
+    let lateErr = null;
+    // 3a: stop() clears timers
+    await p3.speak('stop test', { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 }, { onError: (e) => (lateErr = e) });
+    p3.stop();
+    await sleep(65);
+    assert.equal(lateErr, null, 'stop() must clear proxy stream timers');
+
+    // 3b: error clears timers
+    const errs3b = [];
+    await p3.speak('err test', { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 }, { onError: (e) => errs3b.push(e) });
+    msgListener3({ type: 'error', offline: false, error: 'boom' });
+    await sleep(65);
+    assert.equal(errs3b.length, 1);
+    assert.equal(errs3b[0].message, 'boom');
+
+    // 3c: onDisconnect clears timers
+    const errs3c = [];
+    await p3.speak('disc test', { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 }, { onError: (e) => errs3c.push(e) });
+    discListener3();
+    await sleep(65);
+    assert.equal(errs3c.length, 1);
+    assert.match(errs3c[0].message, /disconnected/i);
+
+    // 3d: done clears timers
+    let doneEnded = false;
+    const errs3d = [];
+    await p3.speak(
+      'done test',
       { voice: 'en-US-JennyNeural', rate: 1.0, pitch: 1.0 },
-      { prefetch: true }
+      { onEnd: () => (doneEnded = true), onError: (e) => errs3d.push(e) }
     );
-    assert.equal(player2.useBackgroundProxy, true);
-    assert.deepEqual(Array.from(res2.audioBytes), [4, 5, 6]);
-    assert.equal(proxyCalls, 2);
-  } finally {
-    global.window = prevWin;
-    global.document = prevDoc;
-  }
+    msgListener3({ type: 'done' });
+    await sleep(65);
+    assert.equal(doneEnded, true);
+    assert.equal(errs3d.length, 0);
   });
 });
