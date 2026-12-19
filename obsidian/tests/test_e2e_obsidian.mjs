@@ -68,10 +68,13 @@ function createMockCm6View(docText, selFrom = 0, selTo = 0) {
     },
     dispatch(trSpec) {
       dispatches.push(trSpec);
-      // Apply effects to real EditorState so readerHighlightField computes real DecorationSet
-      const effects = Array.isArray(trSpec.effects)
-        ? trSpec.effects.filter((e) => e && e.is)
-        : [];
+      // Apply effects (both single StateEffect and StateEffect[] as in real CM6)
+      const rawEffects = Array.isArray(trSpec.effects)
+        ? trSpec.effects
+        : trSpec.effects
+          ? [trSpec.effects]
+          : [];
+      const effects = rawEffects.filter((e) => e && e.is);
       state = state.update({ effects }).state;
     },
     getDecorations() {
@@ -417,4 +420,106 @@ test('E2E-3: Serialized settings persistence + sanitization + controller cache i
   assert.equal(persisted.rate, 1.5);
   assert.equal(clearPrefetchCount, 0);
   controller.dispose();
+});
+
+test('E2E-4: CM6 full playback completion -> finished status & decoration clear -> togglePause replay from sentence 0', () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const winListeners = new Map();
+  globalThis.document = {
+    documentElement: {
+      attrs: {},
+      setAttribute(k, v) {
+        this.attrs[k] = v;
+      },
+      removeAttribute(k) {
+        delete this.attrs[k];
+      }
+    },
+    body: { classList: { contains: () => true } }
+  };
+  globalThis.window = {
+    addEventListener(ev, fn) {
+      winListeners.set(ev, fn);
+    },
+    removeEventListener(ev, fn) {
+      if (winListeners.get(ev) === fn) winListeners.delete(ev);
+    }
+  };
+
+  try {
+    const md = '第一句测试。第二句结尾。';
+    const cmView = createMockCm6View(md, 0, md.length);
+    const mdView = {
+      getMode: () => 'source',
+      file: { path: 'notes/e2e-finish.md' },
+      editor: { cm: cmView, getValue: () => md, getSelection: () => md }
+    };
+    const app = { workspace: { getActiveViewOfType: () => mdView } };
+    const statusHistory = [];
+    const speakCalls = [];
+    const ui = createStubUI();
+    const cm6Highlighter = new CM6Highlighter();
+
+    const controller = new ObsidianReaderController({
+      app,
+      settings: createDefaultSettings(),
+      onSaveSettings: async () => {},
+      onStatusChange: (st) => statusHistory.push({ ...st }),
+      deps: {
+        edgeDirectClient: { getVoices: () => [], probeConnection: async () => ({ ok: true }) },
+        edgePlayer: {
+          setVolume() {},
+          stop() {},
+          prefetch() {},
+          clearPrefetchCache() {},
+          suspend() {},
+          dispose() {},
+          speak(text, _opts, cbs) {
+            speakCalls.push({ text, cbs });
+          }
+        },
+        systemPlayer: { getVoices: () => [], onVoicesChanged: () => () => {}, stop() {} },
+        cm6Highlighter,
+        previewHighlighter: {
+          applyTheme() {},
+          setAutoCenter() {},
+          startWatchingUserScroll() {},
+          stopWatchingUserScroll() {},
+          clear() {}
+        },
+        ui
+      }
+    });
+
+    controller.startReadFromSelection(true);
+    assert.equal(speakCalls.length, 1);
+    assert.equal(cmView.getDecorations().length, 1);
+    assert.equal(winListeners.has('wheel'), true, 'scroll watcher should be active during playback');
+
+    // Finish both sentences
+    speakCalls[0].cbs.onEnd();
+    assert.equal(speakCalls.length, 2);
+    speakCalls[1].cbs.onEnd();
+
+    // After finish: decorations cleared, wheel listener removed, finished=true emitted
+    assert.equal(cmView.getDecorations().length, 0, 'CM6 decorations should be cleared on finish');
+    assert.equal(winListeners.has('wheel'), false, 'wheel listener must be removed on finish');
+    const lastStatus = statusHistory[statusHistory.length - 1];
+    assert.equal(lastStatus.active, true);
+    assert.equal(lastStatus.isPlaying, false);
+    assert.equal(lastStatus.finished, true);
+
+    // Replay via togglePause() restarts from sentence 0 and restores CM6 highlight & wheel watcher
+    controller.togglePause();
+    assert.equal(speakCalls.length, 3);
+    assert.equal(speakCalls[2].text, '第一句测试。');
+    assert.equal(cmView.getDecorations().length, 1, 'CM6 highlight must be restored on replay');
+    assert.equal(winListeners.has('wheel'), true, 'wheel listener must be re-attached on replay');
+
+    controller.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });

@@ -18,8 +18,24 @@ import {
   MarkdownSentence
 } from './markdown-extractor';
 import { CM6Highlighter } from './cm6-highlighter';
+import {
+  createPreviewRangeBuilder,
+  createSelectionFromRange,
+  extractPreviewContinuation,
+  extractPreviewElementsOrFull,
+  getPreviewContainer,
+  PreviewRangeBuilder
+} from './preview-extractor';
 import { ObsidianReaderSettings } from './settings';
 import { isLocalOllamaUrl } from './settings-helpers';
+
+export interface PlaybackStatus {
+  active: boolean;
+  isPlaying: boolean;
+  currentIndex: number;
+  total: number;
+  finished: boolean;
+}
 
 export interface ObsidianReaderControllerDeps {
   edgeDirectClient?: any;
@@ -35,12 +51,7 @@ interface PlayableSentence {
   mode: 'cm6' | 'preview' | 'summary';
   cm6Sentence?: MarkdownSentence;
   previewSentence?: any;
-  previewBuildRanges?: (
-    start: number,
-    end: number,
-    sentence?: any,
-    sentenceIdx?: number
-  ) => Range[];
+  previewBuildRanges?: PreviewRangeBuilder;
 }
 
 interface SummaryArchive {
@@ -48,6 +59,7 @@ interface SummaryArchive {
   title: string;
   sentences: string[];
   currentIndex: number;
+  finished: boolean;
 }
 
 const EDGE_BACKOFF_MS = [30_000, 120_000, 600_000];
@@ -73,9 +85,6 @@ function looksLikeForeignText(text: string): boolean {
   return latinOrKana >= 12 && cjkCount / cleaned.length < 0.25;
 }
 
-const PREVIEW_NON_CONTENT_SELECTOR =
-  '.mod-header, .metadata-container, .frontmatter, .frontmatter-container, .mod-footer, .embedded-backlinks';
-
 function getCm6View(mdView: MarkdownView): EditorView | null {
   const anyView: any = mdView;
   const editor: any = anyView && anyView.editor;
@@ -88,66 +97,11 @@ function getCm6View(mdView: MarkdownView): EditorView | null {
   return null;
 }
 
-function getPreviewContainer(mdView: MarkdownView): HTMLElement | null {
-  const container = mdView.previewMode?.containerEl;
-  if (!container) return null;
-  if (typeof container.querySelector === 'function') {
-    const sizer =
-      container.querySelector('.markdown-preview-sizer') ||
-      container.querySelector('.markdown-preview-view');
-    if (sizer) return sizer as HTMLElement;
-  }
-  return container;
-}
-
-function isPreviewChromeBlock(el: any): boolean {
-  if (!el || el.nodeType !== 1) return true;
-  if (typeof el.matches === 'function') {
-    try {
-      if (el.matches(PREVIEW_NON_CONTENT_SELECTOR)) return true;
-    } catch {
-      // Ignore invalid selector in stub environments
-    }
-  }
-  const cls = typeof el.className === 'string' ? el.className : '';
-  return /\b(mod-header|metadata-container|frontmatter|frontmatter-container|mod-footer|embedded-backlinks)\b/.test(
-    cls
-  );
-}
-
-function collectPreviewContentElements(
-  previewRoot: HTMLElement,
-  startTarget?: Node | null
-): HTMLElement[] {
-  const rawChildren = Array.from(previewRoot.childNodes || []).filter(
-    (n: any) => n && n.nodeType === 1 && !isPreviewChromeBlock(n)
-  ) as HTMLElement[];
-
-  if (!startTarget || rawChildren.length === 0) {
-    return rawChildren;
-  }
-
-  const startIdx = rawChildren.findIndex(
-    (child) =>
-      child === startTarget ||
-      (typeof child.contains === 'function' && child.contains(startTarget))
-  );
-  if (startIdx >= 0) {
-    return rawChildren.slice(startIdx);
-  }
-  return rawChildren;
-}
-
 export class ObsidianReaderController {
   private readonly app: App;
   private settings: ObsidianReaderSettings;
   private readonly onSaveSettings: (patch: Partial<ObsidianReaderSettings>) => Promise<void>;
-  private readonly onStatusChange: (status: {
-    active: boolean;
-    isPlaying: boolean;
-    currentIndex: number;
-    total: number;
-  }) => void;
+  private readonly onStatusChange: (status: PlaybackStatus) => void;
 
   private readonly edgeDirectClient: any;
   private readonly edgePlayer: any;
@@ -162,12 +116,17 @@ export class ObsidianReaderController {
   private isActive = false;
   private isPlaying = false;
   private isPaused = false;
+  private isFinished = false;
   private sessionSeq = 0;
+  private utteranceSeq = 0;
 
   private activeMode: 'cm6' | 'preview' | 'summary' = 'cm6';
   private activeCm6View: EditorView | null = null;
   private activeNoteMarkdown = '';
   private activeRangeEnd = 0;
+  private previewContainerEl: HTMLElement | null = null;
+  private previewEndNode: Node | null = null;
+  private previewEndOffset = 0;
   private hasContinuedToEnd = false;
 
   // Edge circuit-breaker state (matches Chrome Reader 30s -> 2m -> 10m backoff)
@@ -198,12 +157,7 @@ export class ObsidianReaderController {
     app: App;
     settings: ObsidianReaderSettings;
     onSaveSettings: (patch: Partial<ObsidianReaderSettings>) => Promise<void>;
-    onStatusChange?: (status: {
-      active: boolean;
-      isPlaying: boolean;
-      currentIndex: number;
-      total: number;
-    }) => void;
+    onStatusChange?: (status: PlaybackStatus) => void;
     deps?: ObsidianReaderControllerDeps;
   }) {
     this.app = opts.app;
@@ -429,6 +383,7 @@ export class ObsidianReaderController {
       }
       this.pendingSelectionText = normalized;
       this.pendingSelectionRange = { from: mainSel.from, to: mainSel.to };
+      this.pendingDomRange = null;
       this.pendingViewMode = 'cm6';
       this.pendingFilePath = filePath;
 
@@ -497,17 +452,13 @@ export class ObsidianReaderController {
     return this.isActive || this.llmAbortController !== null;
   }
 
-  public getPlaybackStatus(): {
-    active: boolean;
-    isPlaying: boolean;
-    currentIndex: number;
-    total: number;
-  } {
+  public getPlaybackStatus(): PlaybackStatus {
     return {
       active: this.isActive,
       isPlaying: this.isPlaying,
       currentIndex: this.currentIndex,
-      total: this.sentences.length
+      total: this.sentences.length,
+      finished: this.isFinished
     };
   }
 
@@ -604,6 +555,7 @@ export class ObsidianReaderController {
     const domSel = typeof window !== 'undefined' ? window.getSelection() : null;
     let extracted: any = null;
     let usedNativeSelection = false;
+    let activeSelectionRange: Range | null = null;
 
     if (domSel && !domSel.isCollapsed && domSel.rangeCount > 0) {
       const r = domSel.getRangeAt(0);
@@ -613,20 +565,19 @@ export class ObsidianReaderController {
       ) {
         extracted = ChromeReaderExtractor.extractFromSelection(domSel, this.settings);
         usedNativeSelection = true;
+        activeSelectionRange = typeof r.cloneRange === 'function' ? r.cloneRange() : r;
       }
     } else if (
       savedPendingDomRange &&
       typeof previewContainer.contains === 'function' &&
       previewContainer.contains(savedPendingDomRange.commonAncestorContainer)
     ) {
-      const fakeSavedSel = {
-        isCollapsed: false,
-        rangeCount: 1,
-        getRangeAt: () => savedPendingDomRange,
-        toString: () => ''
-      };
-      extracted = ChromeReaderExtractor.extractFromSelection(fakeSavedSel, this.settings);
+      extracted = ChromeReaderExtractor.extractFromSelection(
+        createSelectionFromRange(savedPendingDomRange, ''),
+        this.settings
+      );
       usedNativeSelection = true;
+      activeSelectionRange = savedPendingDomRange;
     }
 
     if (!extracted || !extracted.sentences || extracted.sentences.length === 0) {
@@ -634,7 +585,9 @@ export class ObsidianReaderController {
         new Notice('请先选中需要朗读的文本');
         return;
       }
-      extracted = this.extractPreviewElementsOrFull(previewContainer, null);
+      extracted = extractPreviewElementsOrFull(previewContainer, null, this.settings);
+      usedNativeSelection = false;
+      activeSelectionRange = null;
     }
 
     if (!extracted || !extracted.sentences || extracted.sentences.length === 0) {
@@ -650,7 +603,12 @@ export class ObsidianReaderController {
       }
     }
 
-    this.startPreviewSessionFromExtracted(extracted);
+    this.startPreviewSessionFromExtracted(extracted, {
+      previewContainer,
+      endNode: activeSelectionRange ? activeSelectionRange.endContainer : null,
+      endOffset: activeSelectionRange ? activeSelectionRange.endOffset : 0,
+      alreadyAtEnd: !usedNativeSelection
+    });
   }
 
   public startReadFromPreviewTarget(targetNode: Node | null): void {
@@ -667,13 +625,18 @@ export class ObsidianReaderController {
       return;
     }
 
-    const extracted = this.extractPreviewElementsOrFull(previewContainer, targetNode);
+    const extracted = extractPreviewElementsOrFull(previewContainer, targetNode, this.settings);
     if (!extracted || !extracted.sentences || extracted.sentences.length === 0) {
       new Notice('当前位置之后没有可朗读的正文内容');
       return;
     }
 
-    this.startPreviewSessionFromExtracted(extracted);
+    this.startPreviewSessionFromExtracted(extracted, {
+      previewContainer,
+      endNode: null,
+      endOffset: 0,
+      alreadyAtEnd: true
+    });
   }
 
   public async startLlmTask(
@@ -792,7 +755,8 @@ export class ObsidianReaderController {
             task,
             title,
             sentences: this.sentences.map((s) => s.text),
-            currentIndex: this.currentIndex
+            currentIndex: this.currentIndex,
+            finished: false
           };
 
           if (!playbackStarted) {
@@ -861,6 +825,8 @@ export class ObsidianReaderController {
         // Playback had caught up to stream before final flush
         this.isPlaying = true;
         this.playCurrentSentence(seq);
+      } else if (!this.isPlaying && !this.isPaused && this.currentIndex >= this.sentences.length) {
+        this.finishReading();
       }
     } catch (err: any) {
       if (seq !== this.sessionSeq) return;
@@ -875,7 +841,7 @@ export class ObsidianReaderController {
         this.llmStreamingDone = true;
         this.ui.updateSummaryStreamingPreview('');
         if (!this.isPlaying && !this.isPaused && this.currentIndex >= this.sentences.length) {
-          this.stop();
+          this.finishReading();
         }
       }
     }
@@ -887,12 +853,14 @@ export class ObsidianReaderController {
       return;
     }
     const archive = this.lastSummaryArchive;
+    const wasFinished = Boolean(archive.finished);
     this.stop();
     this.sessionSeq += 1;
     const seq = this.sessionSeq;
     this.isActive = true;
-    this.isPlaying = true;
-    this.isPaused = false;
+    this.isPlaying = !wasFinished;
+    this.isPaused = wasFinished;
+    this.isFinished = wasFinished;
     this.activeMode = 'summary';
     this.llmStreamingDone = true;
     this.sentences = archive.sentences.map((text) => ({ text, mode: 'summary' }));
@@ -903,9 +871,19 @@ export class ObsidianReaderController {
     this.ui.showSummaryContent({
       title: archive.title,
       sentences: archive.sentences,
-      activeIndex: this.currentIndex
+      activeIndex: wasFinished ? -1 : this.currentIndex
     });
-    this.playCurrentSentence(seq);
+    if (wasFinished) {
+      this.ui.updatePlaybackState({
+        isPlaying: false,
+        currentIndex: this.currentIndex,
+        total: this.sentences.length,
+        skippedStats: this.skippedStats
+      });
+      this.emitStatus();
+    } else {
+      this.playCurrentSentence(seq);
+    }
   }
 
   public togglePause(): void {
@@ -927,6 +905,11 @@ export class ObsidianReaderController {
       });
       this.emitStatus();
     } else {
+      if (this.isFinished) {
+        this.isFinished = false;
+        this.currentIndex = 0;
+        this.ensureActiveHighlighterReady();
+      }
       this.isPlaying = true;
       this.isPaused = false;
       this.playCurrentSentence(this.sessionSeq);
@@ -935,7 +918,12 @@ export class ObsidianReaderController {
 
   public prevSentence(): void {
     if (!this.isActive || this.sentences.length === 0) return;
+    const wasFinished = this.isFinished;
+    this.isFinished = false;
     this.currentIndex = Math.max(0, this.currentIndex - 1);
+    if (wasFinished) {
+      this.ensureActiveHighlighterReady();
+    }
     this.isPlaying = true;
     this.isPaused = false;
     this.playCurrentSentence(this.sessionSeq);
@@ -943,10 +931,16 @@ export class ObsidianReaderController {
 
   public nextSentence(): void {
     if (!this.isActive || this.sentences.length === 0) return;
+    const wasFinished = this.isFinished;
     if (this.currentIndex + 1 >= this.sentences.length) {
       if (!this.tryContinueReading()) return;
+      this.currentIndex = Math.min(this.sentences.length - 1, this.currentIndex + 1);
     } else {
       this.currentIndex += 1;
+    }
+    this.isFinished = false;
+    if (wasFinished) {
+      this.ensureActiveHighlighterReady();
     }
     this.isPlaying = true;
     this.isPaused = false;
@@ -955,8 +949,13 @@ export class ObsidianReaderController {
 
   public jumpToIndex(index: number): void {
     if (!this.isActive || this.sentences.length === 0) return;
+    const wasFinished = this.isFinished;
+    this.isFinished = false;
     const clamped = Math.max(0, Math.min(index, this.sentences.length - 1));
     this.currentIndex = clamped;
+    if (wasFinished) {
+      this.ensureActiveHighlighterReady();
+    }
     this.isPlaying = true;
     this.isPaused = false;
     this.playCurrentSentence(this.sessionSeq);
@@ -964,6 +963,7 @@ export class ObsidianReaderController {
 
   public replaySummaryFrom(index: number): void {
     if (this.activeMode !== 'summary' || this.sentences.length === 0) return;
+    this.isFinished = false;
     const clamped = Math.max(0, Math.min(index, this.sentences.length - 1));
     this.currentIndex = clamped;
     this.isPlaying = true;
@@ -1002,11 +1002,16 @@ export class ObsidianReaderController {
     this.isActive = false;
     this.isPlaying = false;
     this.isPaused = false;
+    this.isFinished = false;
     this.sentences = [];
+    this.skippedStats = {};
     this.currentIndex = 0;
     this.activeCm6View = null;
     this.activeNoteMarkdown = '';
     this.activeRangeEnd = 0;
+    this.previewContainerEl = null;
+    this.previewEndNode = null;
+    this.previewEndOffset = 0;
     this.hasContinuedToEnd = false;
 
     this.ui.hideSummaryCard();
@@ -1016,6 +1021,7 @@ export class ObsidianReaderController {
 
   public dispose(): void {
     this.stop();
+    this.clearPendingSelection();
     if (this.unsubscribeVoicesChanged) {
       this.unsubscribeVoicesChanged();
       this.unsubscribeVoicesChanged = null;
@@ -1037,76 +1043,43 @@ export class ObsidianReaderController {
     this.pendingFilePath = null;
   }
 
-  private extractPreviewElementsOrFull(
-    previewContainer: HTMLElement,
-    startTarget: Node | null
-  ): any {
-    const contentEls = collectPreviewContentElements(previewContainer, startTarget);
-    if (
-      contentEls.length > 0 &&
-      typeof ChromeReaderExtractor.extractFromElements === 'function'
-    ) {
-      const res = ChromeReaderExtractor.extractFromElements(contentEls, this.settings);
-      if (res && res.sentences && res.sentences.length > 0) {
-        return res;
-      }
+  private ensureActiveHighlighterReady(): void {
+    if (this.activeMode === 'cm6') {
+      this.cm6Highlighter.applyTheme(this.settings.highlightTheme);
+      this.cm6Highlighter.setAutoCenter(this.settings.autoCenter);
+      this.cm6Highlighter.startWatchingUserScroll();
+    } else if (this.activeMode === 'preview') {
+      this.previewHighlighter.applyTheme(this.settings.highlightTheme);
+      this.previewHighlighter.setAutoCenter(this.settings.autoCenter);
+      this.previewHighlighter.startWatchingUserScroll();
     }
-
-    const fullRange = document.createRange();
-    fullRange.selectNodeContents(previewContainer);
-    const fakeSel = {
-      isCollapsed: false,
-      rangeCount: 1,
-      getRangeAt: () => fullRange,
-      toString: () => previewContainer.textContent || ''
-    };
-    return ChromeReaderExtractor.extractFromSelection(fakeSel, this.settings);
   }
 
-  private startPreviewSessionFromExtracted(extracted: any): void {
+  private mergeSkippedStats(stats?: Record<string, number> | null): void {
+    for (const [k, v] of Object.entries(stats || {})) {
+      this.skippedStats[k] = (this.skippedStats[k] || 0) + (Number(v) || 0);
+    }
+  }
+
+  private startPreviewSessionFromExtracted(
+    extracted: any,
+    meta: {
+      previewContainer: HTMLElement;
+      endNode: Node | null;
+      endOffset: number;
+      alreadyAtEnd: boolean;
+    }
+  ): void {
     const segments = Array.isArray(extracted.segments) ? extracted.segments : [];
     const allSentences = Array.isArray(extracted.sentences) ? extracted.sentences : [];
-    const relocatedCache = new WeakMap<object, any[]>();
-
-    const buildRanges = (
-      start: number,
-      end: number,
-      sentence?: any,
-      sentenceIdx?: number
-    ): Range[] => {
-      let ranges: Range[] = ChromeReaderExtractor.buildDomRanges(segments, start, end);
-      if (ranges.length > 0 || !sentence) return ranges;
-
-      // Fallback when Obsidian Reading View virtualizes / re-renders sections while scrolling
-      const cached = relocatedCache.get(sentence);
-      if (cached && cached.some((seg) => seg && seg.node && seg.node.isConnected)) {
-        ranges = ChromeReaderExtractor.buildDomRanges(cached, start, end);
-        if (ranges.length > 0) return ranges;
-      }
-
-      if (typeof ChromeReaderExtractor.relocateSentenceSegments === 'function') {
-        const idx = typeof sentenceIdx === 'number' ? sentenceIdx : allSentences.indexOf(sentence);
-        const prevText = idx > 0 && allSentences[idx - 1] ? allSentences[idx - 1].text : '';
-        const nextText =
-          idx >= 0 && idx + 1 < allSentences.length && allSentences[idx + 1]
-            ? allSentences[idx + 1].text
-            : '';
-        const nearY = typeof window !== 'undefined' ? (window.innerHeight || 0) / 2 : 400;
-        const relocated = ChromeReaderExtractor.relocateSentenceSegments(sentence, {
-          prevText,
-          nextText,
-          nearY
-        });
-        if (Array.isArray(relocated) && relocated.length > 0) {
-          relocatedCache.set(sentence, relocated);
-          return ChromeReaderExtractor.buildDomRanges(relocated, start, end);
-        }
-      }
-      return [];
-    };
+    const buildRanges = createPreviewRangeBuilder(segments, allSentences);
 
     this.beginPlaybackSession({
       mode: 'preview',
+      previewContainer: meta.previewContainer,
+      previewEndNode: meta.endNode,
+      previewEndOffset: meta.endOffset,
+      alreadyAtEnd: meta.alreadyAtEnd,
       skippedStats: extracted.skippedStats || {},
       sentences: allSentences.map((s: any) => ({
         text: s.text,
@@ -1134,6 +1107,10 @@ export class ObsidianReaderController {
     cm6View?: EditorView;
     noteMarkdown?: string;
     rangeEnd?: number;
+    previewContainer?: HTMLElement | null;
+    previewEndNode?: Node | null;
+    previewEndOffset?: number;
+    alreadyAtEnd?: boolean;
     skippedStats: Record<string, number>;
     sentences: PlayableSentence[];
   }): void {
@@ -1145,27 +1122,28 @@ export class ObsidianReaderController {
     this.activeCm6View = opts.cm6View || null;
     this.activeNoteMarkdown = opts.noteMarkdown || '';
     this.activeRangeEnd = opts.rangeEnd || 0;
-    this.hasContinuedToEnd = false;
+    if (opts.alreadyAtEnd) {
+      this.previewContainerEl = null;
+      this.previewEndNode = null;
+      this.previewEndOffset = 0;
+    } else {
+      this.previewContainerEl = opts.previewContainer || null;
+      this.previewEndNode = opts.previewEndNode || null;
+      this.previewEndOffset = opts.previewEndOffset || 0;
+    }
+    this.hasContinuedToEnd = Boolean(opts.alreadyAtEnd);
     this.skippedStats = opts.skippedStats || {};
     this.sentences = opts.sentences;
     this.currentIndex = 0;
     this.isActive = true;
     this.isPlaying = true;
     this.isPaused = false;
+    this.isFinished = false;
 
     this.ui.hideSummaryCard();
     this.ui.showPlayer();
     this.syncVoicesToUI();
-
-    if (opts.mode === 'cm6') {
-      this.cm6Highlighter.applyTheme(this.settings.highlightTheme);
-      this.cm6Highlighter.setAutoCenter(this.settings.autoCenter);
-      this.cm6Highlighter.startWatchingUserScroll();
-    } else {
-      this.previewHighlighter.applyTheme(this.settings.highlightTheme);
-      this.previewHighlighter.setAutoCenter(this.settings.autoCenter);
-      this.previewHighlighter.startWatchingUserScroll();
-    }
+    this.ensureActiveHighlighterReady();
 
     this.playCurrentSentence(seq);
   }
@@ -1241,8 +1219,7 @@ export class ObsidianReaderController {
         this.playCurrentSentence(seq);
         return;
       }
-      this.ui.showToast('朗读完成');
-      this.stop();
+      this.finishReading();
       return;
     }
 
@@ -1259,6 +1236,7 @@ export class ObsidianReaderController {
       this.ui.updateSummaryActiveSentence(this.currentIndex);
       if (this.lastSummaryArchive) {
         this.lastSummaryArchive.currentIndex = this.currentIndex;
+        this.lastSummaryArchive.finished = false;
       }
     } else if (item.mode === 'cm6' && this.activeCm6View && item.cm6Sentence) {
       this.cm6Highlighter.highlightSentence(this.activeCm6View, {
@@ -1277,8 +1255,11 @@ export class ObsidianReaderController {
 
     this.emitStatus();
 
+    this.utteranceSeq += 1;
+    const uSeq = this.utteranceSeq;
+
     const onWord = (charIndex: number, charLength: number) => {
-      if (seq !== this.sessionSeq || !this.isPlaying) return;
+      if (seq !== this.sessionSeq || uSeq !== this.utteranceSeq || !this.isPlaying) return;
       let resolvedLen = charLength;
       if (!resolvedLen || resolvedLen <= 0) {
         const rest = item.text.slice(Math.max(0, charIndex));
@@ -1307,13 +1288,14 @@ export class ObsidianReaderController {
     };
 
     const onEnd = () => {
-      if (seq !== this.sessionSeq || !this.isPlaying) return;
+      if (seq !== this.sessionSeq || uSeq !== this.utteranceSeq || !this.isPlaying) return;
       this.currentIndex += 1;
       this.playCurrentSentence(seq);
     };
 
     if (this.isUsingEdge()) {
       this.prefetchUpcoming();
+      this.systemPlayer.stop();
       this.edgePlayer.speak(
         spokenText,
         {
@@ -1325,17 +1307,18 @@ export class ObsidianReaderController {
         {
           onWord,
           onEnd: () => {
+            if (seq !== this.sessionSeq || uSeq !== this.utteranceSeq || !this.isPlaying) return;
             this.edgeFailCount = 0;
             onEnd();
           },
           onError: (err: any) => {
-            if (seq !== this.sessionSeq || !this.isPlaying) return;
+            if (seq !== this.sessionSeq || uSeq !== this.utteranceSeq || !this.isPlaying) return;
             if (err && err.offline === false) {
               this.ui.showToast(
                 `音频播放异常，已切换系统离线语音（${(err && err.message) || '本地播放失败'}）`,
                 3000
               );
-              this.speakWithSystem(spokenText, seq, onWord, onEnd);
+              this.speakWithSystem(spokenText, seq, uSeq, onWord, onEnd);
               return;
             }
             const backoffIdx = Math.min(this.edgeFailCount, EDGE_BACKOFF_MS.length - 1);
@@ -1347,21 +1330,23 @@ export class ObsidianReaderController {
               3000
             );
             this.syncVoicesToUI();
-            this.speakWithSystem(spokenText, seq, onWord, onEnd);
+            this.speakWithSystem(spokenText, seq, uSeq, onWord, onEnd);
           }
         }
       );
     } else {
-      this.speakWithSystem(spokenText, seq, onWord, onEnd);
+      this.speakWithSystem(spokenText, seq, uSeq, onWord, onEnd);
     }
   }
 
   private speakWithSystem(
     text: string,
     seq: number,
+    uSeq: number,
     onWord: (charIndex: number, charLength: number) => void,
     onEnd: () => void
   ): void {
+    this.edgePlayer.stop();
     this.systemPlayer.speak(
       text,
       {
@@ -1374,7 +1359,7 @@ export class ObsidianReaderController {
         onWord,
         onEnd,
         onError: (err) => {
-          if (seq !== this.sessionSeq) return;
+          if (seq !== this.sessionSeq || uSeq !== this.utteranceSeq) return;
           this.ui.showToast(err.message || '系统语音播报失败');
           this.stop();
         }
@@ -1397,31 +1382,63 @@ export class ObsidianReaderController {
   }
 
   private tryContinueReading(): boolean {
-    if (
-      !this.settings.continueReading ||
-      this.activeMode !== 'cm6' ||
-      this.hasContinuedToEnd ||
-      !this.activeNoteMarkdown ||
-      this.activeRangeEnd >= this.activeNoteMarkdown.length
-    ) {
+    if (!this.settings.continueReading || this.hasContinuedToEnd) {
       return false;
     }
 
-    this.hasContinuedToEnd = true;
-    const rest = extractMarkdownSentences(
-      this.activeNoteMarkdown,
-      this.activeRangeEnd,
-      this.activeNoteMarkdown.length,
-      this.settings
-    );
-    if (rest.sentences.length === 0) return false;
+    if (this.activeMode === 'cm6') {
+      if (!this.activeNoteMarkdown || this.activeRangeEnd >= this.activeNoteMarkdown.length) {
+        return false;
+      }
 
-    for (const s of rest.sentences) {
-      this.sentences.push({ text: s.text, mode: 'cm6', cm6Sentence: s });
+      this.hasContinuedToEnd = true;
+      const rest = extractMarkdownSentences(
+        this.activeNoteMarkdown,
+        this.activeRangeEnd,
+        this.activeNoteMarkdown.length,
+        this.settings
+      );
+      if (rest.sentences.length === 0) return false;
+
+      for (const s of rest.sentences) {
+        this.sentences.push({ text: s.text, mode: 'cm6', cm6Sentence: s });
+      }
+      this.mergeSkippedStats(rest.skippedStats);
+      this.activeRangeEnd = this.activeNoteMarkdown.length;
+      this.ui.showToast(`已自动衔接后续 ${rest.sentences.length} 句正文`);
+      return true;
     }
-    this.activeRangeEnd = this.activeNoteMarkdown.length;
-    this.ui.showToast(`已自动衔接后续 ${rest.sentences.length} 句正文`);
-    return true;
+
+    if (this.activeMode === 'preview') {
+      const container = this.previewContainerEl;
+      const endNode = this.previewEndNode;
+      const endOffset = this.previewEndOffset;
+      this.previewContainerEl = null;
+      this.previewEndNode = null;
+      this.previewEndOffset = 0;
+      this.hasContinuedToEnd = true;
+
+      const rest = extractPreviewContinuation(container, endNode, endOffset, this.settings);
+      if (!rest) {
+        return false;
+      }
+
+      const restSegments = Array.isArray(rest.segments) ? rest.segments : [];
+      const buildRanges = createPreviewRangeBuilder(restSegments, rest.sentences);
+      for (const s of rest.sentences) {
+        this.sentences.push({
+          text: s.text,
+          mode: 'preview',
+          previewSentence: s,
+          previewBuildRanges: buildRanges
+        });
+      }
+      this.mergeSkippedStats(rest.skippedStats);
+      this.ui.showToast(`已自动衔接后续 ${rest.sentences.length} 句正文`);
+      return true;
+    }
+
+    return false;
   }
 
   private handleVoiceChange(voiceName: string): void {
@@ -1449,15 +1466,52 @@ export class ObsidianReaderController {
       this.edgePlayer.setVolume(this.settings.volume);
     }
 
-    // Re-speak current sentence immediately if voice or rate changed during playback
+    // Clear prefetch cache whenever voice or rate changes during an active session;
+    // re-speak current sentence immediately if actively playing
     if (
       this.isActive &&
-      this.isPlaying &&
       ('edgeVoiceName' in patch || 'voiceName' in patch || 'rate' in patch)
     ) {
-      this.edgePlayer.clearPrefetchCache();
-      this.playCurrentSentence(this.sessionSeq);
+      this.edgePlayer.clearPrefetchCache?.();
+      if (this.isPlaying) {
+        this.playCurrentSentence(this.sessionSeq);
+      }
     }
+  }
+
+  private finishReading(): void {
+    this.isPlaying = false;
+    this.isPaused = true;
+    this.isFinished = true;
+    if (this.sentences.length > 0) {
+      this.currentIndex = Math.min(this.currentIndex, this.sentences.length - 1);
+    }
+    if (this.activeMode === 'summary' && this.lastSummaryArchive) {
+      this.lastSummaryArchive.currentIndex = this.currentIndex;
+      this.lastSummaryArchive.finished = true;
+    }
+
+    this.edgePlayer.stop();
+    this.edgePlayer.clearPrefetchCache?.();
+    this.edgePlayer.suspend?.();
+    this.systemPlayer.stop();
+    this.cm6Highlighter.stopWatchingUserScroll();
+    this.cm6Highlighter.clear();
+    this.previewHighlighter.stopWatchingUserScroll();
+    this.previewHighlighter.clear();
+    this.ui.setUserScrollPaused?.(false);
+    if (this.activeMode === 'summary') {
+      this.ui.updateSummaryActiveSentence(-1);
+    }
+
+    this.ui.updatePlaybackState({
+      isPlaying: false,
+      currentIndex: this.currentIndex,
+      total: this.sentences.length,
+      skippedStats: this.skippedStats
+    });
+    this.ui.showToast('朗读完成');
+    this.emitStatus();
   }
 
   private emitStatus(): void {
@@ -1465,7 +1519,8 @@ export class ObsidianReaderController {
       active: this.isActive,
       isPlaying: this.isPlaying,
       currentIndex: this.currentIndex,
-      total: this.sentences.length
+      total: this.sentences.length,
+      finished: this.isFinished
     });
   }
 }

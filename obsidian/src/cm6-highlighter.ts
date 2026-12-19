@@ -139,6 +139,7 @@ export class CM6Highlighter {
       this.userScrollTimer = null;
     }
     this.userScrollPausedUntil = 0;
+    this.onUserScrollStateChange(false);
   }
 
   private isViewConnected(view: EditorView | null): view is EditorView {

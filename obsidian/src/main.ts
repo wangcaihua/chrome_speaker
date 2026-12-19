@@ -71,7 +71,13 @@ export default class ObsidianReaderPlugin extends Plugin implements SettingsHost
       onSaveSettings: async (patch) => {
         await this.updateSettings(patch);
       },
-      onStatusChange: (st) => {
+      onStatusChange: (st: {
+        active: boolean;
+        isPlaying: boolean;
+        currentIndex: number;
+        total: number;
+        finished?: boolean;
+      }) => {
         if (this.popupPanel) {
           this.popupPanel.refreshIfOpen();
         }
@@ -81,9 +87,13 @@ export default class ObsidianReaderPlugin extends Plugin implements SettingsHost
           return;
         }
         this.statusBarEl.style.display = 'inline-flex';
-        const icon = st.isPlaying ? '🔊' : '⏸';
         const progress = st.total > 0 ? ` ${st.currentIndex + 1}/${st.total}` : '';
-        this.statusBarEl.setText(`${icon} 朗读中${progress}`);
+        const label = st.finished
+          ? `✓ 朗读完成${progress}`
+          : st.isPlaying
+            ? `🔊 朗读中${progress}`
+            : `⏸ 已暂停${progress}`;
+        this.statusBarEl.setText(label);
       }
     });
 

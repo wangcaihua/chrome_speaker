@@ -732,3 +732,62 @@ test('[CR-23] probeEdge, previewVoice, and updateSettings rejections are caught 
     env.restore();
   }
 });
+
+test('[RV-03][RV-04] playback bar distinguishes finished (✓ 已读完 / 重播) from paused (⏸ 已暂停 / 继续) and playing', () => {
+  const env = installDomGlobals();
+  try {
+    const { ReaderPopupPanel } = loadModule('../src/popup-panel.ts');
+    const { createDefaultSettings } = loadModule('../src/settings-helpers.ts');
+    const settings = createDefaultSettings();
+    let status = { active: true, isPlaying: true, currentIndex: 1, total: 5, finished: false };
+
+    const panel = new ReaderPopupPanel({
+      getSettings: () => settings,
+      updateSettings: async () => {},
+      getSystemVoices: () => [],
+      previewVoice: async () => {},
+      probeEdge: async () => ({ ok: true, latencyMs: 10 }),
+      getPlaybackStatus: () => status,
+      hasSummaryArchive: () => false,
+      onTogglePause: () => {},
+      onStop: () => {},
+      onRestoreSummary: () => {}
+    });
+
+    panel.show(env.document.createElement('button'));
+    const host = env.document.getElementById('obsidian-reader-popup-host');
+    const panelEl = host.shadowRoot.querySelector('.panel-wrap');
+    const titleEl = panelEl.querySelector('#global-player-title');
+    const pauseBtn = panelEl.querySelector('#btn-global-pause');
+    const barEl = panelEl.querySelector('#global-player-bar');
+
+    // 1. Playing state
+    assert.equal(barEl.style.display, 'flex');
+    assert.equal(titleEl.textContent, '🔊 正在朗读 · 2/5');
+    assert.equal(pauseBtn.textContent, '暂停');
+
+    // 2. Paused state (isPlaying: false, finished: false)
+    status = { active: true, isPlaying: false, currentIndex: 2, total: 5, finished: false };
+    panel.refreshIfOpen();
+    assert.equal(barEl.style.display, 'flex');
+    assert.equal(titleEl.textContent, '⏸ 已暂停 · 3/5');
+    assert.equal(pauseBtn.textContent, '继续');
+
+    // 3. Finished state (isPlaying: false, finished: true)
+    status = { active: true, isPlaying: false, currentIndex: 4, total: 5, finished: true };
+    panel.refreshIfOpen();
+    assert.equal(barEl.style.display, 'flex');
+    assert.equal(titleEl.textContent, '✓ 已读完 · 5/5');
+    assert.equal(pauseBtn.textContent, '重播');
+
+    // 4. Finished state with total === 0 (edge case)
+    status = { active: true, isPlaying: false, currentIndex: 0, total: 0, finished: true };
+    panel.refreshIfOpen();
+    assert.equal(titleEl.textContent, '✓ 已读完');
+    assert.equal(pauseBtn.textContent, '重播');
+
+    panel.dispose();
+  } finally {
+    env.restore();
+  }
+});

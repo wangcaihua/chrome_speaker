@@ -17,6 +17,7 @@ export interface PopupPanelCallbacks {
     isPlaying: boolean;
     currentIndex: number;
     total: number;
+    finished?: boolean;
   };
   hasSummaryArchive: () => boolean;
   onTogglePause: () => void;
@@ -1167,14 +1168,18 @@ export class ReaderPopupPanel {
 
     const title = this.q<HTMLElement>('#global-player-title');
     if (title) {
-      const prefix = status.isPlaying ? '🔊 正在朗读' : '⏸ 已暂停';
+      const prefix = status.finished
+        ? '✓ 已读完'
+        : status.isPlaying
+          ? '🔊 正在朗读'
+          : '⏸ 已暂停';
       const progress = status.total > 0 ? ` · ${status.currentIndex + 1}/${status.total}` : '';
       title.textContent = `${prefix}${progress}`;
     }
 
     const pauseBtn = this.q<HTMLButtonElement>('#btn-global-pause');
     if (pauseBtn) {
-      pauseBtn.textContent = status.isPlaying ? '暂停' : '继续';
+      pauseBtn.textContent = status.finished ? '重播' : status.isPlaying ? '暂停' : '继续';
     }
 
     const restoreBtn = this.q<HTMLButtonElement>('#btn-restore-summary');

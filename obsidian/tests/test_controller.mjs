@@ -229,10 +229,17 @@ function createMockDeps() {
     systemStop: 0,
     cm6HighlightSentence: [],
     cm6HighlightWord: [],
+    cm6ApplyTheme: 0,
+    cm6StartWatch: 0,
+    cm6StopWatch: 0,
     cm6Dispose: 0,
     previewHighlightSentence: [],
     previewHighlightWord: [],
+    previewApplyTheme: 0,
+    previewStartWatch: 0,
+    previewStopWatch: 0,
     uiSetVoices: [],
+    uiUserScrollPaused: [],
     uiShowSummaryContent: [],
     uiAppendSummary: [],
     uiStreamingPreview: [],
@@ -292,10 +299,16 @@ function createMockDeps() {
   };
 
   const cm6Highlighter = {
-    applyTheme: () => {},
+    applyTheme: () => {
+      calls.cm6ApplyTheme += 1;
+    },
     setAutoCenter: () => {},
-    startWatchingUserScroll: () => {},
-    stopWatchingUserScroll: () => {},
+    startWatchingUserScroll: () => {
+      calls.cm6StartWatch += 1;
+    },
+    stopWatchingUserScroll: () => {
+      calls.cm6StopWatch += 1;
+    },
     highlightSentence: (view, range) => {
       calls.cm6HighlightSentence.push({ view, range });
     },
@@ -310,10 +323,16 @@ function createMockDeps() {
   };
 
   const previewHighlighter = {
-    applyTheme: () => {},
+    applyTheme: () => {
+      calls.previewApplyTheme += 1;
+    },
     setAutoCenter: () => {},
-    startWatchingUserScroll: () => {},
-    stopWatchingUserScroll: () => {},
+    startWatchingUserScroll: () => {
+      calls.previewStartWatch += 1;
+    },
+    stopWatchingUserScroll: () => {
+      calls.previewStopWatch += 1;
+    },
     highlightSentence: (ranges) => {
       calls.previewHighlightSentence.push(ranges);
     },
@@ -334,7 +353,9 @@ function createMockDeps() {
     setVoices: (voices, selected, opts) => {
       calls.uiSetVoices.push({ voices, selected, opts });
     },
-    setUserScrollPaused: () => {},
+    setUserScrollPaused: (paused) => {
+      calls.uiUserScrollPaused.push(paused);
+    },
     showSelectionButton: () => {},
     hideSelectionButton: () => {},
     showPlayer: () => {},
@@ -537,13 +558,12 @@ test('CR-07: startLlmTask catch block with partial sentences sets llmStreamingDo
     );
     assert.equal(calls.edgeSpeak.length, 1, 'First sentence should be playing');
 
-    // Finish playing the first sentence -> should stop cleanly instead of deadlocking
+    // Finish playing the first sentence -> should enter finished state cleanly without deadlocking or hiding card
     calls.edgeSpeak[0].cbs.onEnd();
-    assert.equal(
-      controller.getPlaybackStatus().active,
-      false,
-      'Playback should terminate cleanly after finishing partial sentences'
-    );
+    const st = controller.getPlaybackStatus();
+    assert.equal(st.isPlaying, false, 'Playback should stop playing after finishing partial sentences');
+    assert.equal(st.finished, true, 'Playback should transition to finished state');
+    assert.equal(st.active, true, 'Floating card/player should remain open after finishing');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1324,5 +1344,637 @@ test('Bug-2B: Editing View collapses CM6 selection before highlighting and plugi
   } finally {
     globalThis.document = origDoc;
     globalThis.window = origWin;
+  }
+});
+
+test('Finish-1: reading completion keeps floating player open without auto-exiting, and resume restarts from index 0', () => {
+  const docText = '第一句。第二句。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  let hidePlayerCount = 0;
+  const { controller, deps, calls } = createControllerHarness({ activeView: view });
+  deps.ui.hidePlayer = () => {
+    hidePlayerCount += 1;
+  };
+
+  controller.startReadFromSelection(true);
+  const hideBeforeFinish = hidePlayerCount;
+  assert.equal(calls.edgeSpeak.length, 1);
+  assert.equal(calls.edgeSpeak[0].text, '第一句。');
+
+  // Finish sentence 1 -> plays sentence 2
+  calls.edgeSpeak[0].cbs.onEnd();
+  assert.equal(calls.edgeSpeak.length, 2);
+  assert.equal(calls.edgeSpeak[1].text, '第二句。');
+
+  // Finish sentence 2 (last sentence) -> must NOT hide player / exit console
+  calls.edgeSpeak[1].cbs.onEnd();
+  assert.equal(hidePlayerCount, hideBeforeFinish, 'Finishing playback must NOT hide floating player');
+  const st = controller.getPlaybackStatus();
+  assert.equal(st.active, true, 'Player should remain active/open after finishing');
+  assert.equal(st.isPlaying, false, 'isPlaying should be false after finishing');
+  assert.equal(st.finished, true, 'finished flag should be true after finishing');
+
+  // Calling nextSentence() at the end with no following content must preserve finished=true
+  controller.nextSentence();
+  assert.equal(calls.edgeSpeak.length, 2, 'nextSentence at end should not replay last sentence');
+  assert.equal(
+    controller.getPlaybackStatus().finished,
+    true,
+    'nextSentence with no following content must keep finished=true'
+  );
+
+  // Pressing play/resume (togglePause) after finishing must restart from sentence 0, NOT replay the last sentence
+  controller.togglePause();
+  assert.equal(calls.edgeSpeak.length, 3);
+  assert.equal(calls.edgeSpeak[2].text, '第一句。', 'Resuming after finish must start from first sentence');
+});
+
+test('Finish-2: restoreLastSummary after completion restores card in paused state without speaking the last sentence', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = createSseFetchMock(['第一句摘要。第二句摘要。']);
+
+  try {
+    const view = new FakeMarkdownView({
+      fullText: '这是一段用于测试读完后恢复摘要不会重读最后一句的完整笔记正文内容。',
+      cm: createMockCm6View('这是一段用于测试读完后恢复摘要不会重读最后一句的完整笔记正文内容。')
+    });
+    const { controller, calls } = createControllerHarness({
+      activeView: view,
+      settings: { llmApiKey: 'sk-test' }
+    });
+
+    await controller.startLlmTask('summary', false);
+    assert.equal(calls.edgeSpeak.length, 1);
+    assert.equal(calls.edgeSpeak[0].text, '第一句摘要。');
+
+    // Complete both sentences
+    calls.edgeSpeak[0].cbs.onEnd();
+    assert.equal(calls.edgeSpeak.length, 2);
+    assert.equal(calls.edgeSpeak[1].text, '第二句摘要。');
+    calls.edgeSpeak[1].cbs.onEnd();
+
+    assert.equal(controller.getPlaybackStatus().finished, true);
+    assert.equal(controller.getPlaybackStatus().active, true);
+
+    // User manually closes console, then restores last summary
+    controller.stop();
+    const speakCountBeforeRestore = calls.edgeSpeak.length;
+    controller.restoreLastSummary();
+
+    assert.equal(
+      calls.edgeSpeak.length,
+      speakCountBeforeRestore,
+      'Restoring a finished summary must NOT auto-speak the last sentence'
+    );
+    const stAfter = controller.getPlaybackStatus();
+    assert.equal(stAfter.active, true);
+    assert.equal(stAfter.isPlaying, false);
+    assert.equal(stAfter.finished, true);
+    const lastShowCall = calls.uiShowSummaryContent[calls.uiShowSummaryContent.length - 1];
+    assert.equal(lastShowCall.activeIndex, -1, 'Restored finished summary must clear active sentence highlight');
+
+    // Clicking play on restored finished summary restarts from index 0
+    controller.togglePause();
+    assert.equal(calls.edgeSpeak.length, speakCountBeforeRestore + 1);
+    assert.equal(calls.edgeSpeak[speakCountBeforeRestore].text, '第一句摘要。');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Continue-1: Reading View continueReading=true seamlessly appends and highlights following note sentences after selection ends', () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origNodeFilter = globalThis.NodeFilter;
+
+  function makeTextNode(text, parent) {
+    return {
+      nodeType: 3,
+      nodeValue: text,
+      isConnected: true,
+      parentNode: parent,
+      parentElement: parent,
+      childNodes: []
+    };
+  }
+  function makeEl(tag, className = '', parent = null) {
+    const classes = new Set(className.split(/\s+/).filter(Boolean));
+    return {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      className,
+      isConnected: true,
+      parentNode: parent,
+      parentElement: parent,
+      childNodes: [],
+      classList: { contains: (c) => classes.has(c) },
+      matches(sel) {
+        return sel
+          .split(',')
+          .map((s) => s.trim())
+          .some((s) => (s.startsWith('.') ? classes.has(s.slice(1)) : s.toUpperCase() === this.tagName));
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    };
+  }
+
+  const sizer = makeEl('div', 'markdown-preview-sizer');
+  const p1 = makeEl('p', '', sizer);
+  const t1 = makeTextNode('选中的第一段句子。', p1);
+  p1.childNodes.push(t1);
+  const p2 = makeEl('p', '', sizer);
+  const t2 = makeTextNode('后续第二段应该被连读。', p2);
+  p2.childNodes.push(t2);
+  const modFooter = makeEl('div', 'mod-footer', sizer);
+  const tFooter = makeTextNode('反向链接不应被连读。', modFooter);
+  modFooter.childNodes.push(tFooter);
+  sizer.childNodes.push(p1, p2, modFooter);
+
+  const previewContainer = makeEl('div', 'markdown-reading-view');
+  previewContainer.childNodes.push(sizer);
+  sizer.parentNode = previewContainer;
+  sizer.parentElement = previewContainer;
+  previewContainer.querySelector = (sel) => (sel === '.markdown-preview-sizer' ? sizer : null);
+
+  const selectedRange = {
+    collapsed: false,
+    commonAncestorContainer: p1,
+    startContainer: t1,
+    startOffset: 0,
+    endContainer: t1,
+    endOffset: t1.nodeValue.length,
+    intersectsNode: (n) => n === t1,
+    cloneRange() {
+      return { ...this };
+    }
+  };
+
+  // Helper to compute document order of nodes inside sizer
+  const allNodesOrder = [sizer, p1, t1, p2, t2, modFooter, tFooter];
+  function createMockRange() {
+    return {
+      startContainer: null,
+      startOffset: 0,
+      endContainer: null,
+      endOffset: 0,
+      collapsed: false,
+      commonAncestorContainer: sizer,
+      setStart(node, off) {
+        this.startContainer = node;
+        this.startOffset = off;
+      },
+      setEnd(node, off) {
+        this.endContainer = node;
+        this.endOffset = off;
+      },
+      setEndAfter(node) {
+        const parent = node.parentNode;
+        const idx = parent.childNodes.indexOf(node);
+        this.endContainer = parent;
+        this.endOffset = idx + 1;
+      },
+      intersectsNode(node) {
+        const sIdx = allNodesOrder.indexOf(this.startContainer);
+        const nIdx = allNodesOrder.indexOf(node);
+        if (nIdx === -1) return false;
+        // If endContainer is sizer with endOffset = child index, find boundary child
+        let eIdx = allNodesOrder.indexOf(this.endContainer);
+        if (this.endContainer === sizer && this.endOffset <= sizer.childNodes.length) {
+          const lastChild = sizer.childNodes[this.endOffset - 1];
+          const nextChild = sizer.childNodes[this.endOffset];
+          eIdx = nextChild ? allNodesOrder.indexOf(nextChild) - 1 : allNodesOrder.length - 1;
+          if (!lastChild) return false;
+        }
+        if (node === this.startContainer && this.startOffset >= (node.nodeValue || '').length) {
+          return false;
+        }
+        return nIdx >= sIdx && nIdx <= eIdx;
+      }
+    };
+  }
+
+  globalThis.NodeFilter = { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
+  globalThis.window = {
+    innerHeight: 800,
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => t1.nodeValue,
+      getRangeAt: () => selectedRange,
+      removeAllRanges: () => {}
+    }),
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+  globalThis.document = {
+    body: previewContainer,
+    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
+    createRange: createMockRange,
+    createTreeWalker: (root) => {
+      const textNodes = [];
+      const collect = (n) => {
+        if (n.nodeType === 3) textNodes.push(n);
+        for (const c of n.childNodes || []) collect(c);
+      };
+      collect(root);
+      let idx = -1;
+      return {
+        nextNode: () => {
+          idx += 1;
+          return textNodes[idx] || null;
+        }
+      };
+    }
+  };
+
+  try {
+    const view = new FakeMarkdownView({
+      mode: 'preview',
+      previewMode: { containerEl: previewContainer }
+    });
+    const { controller, calls } = createControllerHarness({
+      activeView: view,
+      settings: { continueReading: true }
+    });
+
+    controller.startReadFromSelection(false);
+    assert.equal(calls.edgeSpeak.length, 1);
+    assert.equal(calls.edgeSpeak[0].text, '选中的第一段句子。');
+
+    // Finishing the selected sentence with continueReading=true MUST seamlessly continue to p2 (and skip mod-footer)
+    calls.edgeSpeak[0].cbs.onEnd();
+    assert.equal(calls.edgeSpeak.length, 2, 'Reading View must auto-continue to following paragraphs');
+    assert.equal(calls.edgeSpeak[1].text, '后续第二段应该被连读。');
+    assert.equal(calls.previewHighlightSentence.length, 2);
+    assert.equal(calls.previewHighlightSentence[1][0].startContainer, t2);
+
+    // Finishing p2 must stop at finished state without reading .mod-footer
+    calls.edgeSpeak[1].cbs.onEnd();
+    assert.equal(calls.edgeSpeak.length, 2, 'Must not read .mod-footer backlinks');
+    assert.equal(controller.getPlaybackStatus().finished, true);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.NodeFilter = origNodeFilter;
+  }
+});
+
+test('RV-01: nextSentence() at last sentence advances to newly continued sentence instead of repeating old last sentence', () => {
+  const docText = '第一句选区。第二句后续。第三句收尾。';
+  // Select only "第一句选区。" (length 6)
+  const cm = createMockCm6View(docText, 0, 6);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, calls } = createControllerHarness({
+    activeView: view,
+    settings: { continueReading: true }
+  });
+
+  controller.startReadFromSelection(false);
+  assert.equal(calls.edgeSpeak.length, 1);
+  assert.equal(calls.edgeSpeak[0].text, '第一句选区。');
+  assert.equal(controller.getPlaybackStatus().currentIndex, 0);
+
+  // User clicks Next while on the last sentence of the initial selection -> should continue & move to index 1
+  controller.nextSentence();
+  assert.equal(calls.edgeSpeak.length, 2);
+  assert.equal(controller.getPlaybackStatus().currentIndex, 1);
+  assert.equal(
+    calls.edgeSpeak[1].text,
+    '第二句后续。',
+    'nextSentence() must advance to the first continued sentence, not replay the old last sentence'
+  );
+});
+
+test('RV-02: finishReading stops scroll watchers, CM6Highlighter.stopWatchingUserScroll notifies false, and resume from finished re-arms highlighter', () => {
+  // Part A: CM6Highlighter.stopWatchingUserScroll calls onUserScrollStateChange(false)
+  const { CM6Highlighter } = loadTsModule('../src/cm6-highlighter.ts');
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const scrollStates = [];
+  const winListeners = new Map();
+  globalThis.window = {
+    addEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+      winListeners.get(ev).add(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      winListeners.get(ev)?.delete(fn);
+    }
+  };
+  globalThis.document = {
+    documentElement: { setAttribute: () => {}, removeAttribute: () => {} },
+    body: { classList: { contains: () => false } }
+  };
+
+  try {
+    const hl = new CM6Highlighter((paused) => scrollStates.push(paused));
+    hl.startWatchingUserScroll();
+    // Simulate wheel interaction so paused becomes true
+    for (const fn of winListeners.get('wheel') || []) fn();
+    assert.deepEqual(scrollStates, [true]);
+    hl.stopWatchingUserScroll();
+    assert.deepEqual(
+      scrollStates,
+      [true, false],
+      'stopWatchingUserScroll() must notify onUserScrollStateChange(false)'
+    );
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+  }
+
+  // Part B: finishReading stops watchers & resets UI scroll paused; resuming from finished re-arms highlighter
+  const docText = '第一句。第二句。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, calls } = createControllerHarness({ activeView: view });
+
+  controller.startReadFromSelection(true);
+  const cm6StopBefore = calls.cm6StopWatch;
+  const previewStopBefore = calls.previewStopWatch;
+  const uiPausedBefore = calls.uiUserScrollPaused.length;
+
+  // Finish playback
+  calls.edgeSpeak[0].cbs.onEnd();
+  calls.edgeSpeak[1].cbs.onEnd();
+  assert.equal(controller.getPlaybackStatus().finished, true);
+  assert.equal(calls.cm6StopWatch, cm6StopBefore + 1, 'finishReading must call cm6Highlighter.stopWatchingUserScroll()');
+  assert.equal(calls.previewStopWatch, previewStopBefore + 1, 'finishReading must call previewHighlighter.stopWatchingUserScroll()');
+  assert.equal(
+    calls.uiUserScrollPaused[calls.uiUserScrollPaused.length - 1],
+    false,
+    'finishReading must call ui.setUserScrollPaused(false)'
+  );
+  assert.ok(calls.uiUserScrollPaused.length > uiPausedBefore);
+
+  // Resume from finished via togglePause -> must re-arm CM6 highlighter
+  const themeBeforeToggle = calls.cm6ApplyTheme;
+  const watchBeforeToggle = calls.cm6StartWatch;
+  controller.togglePause();
+  assert.equal(calls.cm6ApplyTheme, themeBeforeToggle + 1, 'togglePause from finished must re-apply theme');
+  assert.equal(calls.cm6StartWatch, watchBeforeToggle + 1, 'togglePause from finished must restart user scroll watching');
+
+  // Finish again, then resume via prevSentence -> must re-arm CM6 highlighter
+  calls.edgeSpeak[2].cbs.onEnd();
+  calls.edgeSpeak[3].cbs.onEnd();
+  assert.equal(controller.getPlaybackStatus().finished, true);
+  const watchBeforePrev = calls.cm6StartWatch;
+  controller.prevSentence();
+  assert.equal(calls.cm6StartWatch, watchBeforePrev + 1, 'prevSentence from finished must re-arm highlighter');
+
+  // Finish again, then resume via jumpToIndex -> must re-arm CM6 highlighter
+  calls.edgeSpeak[4].cbs.onEnd();
+  calls.edgeSpeak[5].cbs.onEnd();
+  assert.equal(controller.getPlaybackStatus().finished, true);
+  const watchBeforeJump = calls.cm6StartWatch;
+  controller.jumpToIndex(1);
+  assert.equal(calls.cm6StartWatch, watchBeforeJump + 1, 'jumpToIndex from finished must re-arm highlighter');
+});
+
+test('RV-03: emitStatus passes finished boolean in onStatusChange payload', () => {
+  const docText = '只有一句。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const statuses = [];
+  const { controller, calls } = createControllerHarness({
+    activeView: view,
+    onStatusChange: (st) => statuses.push(st)
+  });
+
+  controller.startReadFromSelection(true);
+  assert.ok(statuses.length > 0);
+  assert.equal(statuses[statuses.length - 1].finished, false, 'onStatusChange must include finished: false while playing');
+
+  calls.edgeSpeak[0].cbs.onEnd();
+  assert.equal(statuses[statuses.length - 1].finished, true, 'onStatusChange must include finished: true after finishReading');
+  assert.equal(statuses[statuses.length - 1].active, true);
+  assert.equal(statuses[statuses.length - 1].isPlaying, false);
+});
+
+test('RV-05: preview DOM refs cleared on alreadyAtEnd, on continuation failure/success, CM6 selection clears pendingDomRange, and dispose clears pending selection', () => {
+  const origWin = globalThis.window;
+  const fakeDomRange = {
+    commonAncestorContainer: {},
+    cloneRange() {
+      return { ...this };
+    }
+  };
+  globalThis.window = { getSelection: () => ({ toString: () => '' }) };
+
+  try {
+    const docText = '第一句正文。第二句正文。';
+    const cm = createMockCm6View(docText, 0, 6);
+    const view = new FakeMarkdownView({ mode: 'source', cm });
+    const { controller } = createControllerHarness({
+      activeView: view,
+      settings: { continueReading: true }
+    });
+
+    // 1. beginPlaybackSession with alreadyAtEnd: true must not retain previewContainerEl / previewEndNode
+    const fakeContainer = { nodeType: 1, childNodes: [] };
+    const fakeEndNode = { nodeType: 3, nodeValue: 'abc', isConnected: true };
+    controller.beginPlaybackSession({
+      mode: 'preview',
+      previewContainer: fakeContainer,
+      previewEndNode: fakeEndNode,
+      previewEndOffset: 3,
+      alreadyAtEnd: true,
+      skippedStats: {},
+      sentences: [{ text: '测试句。', mode: 'preview' }]
+    });
+    assert.equal(controller.previewContainerEl, null, 'alreadyAtEnd must not hold previewContainerEl');
+    assert.equal(controller.previewEndNode, null, 'alreadyAtEnd must not hold previewEndNode');
+    assert.equal(controller.previewEndOffset, 0, 'alreadyAtEnd must reset previewEndOffset');
+
+    // 2. tryContinueReading() Preview branch with disconnected endNode must still clear refs and set hasContinuedToEnd=true
+    const detachedEndNode = { nodeType: 3, nodeValue: 'abc', isConnected: false };
+    controller.beginPlaybackSession({
+      mode: 'preview',
+      previewContainer: fakeContainer,
+      previewEndNode: detachedEndNode,
+      previewEndOffset: 3,
+      alreadyAtEnd: false,
+      skippedStats: {},
+      sentences: [{ text: '测试句。', mode: 'preview' }]
+    });
+    const continued = controller.tryContinueReading();
+    assert.equal(continued, false);
+    assert.equal(controller.previewContainerEl, null, 'Preview continuation early exit must clear previewContainerEl');
+    assert.equal(controller.previewEndNode, null, 'Preview continuation early exit must clear previewEndNode');
+    assert.equal(controller.previewEndOffset, 0, 'Preview continuation early exit must reset previewEndOffset');
+    assert.equal(controller.hasContinuedToEnd, true, 'Preview continuation early exit must set hasContinuedToEnd=true');
+
+    // 3. handleDocumentSelectionChange CM6 branch must clear stale pendingDomRange
+    controller.capturePreviewSelectionSnapshot(fakeDomRange, '旧的阅读视图选区文本', 'note-a.md');
+    assert.ok(controller.pendingDomRange, 'pendingDomRange should be set before CM6 selection');
+    controller.handleDocumentSelectionChange();
+    assert.equal(controller.pendingDomRange, null, 'CM6 selection must clear stale pendingDomRange');
+
+    // 4. dispose() must clear pending selection
+    assert.ok(controller.pendingSelectionText.length > 0);
+    controller.dispose();
+    assert.equal(controller.pendingSelectionText, '', 'dispose() must clear pendingSelectionText');
+    assert.equal(controller.pendingSelectionRange, null, 'dispose() must clear pendingSelectionRange');
+    assert.equal(controller.pendingDomRange, null, 'dispose() must clear pendingDomRange');
+    assert.equal(controller.pendingFilePath, null, 'dispose() must clear pendingFilePath');
+  } finally {
+    globalThis.window = origWin;
+  }
+});
+
+test('RV-07: utteranceSeq ignores stale onWord/onEnd/onError callbacks and stops opposite player before speaking', () => {
+  const docText = '第一句。第二句。第三句。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, calls } = createControllerHarness({ activeView: view });
+
+  controller.startReadFromSelection(true);
+  assert.equal(calls.edgeSpeak.length, 1);
+
+  const firstUtterance = calls.edgeSpeak[0];
+  // User skips to sentence 2 (same sessionSeq, new utteranceSeq) -> Edge speak must stop systemPlayer first
+  const sysStopBeforeNext = calls.systemStop;
+  controller.nextSentence();
+  assert.equal(calls.edgeSpeak.length, 2);
+  assert.equal(calls.systemStop, sysStopBeforeNext + 1, 'Speaking with Edge must stop systemPlayer first');
+  assert.equal(controller.getPlaybackStatus().currentIndex, 1);
+
+  const wordCountBefore = calls.cm6HighlightWord.length;
+  // Stale onWord / onEnd / onError from utterance 0 must all be ignored
+  firstUtterance.cbs.onWord(0, 2);
+  assert.equal(calls.cm6HighlightWord.length, wordCountBefore, 'Stale onWord must be ignored');
+
+  firstUtterance.cbs.onEnd();
+  assert.equal(controller.getPlaybackStatus().currentIndex, 1, 'Stale onEnd must not advance currentIndex');
+  assert.equal(calls.edgeSpeak.length, 2, 'Stale onEnd must not trigger new speak');
+
+  firstUtterance.cbs.onError(new Error('late network error'));
+  assert.equal(calls.systemSpeak.length, 0, 'Stale onError must not trigger system fallback');
+
+  // Now trigger real error on current utterance -> falls back to systemPlayer, stopping edgePlayer first
+  const edgeStopBeforeFallback = calls.edgeStop;
+  calls.edgeSpeak[1].cbs.onError(Object.assign(new Error('decode error'), { offline: false }));
+  assert.equal(calls.edgeStop, edgeStopBeforeFallback + 1, 'speakWithSystem must stop edgePlayer first');
+  assert.equal(calls.systemSpeak.length, 1);
+
+  // Move to sentence 3 (system mode is still not active since offline:false didn't trip breaker, so Edge speaks)
+  const staleSysUtterance = calls.systemSpeak[0];
+  controller.nextSentence();
+  assert.equal(controller.getPlaybackStatus().currentIndex, 2);
+  // Stale system onError must NOT stop controller
+  staleSysUtterance.cbs.onError(new Error('stale system error'));
+  assert.equal(controller.getPlaybackStatus().active, true, 'Stale system onError must not stop active session');
+});
+
+test('RV-10 & RV-11: stop() resets skippedStats; handleSettingPatch clears prefetch cache while paused using optional chaining', () => {
+  const docText = '第一句。\n```js\nconst x = 1;\n```\n第二句。';
+  const cm = createMockCm6View(docText, 0, docText.length);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, deps, calls } = createControllerHarness({ activeView: view });
+
+  controller.startReadFromSelection(true);
+  assert.ok((controller.skippedStats.code || 0) >= 1, 'Initial session should record skipped code block');
+
+  // Pause playback, then change rate -> must clear prefetch cache without resuming playback
+  controller.togglePause();
+  assert.equal(controller.getPlaybackStatus().isPlaying, false);
+  const speakCountPaused = calls.edgeSpeak.length;
+  const clearBeforePatch = calls.edgeClearPrefetch;
+  controller.handleSettingPatch({ rate: 1.5 });
+  assert.equal(
+    calls.edgeClearPrefetch,
+    clearBeforePatch + 1,
+    'handleSettingPatch while paused must still clear prefetch cache on rate/voice change'
+  );
+  assert.equal(calls.edgeSpeak.length, speakCountPaused, 'Changing rate while paused must not auto-resume');
+
+  // Optional chaining safety when edgePlayer.clearPrefetchCache is undefined
+  deps.edgePlayer.clearPrefetchCache = undefined;
+  assert.doesNotThrow(() => {
+    controller.handleSettingPatch({ edgeVoiceName: 'en-US-JennyNeural' });
+  });
+
+  // stop() must reset skippedStats
+  controller.stop();
+  assert.deepEqual(controller.skippedStats, {}, 'stop() must reset skippedStats to empty object');
+});
+
+test('CM6 continuation merges skippedStats, and prevSentence / jumpToIndex / replaySummaryFrom work accurately', async () => {
+  const docText = '第一句选中。\n```js\nconsole.log(1);\n```\n第二句后续。第三句末尾。';
+  const cm = createMockCm6View(docText, 0, 6);
+  const view = new FakeMarkdownView({ mode: 'source', cm });
+  const { controller, calls } = createControllerHarness({
+    activeView: view,
+    settings: { continueReading: true, llmApiKey: 'sk-test' }
+  });
+
+  controller.startReadFromSelection(false);
+  assert.equal(calls.edgeSpeak.length, 1);
+  assert.equal(calls.edgeSpeak[0].text, '第一句选中。');
+  assert.equal(controller.skippedStats.code || 0, 0);
+
+  // Finish selected sentence -> CM6 auto-continues and merges skippedStats (1 code block)
+  calls.edgeSpeak[0].cbs.onEnd();
+  assert.equal(calls.edgeSpeak.length, 2);
+  assert.equal(calls.edgeSpeak[1].text, '第二句后续。');
+  assert.equal(controller.skippedStats.code, 1, 'CM6 continuation must merge skippedStats');
+
+  // jumpToIndex clamps out-of-bounds and jumps accurately
+  controller.jumpToIndex(99);
+  assert.equal(controller.getPlaybackStatus().currentIndex, 2);
+  assert.equal(calls.edgeSpeak[2].text, '第三句末尾。');
+
+  // prevSentence decrements and clamps at 0
+  controller.prevSentence();
+  assert.equal(controller.getPlaybackStatus().currentIndex, 1);
+  assert.equal(calls.edgeSpeak[3].text, '第二句后续。');
+  controller.prevSentence();
+  assert.equal(controller.getPlaybackStatus().currentIndex, 0);
+  controller.prevSentence();
+  assert.equal(controller.getPlaybackStatus().currentIndex, 0);
+
+  // replaySummaryFrom is a no-op outside summary mode
+  const speakBeforeReplayNoop = calls.edgeSpeak.length;
+  controller.replaySummaryFrom(1);
+  assert.equal(calls.edgeSpeak.length, speakBeforeReplayNoop, 'replaySummaryFrom must be ignored outside summary mode');
+
+  // Now run a summary session and verify replaySummaryFrom works
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = createSseFetchMock(['摘要第一句。摘要第二句。']);
+  try {
+    const sumView = new FakeMarkdownView({
+      fullText: '这是一段足够长的笔记内容，用于测试摘要重播定位功能。',
+      cm: createMockCm6View('这是一段足够长的笔记内容，用于测试摘要重播定位功能。')
+    });
+    const h2 = createControllerHarness({
+      activeView: sumView,
+      settings: { llmApiKey: 'sk-test' }
+    });
+    await h2.controller.startLlmTask('summary', false);
+    assert.equal(h2.calls.edgeSpeak.length, 1);
+    assert.equal(h2.calls.edgeSpeak[0].text, '摘要第一句。');
+
+    h2.controller.replaySummaryFrom(1);
+    assert.equal(h2.calls.edgeSpeak.length, 2);
+    assert.equal(h2.calls.edgeSpeak[1].text, '摘要第二句。');
+    assert.equal(h2.controller.getPlaybackStatus().currentIndex, 1);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
